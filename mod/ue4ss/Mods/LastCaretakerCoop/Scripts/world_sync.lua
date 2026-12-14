@@ -2576,7 +2576,7 @@ local function reset()
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
   sockKey, held, cables, allCables, moduleClass, sockClass = {}, {}, {}, {}, nil, nil
   W.reset()
-  enemies,W.quests,W.chests,W.profile6 = nil,nil,nil,nil
+  enemies,W.quests,W.chests,W.profile6,W.origin6 = nil,nil,nil,nil,nil
   mobs, boxes, boats, power, handler, swarmLog = nil, nil, nil, nil, nil, false
   deckKey, baseCache, driving, helms = nil, {}, nil, {}
   lamps, lampLog = 0, 0
@@ -2590,23 +2590,36 @@ end
 -- Probe reflected game functions at startup and after the world has loaded.
 -- No callback parameters or engine objects are kept between frames.
 local hooks={}
+local function observingSwarm()
+  if enemies then return core and (core.connected or enemies:observing()) end
+  local o=W.origin6
+  return o and not o.failed
+end
 local function observeParticle(hp,kp,kind)
-  if not enemies or not core or not (core.connected or enemies:observing()) then return end
+  if not observingSwarm() then return end
   pcall(function()
     local h,k=hp:get(),kp:get()
     if type(k)=="number" and k>=0 and k%1==0 and ok(h) then
       local slot=tostring(h:GetAddress()).."/"..tostring(k)
-      if kind=="hit" then enemies:hit(slot) else enemies:death(slot,kind) end
+      if not enemies then
+        if kind=="call" then W.origin6.v:lost(slot) end
+      elseif kind=="hit" then enemies:hit(slot) else enemies:death(slot,kind) end
     end
   end)
 end
 -- On the BP death notification the particle may still expose its
 -- Instigator. Missing attribution is never a player kill.
 local function nativeDeath(ctx,_,param)
-  if not enemies or not core or not (core.connected or enemies:observing()) or enemies.applying then return end
+  if not observingSwarm() or enemies and enemies.applying then return end
   pcall(function()
     local h,k=ctx:get(),param:get()
     if not ok(h) or type(k)~="number" or k<0 or k%1~=0 or k>=#h.Particles then return end
+    if not enemies or not core.connected then
+      local slot=tostring(h:GetAddress()).."/"..tostring(k)
+      if enemies then enemies:death(slot,"event")
+      else W.origin6:death(slot,os.clock());W.origin6.v:lost(slot) end
+      return
+    end
     local who="event"
     local okRead,byMe=pcall(function()
       if not ok(W.controller) then return false end
@@ -2637,7 +2650,7 @@ local function support()
     log("enemy3 "..key.." registered="..tostring(hooks[key])..(okHook and "" or " "..tostring(pre):sub(1,160)))
   end
   -- This Blueprint is only in memory after the map streams in.
-  if core and not hooks.blueprint then
+  if (core or W.origin6) and not hooks.blueprint then
     local path="/Game/Blueprints/AI/Swarm/BP_SwarmHandler.BP_SwarmHandler_C:OnParticleDeath_Event"
     local done,pre,post=pcall(RegisterHook,path,nativeDeath)
     hooks.blueprint=done and ((type(pre)=="number" and pre>0) or (type(post)=="number" and post>0))
@@ -2646,14 +2659,15 @@ local function support()
   if not hooks.spawn then
     local success,pre,post=pcall(RegisterHook,"/Script/Voyage.VoyageSwarmHandler:SpawnParticle",function()end,
       function(ctx,result)
-        if not enemies or not core or not (core.connected or enemies:observing()) then return end
+        if not observingSwarm() then return end
         local slot=try(function()
           local h,k=ctx:get(),result:get()
           if ok(h) and type(k)=="number" and k>=0 and k<=1000000 and k%1==0 then
             return tostring(h:GetAddress()).."/"..tostring(k)
           end
         end)
-        if slot then enemies:spawnEvent(slot) end
+        if not enemies then W.origin6.v:spawnEvent(slot)
+        elseif slot or enemies:trackingInitial(os.clock()) then enemies:spawnEvent(slot) end
       end)
     hooks.spawn=success and type(post)=="number" and post>0
     log("enemy4 spawn hook="..tostring(hooks.spawn))
@@ -2859,7 +2873,14 @@ function W.tick(p, w, onPeer, vehicle)
     W.profile6=require("guest_profile").new({bag=xa.bag,replace=xa.replace,send=W.send,log=log})
   end
   try(W.profile6.early,W.profile6,now,Net.role,Net.connected)
-  if now - since < WARMUP then return end
+  if now - since < WARMUP then
+    if not W.origin6 then
+      W.origin6=require("swarm_origin").new(log)
+      support()
+    end
+    if hooks.spawn and hooks.blueprint then W.origin6:tick(w,p,now) end
+    return
+  end
   if not core then
     core = Core.new(api, Net.role)
     W.buildInit()
@@ -2874,7 +2895,7 @@ function W.tick(p, w, onPeer, vehicle)
       end)
       log("enemy3 swarm API: "..table.concat(names,","))
     end)
-    enemies = Enemy.new({nightSpawn=true,motion=true,playback=true,continuity=true,
+    enemies = Enemy.new({nightSpawn=true,motion=true,playback=true,continuity=true,initial=W.origin6,
       peer=function(t) return W.night5.peer(W,t) end,
       target=function(t,p) return W.night5.target(W,t,p) end,
       contact=W.night5.verify,
@@ -2886,7 +2907,7 @@ function W.tick(p, w, onPeer, vehicle)
     loot=function(p)
       if p and p.kind=="DA_SwarmTemplate_Night" then W.night5.mark(enemies,p,ma.now())
       else mobs:lootWindow(p) end
-    end},SwarmView.new(log))
+    end},W.origin6 and W.origin6.v or SwarmView.new(log))
     W.chests=require("chests").new(xa)
     W.inputs6=require("fabricator_inputs").new(W.chests,function(addr)
       local r=byAddr[addr]
@@ -2970,10 +2991,13 @@ function W.tick(p, w, onPeer, vehicle)
         fs[#fs+1]=v
       end
       try(W.chests.receive,W.chests,fs)
-    elseif t == "j\t" then
-      if #l <= 240 then
+    elseif t == "j\t" or l:sub(1,3)=="o6\t" then
+      if #l <= (k=="j" and 240 or 1500) then
         local f = {}
-        for v in (l .. "\t"):gmatch("([^\t]*)\t") do f[#f+1]=v end
+        for v in (l .. "\t"):gmatch("([^\t]*)\t") do
+          if #f>=13 then return end
+          f[#f+1]=v
+        end
         try(enemies.receive,enemies,f)
       end
     elseif t=="u\t" or t=="x\t" or t=="g\t" then

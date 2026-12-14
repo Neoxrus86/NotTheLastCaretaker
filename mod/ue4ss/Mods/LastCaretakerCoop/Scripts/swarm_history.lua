@@ -1,6 +1,7 @@
 -- Short read-only continuity window for already confirmed Night pairs.
 -- Host IDs never restart within this loaded world. Local "life" is an
 -- opaque generation table, not a native pointer, saved index or position.
+local Match=require("swarm_match")
 local J={}
 J.__index=J
 local NIGHT="DA_SwarmTemplate_Night"
@@ -68,7 +69,8 @@ function J:observe(obs,now,online)
       remove(self,r)
     elseif not p then
       -- A missing, unloaded or recycled slot alone can never prove a death.
-      if self.host and (recent(now,r.event,.56) or (obs.confirmed and obs.confirmed[slot])) then
+      if self.host and r.id<=Match.base and not (obs.disputed and obs.disputed[slot])
+          and (recent(now,r.event,.56) or (obs.confirmed and obs.confirmed[slot])) then
         self:receipt(r.id,now)
       end
       remove(self,r)
@@ -91,9 +93,12 @@ function J:shadow(e,r,now,afterCall)
   return {slot=r.slot,stamp=r.life,life=r.life,prev=r.prev,at=r.at,shadow=true}
 end
 function J:offline(e,now,world,pawn,primary)
-  if not self:observing(now) or now<self.nextOffline then return end
+  local initial=e.match and e:trackingInitial(now)
+  if not initial and not self:observing(now) or now<self.nextOffline then return end
   self.nextOffline=now+.18
-  self:observe(e.v:scan(world,pawn,primary,now),now,false)
+  local obs=e.v:scan(world,pawn,primary,now)
+  if initial then e.a.initial:observe(obs,now) end
+  self:observe(obs,now,false)
 end
 function J:receive(e,op,epoch,seq,room,id,now)
   if not id or id==0 or not epoch or epoch~=e.epoch or seq>e.seq or e.seq-seq>32 then return false end
@@ -129,6 +134,9 @@ function J:resolve(e,obs,now,bind,retire)
       r.live=now
       if link.count and link.count>=4 then r.firm=r.epoch end
     elseif not link and p and p.life==r.life and e.reserved[slot]==r.life
+        and (id<=Match.base or Match.ready(e,id,now) and Match.id(e,slot,p)==id
+          and (p.x-e.mate.x)^2+(p.y-e.mate.y)^2+(p.z-e.mate.z)^2<3400^2
+          and (p.x-e.origin.x)^2+(p.y-e.origin.y)^2+(p.z-e.origin.z)^2<3400^2)
         and e.v:sameLife(slot,r.life) and not e.dead[slot] and not e.removing[id] then
       if live then
         r.confirm,r.ask=nil,nil

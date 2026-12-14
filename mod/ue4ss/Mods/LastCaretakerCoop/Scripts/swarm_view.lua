@@ -184,15 +184,30 @@ local function inspect(self,s,handlers,history,wid,now)
     end
     for k,p in pairs(old.live) do
       if not g or not g.live[k] then
+        local slot=tostring(id).."/"..tostring(k)
         local why
         if not g then why="handler-lost"
+        elseif not old.name or old.name~=g.name then why="handler"
+        elseif self.unkeyed or self.births[slot] then why="possible-reuse" end
+        -- Keep a preceding BP event from outliving its local generation.
+        -- A different, identified spawn only invalidates counter inference.
+        if why then
+          s.disputed=s.disputed or {}
+          s.disputed[slot]=true
+          if why=="possible-reuse" and not self.unkeyed and self.births[slot]==1
+              and self.gone[slot] and prev.clean and s.clean and p.kind==NIGHT
+              and prev.now<now and now-prev.now<.6 then
+            s.queued=s.queued or {}
+            s.queued[slot]={life=p.life,tid=p.tid}
+          end
         elseif not (now>prev.now and now-prev.now<0.65) then why="gap"
         elseif old.localRemoval then why="local-remove"
+        elseif self.birthCount>0 then why="concurrent-birth"
         else
           if not flags then flags=safe(released,handlers[id],g) or "array-read" end
           why=evidence(old,g,k,p,removed,added,flags)
         end
-        if why=="confirmed" then s.confirmed[tostring(id).."/"..tostring(k)]=true end
+        if why=="confirmed" then s.confirmed[slot]=true end
         local key=p.kind..":"..why
         events[key]=(events[key] or 0)+1
       end
@@ -245,6 +260,19 @@ local function generations(self,s,history,refs,wid,now)
     member.life=p.life
     member.born=certain and not same and (self.births[slot]==1 or
        (self.unkeyed and not self.births[slot] and not old))
+    -- A known transition is not a death. Expose only the prior local
+    -- generation to the consumer that also saw the pre-spawn BP event.
+    if old and self.gone[slot] and not self.unkeyed and self.births[slot]==1
+        and old.kind==NIGHT and p.kind==NIGHT and old.tid==p.tid
+        and member.born and old.life~=member.life then
+      member.replaces=old.life
+    elseif certain and not old and prev.queued and prev.queued[slot]
+        and not self.unkeyed and not self.births[slot] and not self.gone[slot]
+        and p.kind==NIGHT and prev.queued[slot].tid==p.tid then
+      -- The new particle was queued last scan. Its key became active
+      -- on this one. Keep the link for a single observation only.
+      member.replaces=prev.queued[slot].life
+    end
   end
   s.birthCount,s.changed= self.birthCount,added
 end
@@ -302,7 +330,7 @@ local function collect(self,world,pawn,primary,report,now)
   end
   generations(self,s,history,refs,wid,now)
   inspect(self,s,handlers,history,wid,now)
-  self.history.clean=s.clean
+  self.history.clean,self.history.queued=s.clean,s.queued
   self.pawnId=safe(address,pawn)
   if report then
     safe(self.log,string.format("swarm view groups=%d active=%d unloaded=%d free=%d partial=%s unknown=%d reasons=%s types=%s",
