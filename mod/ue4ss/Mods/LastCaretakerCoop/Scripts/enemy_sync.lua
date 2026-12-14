@@ -827,13 +827,14 @@ end
 -- first three scans after it returns. Hold only the consumed native ticket.
 -- Two fresh frames, the same stationary guest and an absent, unrecycled
 -- local slot are required. T still goes through normal host adjudication.
-local function hold(self,k,d,now,obs)
+local function hold(self,k,d,now,obs,sent)
   if not d.proof or not d.impact or d.evidence~="touch" or self.heldTouch[d.id]
       or not enabled(self) or self.spawnFault or not obs.clean or obs.groups~=1 or obs.unknown~=0
       or obs.members[k] or not obs.origin or now<d.at or now-d.at>.32
       or dist(obs.origin,d.impact)>=155^2 or size(self.heldTouch)>=12 then return end
   self.heldTouch[d.id]={at=d.at,p=d.impact,from=point(obs.origin),slot=k,start=self.seq,birth=d.proof}
-  self.a.log("enemy6 holding verified contact id="..d.id)
+  if sent then self.heldTouch[d.id].sent=now
+  else self.a.log("enemy6 holding verified contact id="..d.id) end
   return true
 end
 local function deliver(self,now,obs)
@@ -843,17 +844,25 @@ local function deliver(self,now,obs)
         or now<d.at or now-d.at>4.2 or self.spawnFault or not obs.origin or dist(d.from,obs.origin)>=95^2
         or obs.members[d.slot] or self.links[id] or self.removing[id] or self.retired[id]
         or r and (r.ended or r.p.kind~=NIGHT)
-    if not cancel and self.mate and dist(self.mate,obs.origin)>360^2 and dist(self.mate,d.p)>265^2
+    -- Reverse stall: a T sent while the guest's output is blocked
+    -- expires at the host. Only retry while new host positions still
+    -- put this ID here. Never resend damage, a K or a motion sample.
+    if not cancel and (not d.sent or now-d.sent>=.62)
+        and self.mate and dist(self.mate,obs.origin)>360^2 and dist(self.mate,d.p)>265^2
         and self.stats and self.stats.groups==1 and self.stats.unknown==0
         and r and r.previous and r.seq>d.start+1 and self.seq-r.seq<=1 and now>=r.t and now-r.t<.27
         and dist(r.p,r.previous)<155^2 and dist(r.p,obs.origin)<185^2 and dist(r.p,d.p)<185^2 then
-      self.heldTouch[id]=nil
       self:emit("T",{id=id,p=d.p})
-      self.a.send("j","R",self.epoch,self.seq,id,d.birth,"reported")
-      self.a.log("enemy6 submitted held contact id="..id)
-    elseif cancel then
+      if not d.sent then
+        self.a.send("j","R",self.epoch,self.seq,id,d.birth,"reported")
+        self.a.log("enemy6 submitted held contact id="..id)
+      else
+        self.a.log("enemy6 rechecked live contact id="..id)
+      end
+      d.sent=now
+    elseif cancel or (d.sent and not r and now-d.sent>1.4) then
       self.heldTouch[id]=nil
-      self.a.log("enemy6 dropped held contact id="..id)
+      if not d.sent then self.a.log("enemy6 dropped held contact id="..id) end
     end
   end
 end
@@ -924,12 +933,12 @@ function E:follow(now,obs,rows)
       end
       self.a.log("enemy3 guest native death id="..d.id.." type="..r.p.kind.." via="..d.evidence)
     end
-    local held=not reported and not (r and r.ended) and hold(self,k,d,now,obs)
+    local held=not (r and r.ended) and hold(self,k,d,now,obs,reported)
     -- Even if a just retired slot is already reused by the same template,
     -- never forward an old host removal to the new occupant.
     if link and link.slot==k then
       self.links[d.id],self.pending[d.id]=nil,nil
-      if link.stamp and not held then status(self,d.id,reported and "reported" or "lost","local death via="..d.evidence) end
+      if link.stamp and (reported or not held) then status(self,d.id,reported and "reported" or "lost","local death via="..d.evidence) end
       if r then r.notified=true end
     end
   end

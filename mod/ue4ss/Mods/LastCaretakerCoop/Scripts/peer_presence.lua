@@ -81,9 +81,10 @@ local function decimal(s)
   if n and math.abs(n)<1e8 then return n end
 end
 function P:pose(now,raw)
+  local previous=self.last
   self.last=nil
   if type(raw)~="string" or #raw>500 or type(now)~="number" then return end
-  local n,x,y,z=0
+  local n,x,y,z,jump,speed=0
   for s in (raw..","):gmatch("([^,]*),") do
     n=n+1
     if n>13 then return end
@@ -92,10 +93,21 @@ function P:pose(now,raw)
     else
       local v=decimal(s)
       if not v or ((n==6 or n==7) and v~=0 and v~=1) then return end
-      if n==1 then x=v elseif n==2 then y=v elseif n==3 then z=v end
+      if n==1 then x=v elseif n==2 then y=v elseif n==3 then z=v elseif n==6 then jump=v elseif n==8 then speed=v end
     end
   end
-  if n==8 or n==13 then self.last={x=x,y=y,z=z,t=now} end
+  if n==8 or n==13 then
+    local last={x=x,y=y,z=z,t=now}
+    -- Only an on-foot, continuously stationary guest qualifies. Compare
+    -- against the start of the interval so slow drift cannot qualify.
+    if n==8 and jump==0 and speed>=0 and speed<4 then
+      local s=previous and previous.still
+      if s and previous.t<=now and now-previous.t<1.5
+          and (s.x-x)^2+(s.y-y)^2+(s.z-z)^2<15^2 then last.still=s
+      else last.still={x=x,y=y,z=z,t=now} end
+    end
+    self.last=last
+  end
 end
 local function nearby(a,p)
   local l=a:K2_GetActorLocation()
@@ -244,9 +256,26 @@ local function scan(self,p,x,now)
       x.visual or "-",safe(observed,p) or "-",safe(observed,x.a) or "-",host,peer,n,near,aggro,seen,matched,failed))
   end
 end
+-- Preserve an existing attraction during a short one-way stall. Do not
+-- offer a new target, renew the pose or authorize a kill from stale data.
+local function holding(x,l,now,w,p,a)
+  if not x or not x.attractor or not l.still or l.t-l.still.t<1.6
+      or now-l.t>5.2 or address(w)~=x.wid or not actor(p,x.wid) or not dummy(a,x.wid)
+      or address(a)~=x.id or address(p)==x.id or name(a)~=name(p)
+      or not a:IsAlive() or not p:IsAlive() then return false end
+  local q=a:K2_GetActorLocation()
+  local c=swarm(a)
+  return (l.x-q.X)^2+(l.y-q.Y)^2+(l.z-q.Z)^2<80^2
+      and c and c.Enabled==true and #c.AttractedParticles>0 and #c.AttractedParticles<=256
+end
 function P:tick(now,world,pawn,a,isHost,connected)
   local last=self.last
   expire(self,connected and not isHost and last and now or nil)
+  if connected and isHost and last and now-last.t>1.8
+      and safe(holding,self.tracked,last,now,world,pawn,a) then
+    if not last.held then self.log("peer6 retaining stationary swarm target");last.held=true end
+    return
+  end
   if not connected or not last or now<last.t or now-last.t>1.8 then
     if self.tracked or self.last then self:reset() end
     return

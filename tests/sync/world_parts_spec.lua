@@ -278,5 +278,25 @@ for _,s in ipairs({pose..",foo",pose..",?",pose..",boat,1,2,3,4,5",
 end
 target:pose(12.4,pose..",TestBoAt_1,1,2,3,4")
 assert(target.last and target.last.x==1)
+-- Keep only existing attraction of an already verified, still avatar.
+worlds={}
+local function stand(last)
+  target:reset()
+  attract.AttractedParticles={3}
+  peer.x=1
+  for t=20,22 do target:pose(t,t==22 and last or pose);call(t,true,true) end
+  assert(attract.Enabled)
+end
+stand(pose);call(26.7,true,true)
+assert(attract.Enabled and target.last.held and target.last.t==22)
+assert(target:interest({X=1,Y=2,Z=3},26.7)>1e8)
+call(27.4,true,true);assert(not attract.Enabled)
+stand(pose);call(24,true,true);call(24.1,true,false);assert(not attract.Enabled)
+stand(pose);attract.AttractedParticles={};call(24,true,true);assert(not attract.Enabled)
+stand(pose);peer.x=150;call(24,true,true);assert(not attract.Enabled)
+for _,input in ipairs({"1,2,3,4,5,0,0,23","1,2,3,4,5,1,0,0","25,2,3,4,5,0,0,0",
+    pose..",boat,1,2,3,4"}) do
+  stand(input);call(24,true,true);assert(not attract.Enabled)
+end
 FindAllOf,StaticFindObject=originalFind,originalStatic
 print("ST4 simulated UE4SS OK, native queues untouched, activity gated by pose and role")

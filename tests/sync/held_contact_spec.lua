@@ -70,7 +70,7 @@ local function paused(fault)
  if fault=="late" then t=t+4.3 end
  if fault=="otherHost" then e.mate=at(-28) end
  e.atB=t
- for s=seq+1,seq+5 do
+ for s=seq+1,seq+(fault=="long" and 70 or 5) do
    t=t+.10
    e.seq=s
    local p=at(fault=="far" and -355 or -60)
@@ -78,16 +78,19 @@ local function paused(fault)
        ended=fault=="ended" and t or nil}
    e:follow(t,obs,{})
  end
- local count=0
+ local count,last=0,nil
  for _,f in ipairs(sent) do
    if f[2]=="T" then
-     assert(f[5]==7 and tonumber(f[7])==-25 and f[4]==seq+2)
+     assert(f[5]==7 and tonumber(f[7])==-25 and (last and f[4]-last>=6 or not last and f[4]==seq+2))
+     last=f[4]
      count=count+1
    end
  end
  return count
 end
 assert(paused()==1)
+local repeated=paused("long")
+assert(repeated>1 and repeated<=7)
 for _,bad in ipairs({"noHit","noA","expired","other","dirty","young","reset","late","moved","otherHost","reuse","ended","far"})do
  assert(paused(bad)==0,bad)
 end
