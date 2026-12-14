@@ -140,7 +140,7 @@ local function boxKey(a)
   if n:find("_UAID_", 1, true) then return n end
 end
 W.fab4 = require("fabricator_visual").new(log, function(l) W.send(l) end, boxKey)
-W.peer4 = require("peer_presence").new(log)
+W.peer4 = require("peer_presence").new(log,W)
 W.night5 = require("night_contact")
 W.watch5 = require("night_watch").new(log)
 W.helm6=require("helm_sync").new(log)
@@ -757,18 +757,20 @@ local function learn(inv)
     all:ForEach(function(_, e) each(e) end)
   end
 end
-function xa.read(h)
+function xa.read(h,slot)
   return (try(function()
     local inv = h.inv
     if not ok(inv) or not ok(h.a) or dying(h.a) then return end
-    local out, miss = {}, false
+    local out, miss, skipped = {}, false, 0
     local function pass()
-      out, miss = {}, false
+      out, miss, skipped = {}, false, 0
       inv.Items:ForEach(function(k, v)
         local s = v:get()
         local d = s.Data
         local n = d.ItemCount
         if n > 0 then
+          -- Count the entire map, but decode only the next removal on a recheck.
+          if slot~=nil and k:get()~=slot then skipped=skipped+1;return end
           local name = s.AssetName:ToString()
           local p = itemPath[name]
           if not p then miss = true end
@@ -791,7 +793,7 @@ function xa.read(h)
     if miss then return end
     local n=try(function()return inv:GetNumOccupiedSlots()end)
     if type(n)=="number" and n>=0 then
-      local count=0;for _ in pairs(out)do count=count+1 end
+      local count=skipped;for _ in pairs(out)do count=count+1 end
       if count~=n then return end
     end
     return out
@@ -871,10 +873,19 @@ function xa.write(h,want,expected)
       empty=codec(rest)
     end
     local removed=false
+    -- On a refusal, compensate only slots we actually changed. A callback
+    -- may have replaced an item even if the native call reported failure.
+    local cleared,added={},{}
     local function replace(from,to,only)
       for s in pairs(only or changed) do
         if from[s] and not eq(from[s],to[s]) then
+          -- A native callback from an earlier removal may replace this slot.
+          if removed and not only then
+            local actual=xa.read(h,s)
+            if not actual or not eq(actual[s],from[s]) then return false end
+          end
           if inv:RemoveSlot(s,from[s].n,true)==false then return false end
+          if not only then cleared[s]=true end
           removed=true
         end
       end
@@ -890,8 +901,15 @@ function xa.write(h,want,expected)
           if expected then
             local actual=xa.read(h)
             if not actual or codec(actual)~=empty then return false end
+          elseif only then
+            local actual=xa.read(h)
+            if not actual or actual[s] then return false end
           end
-          if inv:AddToSlot(items[a.path],s,d,true)~=a.n then return false end
+          local n=inv:AddToSlot(items[a.path],s,d,true)
+          if not only and type(n)=="number" and n>0 and n<=a.n then
+            added[s]={n=n,path=a.path,flags=a.flags,hex=a.hex}
+          end
+          if n~=a.n then return false end
         end
       end
       return true
@@ -911,8 +929,12 @@ function xa.write(h,want,expected)
         if codec(after)==initial then break end
         if expected and (not removed or codec(after)~=empty) then break end
         for s in pairs(changed) do
-          if not eq(after[s],have[s]) then
-            pcall(replace,after,have,{[s]=true})
+          if not eq(after[s],have[s]) and (not have[s] or cleared[s]) then
+            local current=xa.read(h)
+            if current and (not current[s] or eq(current[s],added[s]))
+                and (not expected or codec(current)==empty) then
+              pcall(replace,current,have,{[s]=true})
+            end
           end
         end
       end
@@ -962,7 +984,7 @@ function xa.replace(expected,items)
   if not ok(a) then return false end
   local inv=a:GetInventoryComponent(1)
   if not ok(inv) or inv.Type~=1 then return false end
-  local h={inv=inv,a=a,personal=true}
+  local h={inv=inv,a=a,personal=true,observed=expected}
   local current=xa.read(h)
   return current and Boxes.format(current)==expected and xa.write(h,items)
 end
@@ -2213,6 +2235,18 @@ local function fabKey(a)
   local l = a:K2_GetActorLocation()
   return string.format("fab/%.0f,%.0f,%.0f", l.X / 50, l.Y / 50, l.Z / 50)
 end
+local function uniqueFab(key)
+  if not key or #key==0 or #key>400 or not ok(world) then return end
+  local match
+  for _, a in pairs(FindAllOf("VoyageFabricator") or {}) do
+    if ok(a) and not dying(a) and a:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C"
+       and ok(a:GetWorld()) and a:GetWorld():GetAddress()==world:GetAddress() and fabKey(a)==key then
+      if match then return end
+      match=a
+    end
+  end
+  return match
+end
 function W.fabEvent(a, fn)
   if fabEcho or not core or not core.connected or not ok(a) or not ok(pawn) then return end
   if fn == "OnFabricationFinished" and W.buildNotice then try(W.buildNotice, a) end
@@ -2225,26 +2259,29 @@ function W.fabEvent(a, fn)
   -- Construction placement holograms are transient. A duplicate completion
   -- event can create a second native job. Send only the finished body via u.
   if a:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C" then
-    W.send("a\t" .. fabKey(a) .. "\t" .. fn)
+    local key=fabKey(a)
+    local match=uniqueFab(key)
+    if match and match:GetAddress()==a:GetAddress() then
+      W.send("a\t" .. key .. "\t" .. fn)
+    end
   end
 end
 
 function W.extraReceive(k, f)
   if not core then return end
   if k == "a" then
+    if #f~=2 then return end
     local key, fn = f[1], f[2]
     if not key or #key > 400 or not (fn == "OnFabricationStarted" or fn == "OnFabricationFinished" or fn == "OnFabricationCancelled" or fn == "OnFabricationPaused" or fn == "OnFabricationResumed") then return end
-    for _, a in pairs(FindAllOf("VoyageFabricator") or {}) do
-      if ok(a) and not dying(a) and a:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C"
-         and ok(a:GetWorld()) and a:GetWorld():GetAddress()==world:GetAddress() and fabKey(a) == key then
-        fabEcho = true
-        local good, err = pcall(function() a[fn](a) end)
-        fabEcho = false
-        log("fabricator " .. fn .. " from the friend: " .. (good and "ok" or tostring(err)))
-        return
-      end
+    local a=uniqueFab(key)
+    if a then
+      fabEcho = true
+      local good, err = pcall(function() a[fn](a) end)
+      fabEcho = false
+      log("fabricator " .. fn .. " from the friend: " .. (good and "ok" or tostring(err)))
+      return
     end
-    log("fabricator not found here: " .. key)
+    log("fabricator absent or ambiguous")
     return
   end
   if k == "h" then
@@ -2924,6 +2961,35 @@ local function scan()
   scanned2 = true
 end
 
+-- During world warmup, observe only nearby player boxes. No networking,
+-- actor registration or writes until the normal scanner owns their keys.
+function xa.chestId(h)
+  return try(function()
+    if ok(h.a) and ok(h.inv) and not dying(h.a) then
+      return tostring(h.a:GetAddress()).."/"..tostring(h.inv:GetAddress())
+    end
+  end)
+end
+function W.observeChests(now)
+  if not Net.connected or Net.role~="C" or W.profile6.ticket or not ok(world) or not ok(pawn) then return end
+  W.chests=W.chests or require("chests").new(xa)
+  if now<(W.chests.nextEarly or 0) then return end
+  W.chests.nextEarly=now+1
+  local wid=world:GetAddress()
+  for _,inv in pairs(FindAllOf("VoyageBaseInventoryComponent") or {}) do
+    try(function()
+      if not ok(inv) or inv:GetWorld():GetAddress()~=wid or inv.Type~=4 then return end
+      local a=inv:GetOwner()
+      if not ok(a) or dying(a) then return end
+      local kind=a:GetClass():GetFName():ToString()
+      if not kind:match("^BP_Inventory_PlayerBox[%w_]*_C$") then return end
+      local h={a=a,inv=inv}
+      if (xa.distance(h) or 1e9)>=1600 then return end
+      local id=idOf(a)
+      if id then W.chests:observeStart(id..":"..kind,h) end
+    end)
+  end
+end
 function W.tick(p, w, onPeer, vehicle)
   driving = vehicle
   local now = os.clock()
@@ -2936,6 +3002,7 @@ function W.tick(p, w, onPeer, vehicle)
   end
   try(W.profile6.early,W.profile6,now,Net.role,Net.connected)
   if now - since < WARMUP then
+    if now-since>=2 then try(W.observeChests,now) end
     if not W.origin6 then
       W.origin6=require("swarm_origin").new(log)
       support()
@@ -2960,6 +3027,7 @@ function W.tick(p, w, onPeer, vehicle)
     enemies = Enemy.new({nightSpawn=true,motion=true,playback=true,continuity=true,initial=W.origin6,
       peer=function(t) return W.night5.peer(W,t) end,
       target=function(t,p) return W.night5.target(W,t,p) end,
+      assignment=function(t,p) return W.night5.assignment(W,t,p) end,
       contact=W.night5.verify,
       shared=function() return W.watch5.active end,
       lifetime=function()
@@ -2970,7 +3038,8 @@ function W.tick(p, w, onPeer, vehicle)
       if p and p.kind=="DA_SwarmTemplate_Night" then W.night5.mark(enemies,p,ma.now())
       else mobs:lootWindow(p) end
     end},W.origin6 and W.origin6.v or SwarmView.new(log))
-    W.chests=require("chests").new(xa)
+    W.chests=W.chests or require("chests").new(xa)
+    if W.chests.start then log("chest6 observed before sync count="..W.chests.start.n) end
     W.deckBoxes6=require("deck_boxes").new(core,W.chests,W.deckBoxSample,W.deckBoxFollow)
     W.inputs6=require("fabricator_inputs").new(W.chests,function(addr)
       local r=byAddr[addr]

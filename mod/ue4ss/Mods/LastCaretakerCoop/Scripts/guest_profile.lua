@@ -7,6 +7,10 @@ local P={}
 P.__index=P
 local queued
 local MAX=64*1024*1024
+-- Main loop runs every 40 ms at best. Keep the original 128 KiB per tick,
+-- allowing 80 ms per slice plus startup slack. A 64 MiB image takes 512 ticks.
+local SLICE=128*1024
+local OFFER_MS=50000
 
 -- Two integer accumulators over the exact bytes sent by the bridge.
 -- Use 8-byte words for large saves. Include length and the partial tail.
@@ -30,23 +34,33 @@ local function digest(s)
   return seal(a,b,#s)
 end
 local function key(s)return type(s)=="string" and #s==32 and s:match("^%x+$") and s:lower()==s end
-local function image(path,step)
-  local file=io.open(path,"rb")
-  if not file then return end
+local function scan(file,job)
   local size=file:seek("end")
-  if not size or size<1 or size>MAX or file:seek("set",0)~=0 then file:close();return end
   local a,b,n=0xcbf29ce484222325,0x243f6a8885a308d3,0
+  if job and job.size then
+    if size~=job.size then return end
+    a,b,n=job.a,job.b,job.n
+  end
+  if not size or size<1 or size>MAX or file:seek("set",n)~=n then return end
   while n<size do
     local want=math.min(size-n,32768)
     local data=file:read(want)
-    if not data or #data~=want then file:close();return end
+    if not data or #data~=want then return end
     a,b=fold(a,b,data,#data)
     n=n+want
-    if step and n<size and n%131072==0 then coroutine.yield() end
+    if job and n<size and n%SLICE==0 then
+      job.size,job.a,job.b,job.n=size,a,b,n
+      return false -- unfinished, no file handle retained between ticks
+    end
   end
-  local good=file:seek("end")==size
-  file:close()
-  if good then return seal(a,b,n) end
+  if file:seek("end")==size then return seal(a,b,n) end
+end
+local function image(path,job)
+  local file=io.open(path,"rb")
+  if not file then return end
+  local ok,value=pcall(scan,file,job)
+  local closed=file:close()
+  if ok and closed then return value end
 end
 local function encode(t)
   if not t then return end
@@ -171,29 +185,31 @@ local function settled(self,now,span)
 end
 local function offer(self,o,now)
   local age=math.ceil(1000*(now-o.at))
-  if age<0 or age>8000 then self.offer=nil;return end
-  self.api.send("p6\tS\t"..o.save.."\t"..o.expected.."\t"..age)
+  if age<0 or age>OFFER_MS then self.offer=nil;return end
+  self.api.send("p6\tS\t"..o.save.."\t"..o.expected.."\t"..age.."\t"..o.token)
   o.due=now+1.5
 end
 function P:receive(line,role,now)
   if type(line)~="string" or #line>95 then return false end
   if role=="H" then
-    local id,answer=line:match("^p6\tA\t(%x+)\t([a-z]+)$")
-    if not self.offer or id~=self.offer.save or (answer~="ok" and answer~="skip") then return false end
+    local id,token,answer=line:match("^p6\tA\t(%x+)\t(%x+)\t([a-z]+)$")
+    if not self.offer or id~=self.offer.save or token~=self.offer.token
+        or (answer~="ok" and answer~="skip") then return false end
     self.offer=nil
     local slot=self.slot and self.slot:match("^%d+/%d+_(%d)$")
     local suffix=slot and " for slot "..slot or ""
     note(self,(answer=="ok" and "guest checkpoint confirmed" or "guest checkpoint skipped")..suffix)
     return true
   end
-  local id,expected,age=line:match("^p6\tS\t(%x+)\t(%x+)\t(%d+)$")
-  if role~="C" or not self.user or not key(id) or not key(expected) or #age>4 or tonumber(age)>8000 then return false end
-  if self.result and self.result.save==id then
+  local id,expected,age,token=line:match("^p6\tS\t(%x+)\t(%x+)\t(%d+)\t([a-f0-9]+)$")
+  if role~="C" or not self.user or not key(id) or not key(expected) or #token~=16
+      or #age>5 or tonumber(age)>OFFER_MS then return false end
+  if self.result and self.result.save==id and self.result.token==token then
     if self.result.expected~=expected then return false end
     self.api.send(self.result.line);return true
   end
   if self.pending or now<(self.acceptAt or 0) then return false end
-  self.pending={user=self.user,save=id,expected=expected,at=now,need=1.25+tonumber(age)/1000,bag=self.bag}
+  self.pending={user=self.user,save=id,token=token,expected=expected,at=now,need=1.25+tonumber(age)/1000,bag=self.bag}
   self.acceptAt=now+1.5
   return true
 end
@@ -216,8 +232,8 @@ local function guest(self,now,slot)
   self.pending=nil
   local ok=r.user==user and now-r.at<2 and r.bag==self.bag and settled(self,r.at,r.need)
     and not self.ticket and write(user,r.save,r.expected,self.bag)
-  local line="p6\tA\t"..r.save.."\t"..(ok and "ok" or "skip")
-  self.result={save=r.save,expected=r.expected,line=line}
+  local line="p6\tA\t"..r.save.."\t"..r.token.."\t"..(ok and "ok" or "skip")
+  self.result={save=r.save,token=r.token,expected=r.expected,line=line}
   self.api.send(line)
   note(self,ok and "saved local checkpoint" or "skipped unstable or conflicting checkpoint")
 end
@@ -236,7 +252,7 @@ local function host(self,now,slot,stamp,last,age)
     if not path:match("^%a:/") or path:sub(-#ending)~=ending or path:find("..",1,true) then
       note(self,"unavailable save path");return
     end
-    self.job={at=now-age,bag=self.bag,due=now+.35,run=coroutine.create(function()return image(path,true)end)}
+    self.job={at=now-age,bag=self.bag,due=now+.35,path=path}
   end
   local o=self.offer
   if o and now>=o.due then offer(self,o,now) end
@@ -244,17 +260,21 @@ end
 local function work(self,now)
   local job=self.job
   if not job or now<job.due then return end
-  if now-job.at>7 or job.bag~=self.bag or not settled(self,job.at,1) then
+  if now-job.at>7+.08*math.ceil((job.size or 0)/SLICE) then
+    self.job=nil;note(self,"save image timed out");return
+  end
+  if job.bag~=self.bag or not settled(self,job.at,1) then
     self.job=nil;note(self,"host changed during save");return
   end
-  local good,id=coroutine.resume(job.run)
-  if coroutine.status(job.run)~="dead" then return end
+  local id=image(job.path,job)
+  if id==false then return end
   self.job=nil
   local slot,stamp=state(self)
-  if not good or not key(id) or stamp~=self.stamp or slot~=self.slot then
+  if not key(id) or stamp~=self.stamp or slot~=self.slot then
     note(self,"save image unavailable");return
   end
-  self.offer={save=id,expected=digest(job.bag),at=job.at}
+  -- Identical bytes can recur. Only retry an ACK for the same save event.
+  self.offer={save=id,expected=digest(job.bag),at=job.at,token=digest(slot..":"..stamp):sub(1,16)}
   offer(self,self.offer,now)
   note(self,"checkpoint offered")
 end

@@ -31,18 +31,52 @@ function C.peer(w,now)
      or avatar:IsActorBeingDestroyed() or valid(avatar:GetController()) or avatar.bCanBeDamaged~=false
      or avatar:GetActorEnableCollision() or not avatar:IsAlive() then return end
  local q=copy(avatar:K2_GetActorLocation())
- if close(q,x.last,800) then return q,avatar end
+ if close(q,x.last,800) then
+  q.blockContact=not x:aligned(now,q.x,q.y,q.z)
+  q.actor,q.owner=id(avatar),id(a)
+  q.reported={x=x.last.x,y=x.last.y,z=x.last.z}
+  -- These references never leave this process. A transition requires the
+  -- same two characters and a fresh on-foot position before and after it.
+  if not x.last.deck and x.last.speed and x.last.speed>=0 and x.last.speed<4 and now-x.last.t<1.25 then
+   q.foot={x=x.last.x,y=x.last.y,z=x.last.z}
+   q.poseEpoch=x.last.poseEpoch
+  end
+  return q,avatar
+ end
 end
 local function attracted(a,k)
  local c=a.VoyageSwarmAttractor
  if not own(c,a) or not c.Enabled then return end
  local t=c.AttractedParticles
  if #t>256 then return end
- for i=1,#t do if i<=#t and key(t[i])==k then return true end end
+ local n,found=#t,false
+ for i=1,n do
+  if i>#t then return end
+  local v=key(t[i])
+  if v==nil then return end
+  if v==k then
+   if found then return end
+   found=true
+  end
+ end
+ if n==#t then return found end
+end
+-- Do not interpret "too far", a read error, or a competing local target
+-- as a release. The special recheck needs an observed absence in the list.
+function C.assignment(w,now,p)
+ local q,actor=C.peer(w,now)
+ local ownActor=localActor(w)
+ -- During avatar interpolation a conflict still vetoes the request.
+ -- The caller cannot use a selection or its absence until aligned.
+ if actor and ownActor and attracted(ownActor,p.pk)==false then
+  return attracted(actor,p.pk)
+ end
 end
 function C.target(w,now,p)
  local q,actor=C.peer(w,now)
- return actor and close(q,p,175) and attracted(actor,p.pk)
+ if not actor or q.blockContact or not close(q,p,175) or not attracted(actor,p.pk) then return end
+ local host=localActor(w)
+ return host and attracted(host,p.pk)==false
 end
 -- OnTakeAnyDamageHandler runs on the character before the particle's BP
 -- death. Record a bounded, one-use ticket for that handler only. In a crowd

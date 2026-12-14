@@ -69,9 +69,10 @@ function P:reset()
   self.aim,self.noteAt={},0
   withdraw(self)
   self.last,self.timerBeat,self.next,self.report=nil,nil,0,0
+  self.poseEpoch=(self.poseEpoch or 0)+2
 end
-function P.new(log)
-  local self=setmetatable({log=log},P)
+function P.new(log,sync)
+  local self=setmetatable({log=log,sync=sync},P)
   self:reset()
   return self
 end
@@ -82,22 +83,36 @@ local function decimal(s)
 end
 function P:pose(now,raw)
   local previous=self.last
+  -- Invalidate even if this P is malformed and a valid one follows it
+  -- in the same network batch. Large steps are counted before smoothing.
+  local prior=self.poseEpoch
+  self.poseEpoch=prior+1
   self.last,self.timerBeat=nil,nil
   if type(raw)~="string" or #raw>500 or type(now)~="number" then return end
-  local n,x,y,z,jump,speed=0
+  local n,x,y,z,jump,speed,deck,dx,dy,dz=0
   for s in (raw..","):gmatch("([^,]*),") do
     n=n+1
     if n>13 then return end
     if n==9 then
       if not s:match("^[%w_]+$") then return end
+      deck=s
     else
       local v=decimal(s)
       if not v or ((n==6 or n==7) and v~=0 and v~=1) then return end
-      if n==1 then x=v elseif n==2 then y=v elseif n==3 then z=v elseif n==6 then jump=v elseif n==8 then speed=v end
+      if n==1 then x=v elseif n==2 then y=v elseif n==3 then z=v elseif n==6 then jump=v elseif n==8 then speed=v
+      elseif n==10 then dx=v elseif n==11 then dy=v elseif n==12 then dz=v end
     end
   end
   if n==8 or n==13 then
-    local last={x=x,y=y,z=z,t=now}
+    local last={x=x,y=y,z=z,t=now,speed=speed,jump=jump==1,deck=deck,dx=dx,dy=dy,dz=dz}
+    if not deck and speed>=0 and speed<4 then
+      local start=previous and previous.anchor
+      if start and previous.t<=now and now-previous.t<1.25
+          and (x-start.x)^2+(y-start.y)^2+(z-start.z)^2<48^2 then
+        self.poseEpoch,last.anchor=prior,start
+      else last.anchor={x=x,y=y,z=z} end
+      last.poseEpoch=self.poseEpoch
+    end
     -- Only an on-foot, continuously stationary guest qualifies. Compare
     -- against the start of the interval so slow drift cannot qualify.
     if n==8 and jump==0 and speed>=0 and speed<4 then
@@ -108,6 +123,31 @@ function P:pose(now,raw)
     end
     self.last=last
   end
+end
+-- The engine avatar may still be interpolating from a previous packet.
+-- Keep that avatar for motion, but do not use it as new combat evidence.
+local function aligned(self,now,x,y,z)
+  local q=self.last
+  if not q or now<q.t or q.speed<0 or now-q.t>((q.deck or q.jump or q.speed>=4) and .60 or 1.8) then return false end
+  local limit=q.jump and 180 or math.min(165,95+.12*q.speed)
+  local tx,ty,tz=q.x,q.y,q.z
+  if q.deck then
+    -- Use the same full deck transform as the display. Never substitute
+    -- a different boat or let a local transform mask an old world pose.
+    if (tx-x)^2+(ty-y)^2+(tz-z)^2>=320^2 then return false end
+    local w=self.sync
+    local boat=w and w.boatPose(q.deck)
+    if not boat then return false end
+    tx,ty,tz=w.deck.toWorld(boat,q.dx,q.dy,q.dz,0)
+  end
+  return (tx-x)^2+(ty-y)^2+(tz-z)^2<limit^2
+end
+function P:aligned(now,x,y,z)
+  return safe(aligned,self,now,x,y,z)==true
+end
+local function alignedActor(self,now,a)
+  local v=a:K2_GetActorLocation()
+  return self:aligned(now,v.X,v.Y,v.Z)
 end
 local function nearby(a,p)
   local l=a:K2_GetActorLocation()
@@ -146,7 +186,7 @@ function P:target(a,p,other,w,now)
   local v=c and address(c.CurrentTarget)
   if not v then return end
   if v==address(p) and p:IsAlive()==true then return "H" end
-  if v==address(other) and dummy(other,wid) and self:interest(other:K2_GetActorLocation(),now)<850 then return "C" end
+  if v==address(other) and dummy(other,wid) and self.last and now-self.last.t<1.25 and alignedActor(self,now,other) then return "C" end
 end
 local function releaseAim(x)
   if not x or x.tag~="H" or not actor(x.c,x.wid) or address(x.c)~=x.cid
@@ -168,6 +208,7 @@ function P:follow(a,p,other,w,now,tag)
      or self:interest(other:K2_GetActorLocation(),now)>850 then return end
   local c=simple(a,wid)
   if not c then return end
+  if tag=="H" and not alignedActor(self,now,other) then return end
   local target=tag=="H" and other or p
   local cid,tid=address(c),address(target)
   local prev=self.aim[cid]
@@ -312,7 +353,7 @@ function P:tick(now,world,pawn,a,isHost,connected)
     self.report=now
   end
   if safe(syncAttractor,pawn,a) then x.attractor=true end
-  if now>=x.scan then
+  if now>=x.scan and safe(alignedActor,self,now,x.a) then
     x.scan=now+1.5
     safe(scan,self,pawn,x,now)
   end

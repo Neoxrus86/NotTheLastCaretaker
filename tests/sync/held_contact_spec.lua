@@ -79,8 +79,10 @@ local function paused(fault)
    e:follow(t,obs,{})
  end
  local count,last=0,nil
- for _,f in ipairs(sent) do
+ for i,f in ipairs(sent) do
    if f[2]=="T" then
+     local r=assert(sent[i+1])
+     assert(r[2]=="R" and r[3]==f[3] and r[4]==f[4] and r[5]==f[5] and r[6]==11 and r[7]=="reported")
      assert(f[5]==7 and tonumber(f[7])==-25 and (last and f[4]-last>=6 or not last and f[4]==seq+2))
      last=f[4]
      count=count+1

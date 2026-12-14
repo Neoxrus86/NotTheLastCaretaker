@@ -109,10 +109,40 @@ local function observeNew(self,k,b)
     return true
   end
 end
+-- During guest warmup the profile can be ready before the shared world.
+-- Retain plain snapshots only. The normal scanner must still recognize
+-- the exact same component and public key before any snapshot is used.
+function C:observeStart(k,h)
+  if self.host or self.boxes[k] or self.parked[k] or self.start and self.start.items[k] then return end
+  local id=self.api.chestId(h)
+  local state=id and data(self,h)
+  if not state then return end
+  if not self.start then
+    local bag,address=self.api.bag(true)
+    local stamp=format(bag)
+    if not address or not stamp then return end
+    self.start={bag=stamp,id=address,items={},n=0}
+  end
+  local r=self.start
+  if r.n<32 then r.items[k]={id=id,stock=state};r.n=r.n+1 end
+end
+local beforeRemoval
 function C:add(k,h,proposal)
   local b=self.boxes[k] or self.parked[k] or {rev=0,history={},lastSeq=0,watch=0}
+  if self.boxes[k] and not rawequal(b.h,h) then beforeRemoval(self,k,b,self.api.now()) end
   b.check=nil
-  if b.pair and not rawequal(b.h,h) then b.pair.streamed=true end
+  if self.start and not proposal and not b.h then
+    local r=self.start.items[k]
+    if r then
+      r.bag,r.bagId=self.start.bag,self.start.id
+      b.early=r
+    end
+  end
+  if b.pair then
+    local t=b.pair
+    local original=t.wait and (k==t.src and t.lh or t.rh) or b.h
+    if not rawequal(original,h) then t.streamed=true end
+  end
   if not self.host and b.h~=h and (b.pending or b.unsent or b.primeCheck) then
     -- Streaming can recreate the old native inventory before the receipt
     -- arrives. Its contents are not a second player edit or a cancellation.
@@ -132,6 +162,7 @@ end
 function C:remove(k)
   local b=self.boxes[k]
   if not b then return end
+  beforeRemoval(self,k,b,self.api.now())
   if self.host then
     self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,
       history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners}
@@ -142,6 +173,7 @@ function C:remove(k)
   self.boxes[k]=nil
 end
 function C:reset(host)
+  self.relayReceipt,self.start=nil,nil
   self.link=self.link+1
   if self.host~=host then
     -- Switching roles is not a continuation of the old session.
@@ -206,31 +238,94 @@ end
 local function paired(self,t,now)
   local a,b=self.boxes[t.src],self.boxes[t.dst]
   if not a or not b or a.blocked or b.blocked or a.pair~=t or b.pair~=t then return end
-  if t.link==self.session and now<t.due then return end
+  if t.wait or t.link==self.session and now<t.due then return end
+  if not t.seq then self.serial=self.serial+1;t.seq=self.serial end
   if t.link or a.resume or b.resume then query(self,t.src,a);query(self,t.dst,b)end
   t.link,t.due=self.session,now+1.25
   self.api.send("c","T",t.src,t.dst,t.seq,t.spec,t.host,self.session)
 end
-local function beginPair(self,k,b,d,cur,key,other,x,otherCur,now)
+local function beginPair(self,k,b,d,cur,key,other,x,otherCur,now,wait)
+  -- A missing observation reserves the two identities, never a slot or a
+  -- wire request. Fill the absent delta only from a later complete read.
+  local missing=not x
+  if missing then x={e=d.e,n=-d.n} end
   if d.n>0 then k,key,b,other,d,x,cur,otherCur=key,k,other,b,x,d,otherCur,cur end
-  self.serial=self.serial+1
-  local t={src=k,dst=key,seq=self.serial,host=b.authority,left=cur,right=otherCur,
+  local t={src=k,dst=key,host=b.authority,left=cur,right=otherCur,
     ls=d.slot,rs=x.slot,item=d.e,lh=b.h,rh=other.h,li=b.h.inv,ri=other.h.inv,la=b.h.a,ra=other.h.a,
-    spec=table.concat({b.rev,other.rev,d.slot,x.slot,-d.n},",")}
-  b.pair,other.pair=t,t
+    spec=not missing and table.concat({b.rev,other.rev,d.slot,x.slot,-d.n},",")}
+  -- A pending withdrawal can temporarily prevent a T. Reserve both
+  -- observations now, before either one can become an independent E.
+  if wait then
+    t.wait={left=b.base,right=other.base,i=b.rev,j=other.rev,session=self.session,missing=missing}
+  end
+  b.pair,other.pair,b.unsent,other.unsent=t,t,nil,nil
   paired(self,t,now)
   return true
 end
-local function pairStart(self,k,b,prev,cur,now)
+-- An observed debit from inside a printer call can coexist with a
+-- transfer between two other chests. Match the same tick and body.
+local function matchesPrint(self,b,p,now)
+  local r=p.printed
+  return r and r.sent==now and not b.resume and not b.blocked and not p.recipe
+    and rawequal(r.h,b.h) and rawequal(r.inv,b.h.inv) and rawequal(r.a,b.h.a)
+    and b.base==r.before and p.prev==r.before and p.cur==r.after and data(self,b.h)==r.after
+end
+local function pendingCost(self,src,dst,item,now)
+  for _,list in ipairs({self.boxes,self.parked})do
+    for _,box in pairs(list)do
+      local p=box.pending
+      if p and box~=src and box~=dst and not (list==self.boxes and matchesPrint(self,box,p,now)) then
+        local sum=0
+        for _,v in pairs(canon(p.prev))do if like(item,v) then sum=sum+v.n end end
+        for _,v in pairs(canon(p.cur))do if like(item,v) then sum=sum-v.n end end
+        if sum>0 then return true end
+      end
+    end
+  end
+end
+local function sample(self,b)
+  local ok,d=pcall(data,self,b.h)
+  if ok then return d end
+end
+local function readPair(self,b)
+  return sample(self,b) or sample(self,b)
+end
+local function readBag(self)
+  if self.api.bag then return self.api.bag(true) end
+end
+local function transfer(left,right,from,to)
+  local d=single(left,right)
+  local x=d and from and to and single(from,to)
+  if x and d.n==-x.n and like(d.e,x.e) then return d end
+end
+-- Only an exact, fresh, opposite private move rules out a missing
+-- public counterpart. A mere change in backpack weight is insufficient.
+local function fromBag(self,b,cur,now)
+  if not b.bagId or b.bagSession~=self.session or now-b.bagAt>.6
+    or not rawequal(b.h,b.bagH) or not rawequal(b.h.inv,b.bagInv) or not rawequal(b.h.a,b.bagActor) then return end
+  local bag,id=readBag(self)
+  return id==b.bagId and transfer(b.base,cur,format(b.bag),format(bag))
+end
+local function possible(o,d)
+  local occupied=0
+  for _,item in pairs(canon(o.base))do
+    occupied=occupied+1
+    if like(item,d.e) and (d.n<0 or item.n>=d.n) then return true end
+  end
+  -- Never query a dying inventory for capacity. An empty slot can
+  -- receive any item. Unknown capacity cannot rule out a transfer.
+  return d.n<0 and (not o.capacity or o.capacity==0 or occupied<o.capacity)
+end
+local function pairStart(self,k,b,prev,cur,now,leaving)
   local function watched(o)
     -- Replies to two Qs arrive one at a time. The peer chest can still be
     -- waiting for its S after a receipt or reconnect. Its acknowledged base
     -- remains usable: the host compares both original revisions together.
     return o.base and o.authority==b.authority and not o.blocked
       and (not o.resume or o.initial==o.base and o.reloaded==nil and not o.unsent)
-      and not o.pair and not o.primeCheck and (o.craftUntil or 0)<now
+      and not o.pair and not o.hold and not o.deferred and not o.primeCheck and (o.craftUntil or 0)<now
   end
-  if not watched(b) or b.resume or b.pending or b.base~=prev or not b.authority then return end
+  if not watched(b) or b.resume and not leaving or b.pending or b.base~=prev or not b.authority then return end
   local d=single(prev,cur)
   if not d then return end
   -- A guest may fill a newly built box from an existing one before the
@@ -247,25 +342,53 @@ local function pairStart(self,k,b,prev,cur,now)
     end
   end
   local key,other,x,otherCur
+  local missing,peer,ambiguous
   for name,o in pairs(self.boxes)do
     if o~=b and watched(o) then
       -- Include a delta already sent by this poll as a possible ambiguity.
       -- The traversal order must not resolve two indistinguishable deposits.
-      local state=o.pending and o.pending.cur or data(self,o.h)
+      local state=o.pending and o.pending.cur or readPair(self,o)
+      if not state and possible(o,d) then
+        if peer then ambiguous=true end
+        missing,peer=name,o
+      end
       local delta=state and single(o.base,state)
-      if delta and like(d.e,delta.e) and math.abs(d.n)==math.abs(delta.n) then
+      -- Pending debits are already spoken for. They delay this pair via
+      -- pendingCost, but can never stand in for its unsent source.
+      if delta and not (o.pending and delta.n<0) and like(d.e,delta.e) and math.abs(d.n)==math.abs(delta.n) then
         if o.pending or other or d.n==delta.n then return end
         key,other,x,otherCur=name,o,delta,state
       end
     end
   end
-  if not other then return end
-  return beginPair(self,k,b,d,cur,key,other,x,otherCur,now)
+  if other then
+    if leaving and leaving~=b and leaving~=other then return end
+    return beginPair(self,k,b,d,cur,key,other,x,otherCur,now,leaving or pendingCost(self,b,other,d.e,now))
+  end
+  if not peer or leaving and leaving~=b and leaving~=peer or fromBag(self,b,cur,now) then return end
+  if ambiguous then
+    fail(self,k,b,"ambiguous unavailable transfer peer")
+    return true
+  end
+  return beginPair(self,k,b,d,cur,missing,peer,nil,nil,now,true)
 end
-local function readPair(self,b)
-  for _=1,2 do
-    local ok,d=pcall(data,self,b.h)
-    if ok and d then return d end
+-- EndPlay may run before the next 160 ms poll. Only inspect acknowledged
+-- local edits that already exist at removal. Never write or send here.
+beforeRemoval=function(self,k,b,now)
+  if self.host or not b.base or not b.authority or b.pair or b.pending or b.blocked then return end
+  local last=readPair(self,b)
+  if last then
+    if last~=b.base then pairStart(self,k,b,b.base,last,now,b) end
+    return
+  end
+  for name,o in pairs(self.boxes)do
+    if o~=b and o.base and o.authority==b.authority and not o.pair and not o.pending and not o.blocked then
+      local cur=readPair(self,o)
+      if cur and cur~=o.base then
+        pairStart(self,name,o,o.base,cur,now,b)
+        if b.pair then return end
+      end
+    end
   end
 end
 local function samePair(self,t,a,b)
@@ -332,6 +455,55 @@ end
 local function stopPair(self,k,l,a,b,why)
   fail(self,k,a,why);fail(self,l,b,why)
   return false
+end
+-- No request was sent in this state. Never infer success, reverse a
+-- missing inventory or release just the visible half after a timeout.
+local function resumePair(self,t,now)
+  local w=t.wait
+  if w.poll==now then return end
+  w.poll=now
+  local a,b=self.boxes[t.src],self.boxes[t.dst]
+  local left,right=a and readPair(self,a),b and readPair(self,b)
+  if not left or not right then
+    -- A changed visible half is not proof of a return. Preserve that
+    -- observation even if it changes back before the other side reloads.
+    if left and t.left and left~=t.left or right and t.right and right~=t.right then t.unsafe=true end
+    return
+  end
+  if a.resume or b.resume or w.session~=self.session then
+    if not w.query or w.session~=self.session or now>=w.query then
+      w.session,w.query=self.session,now+1.3
+      query(self,t.src,a);query(self,t.dst,b)
+    end
+    return
+  end
+  if t.unsafe or t.streamed or not samePair(self,t,a,b) or a.blocked or b.blocked
+    or w.i~=a.rev or w.j~=b.rev or w.left~=a.base or w.right~=b.base
+    or a.primeCheck or b.primeCheck or (a.craftUntil or 0)>=now or (b.craftUntil or 0)>=now
+    or a.pending or b.pending then
+    return stopPair(self,t.src,t.dst,a,b,"unverified queued transfer")
+  end
+  if left==a.base and right==b.base then
+    -- A complete local return before submission has no remote effect.
+    a.pair,b.pair,a.resume,b.resume,a.query,b.query=nil,nil,true,true,0,0
+    return
+  end
+  if w.missing then
+    local d,x=single(w.left,left),single(w.right,right)
+    if not d or not x or d.n>=0 or d.n~=-x.n or not like(d.e,t.item) or not like(x.e,t.item)
+      or t.left and left~=t.left or t.right and right~=t.right then
+      return stopPair(self,t.src,t.dst,a,b,"unverified transfer after read gap")
+    end
+    t.left,t.right,t.ls,t.rs=left,right,d.slot,x.slot
+    t.spec=table.concat({w.i,w.j,d.slot,x.slot,-d.n},",")
+    w.missing=nil
+  end
+  if left~=t.left or right~=t.right or t.ls>=self.api.cap(a.h) or t.rs>=self.api.cap(b.h) then
+    return stopPair(self,t.src,t.dst,a,b,"changed queued transfer")
+  end
+  if pendingCost(self,a,b,t.item,now) then return end
+  t.wait,t.unreadable=nil,nil
+  paired(self,t,now)
 end
 local function receivePair(self,f,now)
   local k,l,seq=f[3],f[4],unsigned(f[5])
@@ -412,17 +584,8 @@ local function receivePair(self,f,now)
   end
   return true
 end
--- A second move may precede the first receipt. Keep one local midpoint
--- only for exact, opposite one-slot changes in this chest and private bag.
--- A bag slot may differ on the second move. The public slot may not.
-local function readBag(self)
-  if self.api.bag then return self.api.bag(true) end
-end
-local function transfer(left,right,from,to)
-  local d=single(left,right)
-  local x=d and from and to and single(from,to)
-  if x and d.n==-x.n and like(d.e,x.e) then return d end
-end
+-- Keep a local midpoint and the latest exact one-slot observation. A burst
+-- may use several bag slots, but only one public slot and one item type.
 local function midpoint(self,b,p,now)
   if not p.proof or not b.bagId or b.bagSession~=self.session or now-b.bagAt>.6 then return end
   local bag,id=readBag(self)
@@ -430,35 +593,163 @@ local function midpoint(self,b,p,now)
   local mid=format(bag)
   local d=transfer(p.prev,p.cur,format(p.proof),mid)
   if d then
-    return {mid=mid,id=id,slot=d.slot,item=d.e,expires=now+3,link=self.session,h=b.h,inv=b.h.inv,a=b.h.a}
+    return {mid=mid,id=id,slot=d.slot,item=d.e,expires=now+3,link=self.session,h=b.h,inv=b.h.inv,a=b.h.a,
+            last=p.cur,moves=1,direction=d.n}
   end
 end
 local function sameWindow(self,b,p,q,now)
   return q and q.link==self.session and now<q.expires and not p.recipe and not b.primeCheck
     and (b.craftUntil or 0)<now and b.reloaded==nil and rawequal(q.h,b.h)
-    and rawequal(q.inv,b.h.inv) and rawequal(q.a,b.h.a) and othersQuiet(self,b)
+    and rawequal(q.inv,b.h.inv) and rawequal(q.a,b.h.a)
 end
-local function secondMove(self,b,p,before,now)
+local function observeMove(self,b,p,before,now)
   local q=p.midpoint
-  if not sameWindow(self,b,p,q,now) or p.followup and p.followup~=before then return end
+  if not sameWindow(self,b,p,q,now) or not othersQuiet(self,b) then return end
   local bag,id=readBag(self)
   if id~=q.id then return end
-  q.final=format(bag)
-  local d=transfer(p.cur,before,q.mid,q.final)
-  if d and q.slot==d.slot and like(q.item,d.e) then return q end
+  local stamp=format(bag)
+  if before==q.last then
+    if stamp and stamp==q.final then return q end
+    return
+  end
+  if q.moves>=8 or q.reversed then return end
+  local d=transfer(q.last,before,q.final or q.mid,stamp)
+  if not d or q.slot~=d.slot or not like(q.item,d.e) then return end
+  -- Keep the two-move return path. A longer series must be monotone.
+  q.reversed=d.n*q.direction<0
+  if q.reversed and q.moves>1 then return end
+  q.last,q.final,q.moves=before,stamp,q.moves+1
+  return q
 end
-local function sendEdit(self,k,b,prev,cur,now,proof,guard)
+local function rememberBag(self,b,now,bag,id)
+  b.bag,b.bagId,b.bagSession,b.bagAt=bag,id,self.session,now
+  b.bagH,b.bagInv,b.bagActor=b.h,b.h.inv,b.h.a
+end
+-- The two observed debits may occupy separate bag slots. Only coalesce
+-- them if both gains are exact and the entire bag returned to its origin.
+local function returnedBag(prev,cur,orig,final,q,add)
+  if transfer(prev,cur,final,orig) then return true end
+  if q.moves~=2 then return end
+  local u,v=single(orig,q.mid),single(q.mid,final)
+  return u and v and u.n>0 and v.n>0 and u.n+v.n==add.n
+    and like(u.e,add.e) and like(v.e,add.e)
+end
+-- Two observed, distinct private gains. Match the first deposit to
+-- its exact private source and retain the public state after that move.
+local function splitReceipt(p,b,prev,cur,orig,final,stamp,now)
+  local q,r=p.midpoint,p.split
+  if q.moves~=2 or not q.final or not stamp then return end
+  if not r then
+    local u,v=single(orig,q.mid),single(q.mid,final)
+    local put,take=single(prev,cur),single(final,stamp)
+    if not u or not v or u.slot==v.slot or u.n<1 or v.n<1 or not put or not take
+      or put.n~=-take.n or not like(put.e,q.item) or not like(take.e,q.item)
+      or not like(u.e,q.item) or not like(v.e,q.item) then return end
+    local first=take.slot==u.slot and put.n==u.n
+    if first or take.slot==v.slot and put.n==v.n then
+      p.split={box=b,base=prev,cur=cur,bag=stamp,slot=put.slot,first=first,untilAt=now+.42}
+    end
+    return
+  end
+  if r.box~=b or r.base~=prev or r.bad or r.cur==cur and r.bag==stamp then return end
+  local put=stamp==orig and transfer(r.cur,cur,r.bag,orig)
+  if not put or put.n<=0 or not like(put.e,q.item) then r.bad=true;return end
+  if put.slot==r.slot then return end -- original one-slot path
+  if r.first then return r.cur end
+  local keep=canon(prev)
+  keep[put.slot]=canon(cur)[put.slot]
+  return format(keep)
+end
+-- Never publish a deposit while a withdrawal of the same item is
+-- outstanding. Link them only after observing the complete round trip
+-- and proving there are no other participants.
+local function changes(prev,cur)
+  local delta={}
+  local function add(s,sign)
+    for _,e in pairs(canon(s))do
+      local id=e.path.."|"..e.hex.."|"..e.flags
+      delta[id]=(delta[id] or 0)+sign*e.n
+    end
+  end
+  add(prev,-1);add(cur,1)
+  return delta
+end
+local function deferDeposit(self,k,b,prev,cur,now,add)
+  if b.hold then return true end
+  local gains,printed
+  local function overlaps(p,first)
+    if first and first.n>=0 then return end
+    if first and add then return like(first.e,add.e) end
+    gains=gains or changes(prev,cur)
+    for id,n in pairs(changes(p.prev,p.cur))do
+      if n<0 and (gains[id] or 0)>0 then return true end
+    end
+  end
+  for _,list in ipairs({self.boxes,self.parked})do
+    for key,a in pairs(list)do
+      local p=a.pending
+      local first=p and single(p.prev,p.cur)
+      if a~=b and not p and a.early and a.early.seen and
+        overlaps({prev=a.early.stock,cur=a.early.seen}) then
+        b.unsent,b.deferred=cur,true
+        if a.blocked then fail(self,k,b,"unconfirmed initial withdrawal") end
+        return true
+      end
+      if p and add and list==self.boxes and matchesPrint(self,a,p,now) and overlaps(p,first) then
+        printed=true
+      elseif p and overlaps(p,first) then
+        b.unsent,b.deferred=cur,true
+        if a.blocked then fail(self,k,b,"deposit from unsettled withdrawal");return true end
+        -- A multi-slot credit can be withheld but never reversed by inference.
+        if not first or not add and not p.split then return true end
+        local q=p.midpoint
+        if list~=self.boxes or not q or q.reversed or p.forward or a.resume or b.resume
+          or b.base~=prev or b.authority~=a.authority or b.primeCheck or (b.craftUntil or 0)>=now
+          or b.reloaded~=nil or b.bagSession~=self.session or now-b.bagAt>.6 or b.bagId~=q.id
+          or not rawequal(b.h,b.bagH) or not rawequal(b.h.inv,b.bagInv) or not rawequal(b.h.a,b.bagActor)
+          or not sameWindow(self,a,p,q,now) or not othersQuiet(self,a,b) then return true end
+        local gross=single(p.prev,q.last)
+        local final=q.final or q.mid
+        local orig=format(p.proof)
+        local bag,id=readBag(self)
+        if not gross or gross.n>=0 or not like(gross.e,first.e) or gross.slot~=first.slot
+          or not orig or id~=q.id or format(b.bag)~=final or readPair(self,a)~=q.last
+          or readPair(self,b)~=cur or not self.api.distinct or not self.api.distinct(a.h,b.h) then return true end
+        local stamp,keep=format(bag)
+        if not add or gross.n~=-add.n then
+          keep=splitReceipt(p,b,prev,cur,orig,final,stamp,now)
+          if not keep then return true end
+        elseif stamp~=orig or not returnedBag(prev,cur,orig,final,q,add) then return true end
+        local x={src=key,dst=k,left=q.last,right=cur,base=prev,slot=add and add.slot,item=first.e,
+          a=a,b=b,q=q,orig=orig,total=-gross.n,paid=0,h=b.h,inv=b.h.inv,actor=b.h.a,keep=keep}
+        b.hold,p.forward=x,x
+        return true
+      end
+    end
+  end
+  if printed then
+    -- The other transfer still needs two matching, unchanged inputs.
+    -- Do not let a single deposit use the printer as its source.
+    b.unsent=cur
+    return true
+  end
+end
+local function sendEdit(self,k,b,prev,cur,now,proof,guard,linked)
   if b.pending then return end
-  if pairStart(self,k,b,prev,cur,now) then return end
+  local add=single(prev,cur)
+  if not linked then
+    -- Resolve direct pairs before a deposit can enter the backpack path.
+    if pairStart(self,k,b,prev,cur,now) then return end
+    if (not add or add.n>0) and deferDeposit(self,k,b,prev,cur,now,add) then return end
+  end
   -- Do not credit a third chest for a matching withdrawal from either
   -- side of an unsettled pair. Neither a receipt nor a failed reversal
   -- proves that a subsequent deposit was independently funded.
-  local add=single(prev,cur)
   if add and add.n>0 then
     for name,o in pairs(self.boxes) do
       local t=o.pair
       if t and like(t.item,add.e) then
-        local expected=name==t.src and (t.nextL or t.left) or (t.nextR or t.right)
+        local expected=name==t.src and (t.nextL or t.left or o.base) or (t.nextR or t.right or o.base)
         local seen=readPair(self,o)
         local debit=seen and single(expected,seen)
         if not seen or debit and debit.n==-add.n and like(debit.e,add.e) then
@@ -470,14 +761,105 @@ local function sendEdit(self,k,b,prev,cur,now,proof,guard)
   -- A recipe can debit the same item that the backpack just received
   -- from another source. Matching counts alone cannot prove a transfer.
   if b.primeCheck or (b.craftUntil and now<=b.craftUntil) then proof=nil end
-  b.primeCheck,b.unsent=nil,nil
+  b.primeCheck,b.unsent,b.deferred=nil,nil,nil
   self.serial=self.serial+1
   local p={seq=self.serial,revision=b.rev,prev=prev,cur=cur,proof=proof,at=now+1.2}
-  if guard then p.guard=guard else p.midpoint=midpoint(self,b,p,now) end
+  local debit=b.printDebit
+  b.printDebit=nil
+  if debit and rawequal(debit.h,b.h) and debit.session==self.session and now>=debit.t
+      and now-debit.t<.60 and debit.before==prev and debit.after==cur then
+    debit.sent,p.printed=now,debit
+  end
+  if guard then
+    p.guard=guard
+    -- On a rolling ACK, the final observation is the next midpoint.
+    -- Never refresh the original time budget or retain older snapshots.
+    if not guard.reversed and guard.moves<8 then
+      local q={}
+      for key,v in pairs(guard)do q[key]=v end
+      q.mid,q.final,q.last=guard.final,nil,cur
+      p.midpoint=q
+    end
+  else p.midpoint=midpoint(self,b,p,now) end
   b.pending=p
   transmit(self,k,b,p)
 end
+-- A -> bag -> B. No private write here. The credit in B can only cover
+-- debits already accepted by the host. Keep the exact paid bag image for
+-- the ordinary guarded inverse if the destination itself is refused.
+local function settleForward(self,p,before,d,rev,status,now)
+  local x=p.forward
+  local a,b,q=x.a,x.b,x.q
+  local function stop()
+    return stopPair(self,x.src,x.dst,a,b,"unsettled deposit via backpack")
+  end
+  local function valid()
+    if x.bad or a.blocked or b.blocked or a.pending~=p or b.hold~=x or b.pending or a.pair or b.pair
+      or self.boxes[x.src]~=a or self.boxes[x.dst]~=b or a.authority~=b.authority
+      or b.base~=x.base or b.resume or b.reloaded~=nil or b.primeCheck or (b.craftUntil or 0)>=now
+      or not rawequal(b.h,x.h) or not rawequal(b.h.inv,x.inv) or not rawequal(b.h.a,x.actor)
+      or not sameWindow(self,a,p,q,now) or not self.api.distinct(a.h,b.h) then return false end
+    local bag,id=readBag(self)
+    return id==q.id and format(bag)==x.orig
+  end
+  if before~=x.left or not valid() or not othersQuiet(self,a,b) or readPair(self,b)~=x.right then return stop() end
+  local debit=single(p.prev,p.cur)
+  if not debit or debit.n>=0 or debit.slot~=q.slot or not like(debit.e,x.item) then return stop() end
+  local paid=x.paid+(status=="ok" and -debit.n or 0)
+  if paid>x.total then return stop() end
+  local target=d
+  if status=="ok" and paid<x.total then
+    local desired=C.merge(canon(p.cur),canon(d),canon(before),self.api.cap(a.h))
+    target=format(desired) or d
+    local nextDebit=single(d,target)
+    if target~=d and (not nextDebit or nextDebit.slot~=q.slot or nextDebit.n~=paid-x.total
+       or not like(nextDebit.e,x.item)) then return stop() end
+  end
+  local right=x.right
+  if target==d and paid<x.total and x.keep then
+    -- Refuse a two-slot correction. A partial receipt has one provable
+    -- unpaid destination slot and uses the original guarded commit.
+    local funded=single(x.base,x.keep)
+    local unpaid=single(x.keep,x.right)
+    if paid==0 or not funded or not unpaid or funded.n~=paid or unpaid.n~=x.total-paid
+      or not like(funded.e,x.item) or not like(unpaid.e,x.item) then return stop() end
+    right=x.keep
+  elseif target==d and paid<x.total then
+    local contents=canon(x.base)
+    if paid>0 then
+      contents[x.slot]={n=count(contents[x.slot])+paid,path=x.item.path,hex=x.item.hex,flags=x.item.flags}
+    end
+    right=format(contents)
+  end
+  if not right then return stop() end
+  if x.right~=right or before~=target then
+    if commit(self,b,a,x.right,before,right,target,valid)~="ok" or not valid() then return stop() end
+  end
+  self.api.log("chest4 relay paid="..paid.."/"..x.total.." seq="..p.seq)
+  a.pending,a.base,a.rev,a.initial,a.query=nil,d,rev,d,now+8
+  if target~=d then
+    x.paid,x.left=paid,target
+    sendEdit(self,x.src,a,d,target,now,nil,nil,true)
+    if not a.pending then return stop() end
+    a.pending.forward=x
+  else
+    b.hold,b.unsent,b.deferred=nil,nil,nil
+    rememberBag(self,a,now,readBag(self))
+    if paid==0 then rememberBag(self,b,now,readBag(self))
+    else
+      local guard={id=q.id,link=q.link,expires=q.expires,h=b.h,inv=b.h.inv,a=b.h.a,final=x.orig,moves=8}
+      local proof=paid==x.total and (q.final or q.mid) or q.mid
+      sendEdit(self,x.dst,b,x.base,right,now,canon(proof),guard,true)
+    end
+  end
+  return true
+end
 local function client(self,k,b,d,now)
+  if b.hold then
+    if b.hold.right~=d then b.hold.bad=true end
+    return
+  end
+  if b.pending and b.pending.forward and b.pending.forward.left~=d then b.pending.forward.bad=true end
   if b.pair then
     local t=b.pair
     local expected=k==t.src and (t.nextL or t.left) or (t.nextR or t.right)
@@ -493,7 +875,7 @@ local function client(self,k,b,d,now)
   end
   local p=b.pending
   if p and b.reloaded==nil then
-    if p.followup and p.followup~=d then p.midpoint=nil end
+    if p.midpoint and p.midpoint.last~=d then p.midpoint=observeMove(self,b,p,d,now) end
     p.followup=(d~=p.cur and d or nil)
   end
   if b.resume then
@@ -509,7 +891,8 @@ local function client(self,k,b,d,now)
   end
   if not b.base then
     b.initial=b.initial or d
-    b.unsent=d~=b.initial and d or nil
+    if b.early and b.early.stock~=d then b.early.seen=d end
+    b.unsent=(d~=b.initial or b.early and b.early.seen) and d or nil
     -- CurrentInventories can also list untouched, out-of-range chests.
     -- Release their checkpoint interlock after a full observation window.
     if not b.unsent and b.craftUntil and now>b.craftUntil then b.primeCheck=nil end
@@ -517,13 +900,13 @@ local function client(self,k,b,d,now)
   elseif b.base~=d then
     sendEdit(self,k,b,b.base,d,now,b.bag)
   else
-    b.primeCheck,b.unsent=nil,nil
+    b.primeCheck,b.unsent,b.deferred=nil,nil,nil
     if now>=b.query then query(self,k,b);b.query=now+8 end
     if not self.bagRead then
       self.bagRead=true
       self.proof,self.proofId=readBag(self)
     end
-    b.bag,b.bagId,b.bagSession,b.bagAt=self.proof,self.proofId,self.session,now
+    rememberBag(self,b,now,self.proof,self.proofId)
   end
 end
 -- The normal proximity watch is insufficient for automatic crafting.
@@ -539,6 +922,7 @@ function C:source(k,h,now,prime,paired)
     -- Guard first. A missed callback or an unreadable inventory cannot prove
     -- that a matching change in the backpack was an ordinary transfer.
     local last,prior,p=b.craftUntil,b.primeCheck,b.pending
+    b.printDebit=nil
     local oldGuard=p and p.recipe
     b.check=nil
     b.craftUntil,b.primeCheck=b.supply,true
@@ -567,7 +951,17 @@ function C:readback(k,h,now,token)
      or now<token.at or now-token.at>.4 then return false end
   b.check=nil
   local p=b.pending
-  if (p and p.seq)~=token.seq or data(self,h)~=token.before then return false end
+  if (p and p.seq)~=token.seq then return false end
+  local cur=data(self,h)
+  if cur~=token.before then
+    -- Keep the exact synchronous debit apart from withdrawals through
+    -- the bag. This is only evidence for a separate two-chest pair.
+    local d=not p and cur and token.before==b.base and single(token.before,cur)
+    if d and d.n<0 and not b.resume and not b.pair and not b.unsent then
+      b.printDebit={session=self.session,h=h,a=h.a,inv=h.inv,before=token.before,after=cur,t=now}
+    end
+    return false
+  end
   b.craftUntil,b.primeCheck=token.last,token.prior
   if p then p.recipe=token.oldGuard end
   return true
@@ -581,22 +975,34 @@ function C:tick(now)
       local near=(self.api.distance(b.h) or 1e9)<1600
       local open=near or b.creating or b.pair or b.pending or b.resume or b.unsent or b.primeCheck or b.watch>now or (b.supply and b.supply>now)
       b.at=now+(open and .15 or 1)
-      if open then
-        local d=data(self,b.h)
+      if b.pair and b.pair.wait then
+        resumePair(self,b.pair,now)
+      elseif open then
+        local d=sample(self,b)
         if d then
           if self.host then
             if current(self,k,b,d) and b.watch>now then send(self,k,b) end
           else client(self,k,b,d,now) end
-        elseif b.pair then b.pair.unreadable=true end
+        elseif b.pair then b.pair.unreadable=true
+        elseif b.hold then b.hold.bad=true
+        elseif b.pending then
+          b.pending.midpoint=nil
+          if b.pending.forward then b.pending.forward.bad=true end
+        end
       elseif not self.host and (b.base or b.initial) then
         -- Leaving range can happen between two polls. Drop the base only
         -- after a final clean read. Preserve an unconfirmed first debit.
-        local d=data(self,b.h)
+        local d=sample(self,b)
         if d and d==(b.base or b.initial) then
           b.base,b.initial,b.bag=nil,nil,nil;b.query=0
         elseif d then client(self,k,b,d,now) end
       end
     end
+  end
+  local receipt=self.relayReceipt
+  if receipt and (receipt.p.forward or now>=receipt.untilAt) then
+    self.relayReceipt=nil
+    self:receive(receipt.message)
   end
 end
 function C:quiet()
@@ -613,6 +1019,108 @@ function C:snapshot()
       local d=data(self,b.h);if d then current(self,k,b,d);send(self,k,b) end
     end
   end
+end
+-- A guest may have finished both withdrawals before the first scan.
+-- A later deposit must not be the only edit that reaches the host.
+-- Recognize only a one-slot debit and one or two matching increases.
+local function earlyCredit(prev,cur,d)
+  local old,new=canon(prev),canon(cur)
+  local n,slots=0,0
+  for slot in pairs(old)do if not new[slot] then return end end
+  for slot,e in pairs(new)do
+    local v=old[slot]
+    if not equal(v,e) then
+      if not like(d.e,e) or not like(v,e) or count(v)>=e.n then return end
+      n,slots=n+e.n-count(v),slots+1
+    end
+  end
+  return slots<=2 and n==-d.n
+end
+local function firstSnapshot(self,k,b,before,d,now,host)
+  local r=b.early
+  local function stop()
+    return fail(self,k,b,"unconfirmed transfer during initial sync")
+  end
+  if r.id~=self.api.chestId(b.h) or r.session and r.session~=self.session or r.host and r.host~=host then return stop() end
+  if not r.returned and before==r.stock then
+    -- An unsubmitted withdrawal can still be in the backpack. Give it
+    -- one more observation before discarding a possible destination's
+    -- starting image. A quiet load takes the ordinary first reply.
+    if not r.deferred then
+      for _,o in pairs(self.boxes)do
+        local q=o.early
+        local debit=q and q.seen and single(q.stock,q.seen)
+        if o~=b and debit and debit.n<0 and not o.blocked then
+          r.deferred,r.session,r.host=true,self.session,host
+          b.resume,b.query=true,now+.45
+          return false
+        end
+      end
+    end
+    if r.seen then b.initial=before end
+    b.early=nil
+    return true
+  end
+  r.seen=before
+  local function wait()
+    r.expires=r.expires or now+1.5
+    if now>=r.expires then return stop() end
+    r.host,r.session=host,self.session
+    b.resume,b.query,b.unsent=true,now+.2,before
+    return false
+  end
+  local bag,id=readBag(self)
+  local stamp=format(bag)
+  if id~=r.bagId or not stamp or b.primeCheck or b.reloaded~=nil then return stop() end
+  if r.returned then
+    local x=r.destination
+    if before~=r.returned or stamp~=r.bag or self.boxes[r.key]~=x or x.blocked or x.authority~=host
+      or x.base~=r.target or readPair(self,x)~=r.target then return stop() end
+    b.initial,b.early=before,nil
+    return true
+  end
+  -- A single, fully observed backpack edit can use ordinary reconciliation.
+  local private=d==r.stock and transfer(r.stock,before,r.bag,stamp)
+  if private then
+    if private.n<0 and not r.expires then
+      wait()
+      b.query=now+.65
+      return false
+    end
+    b.initial,b.early=r.stock,nil
+    return true
+  end
+  if stamp~=r.bag then return wait() end
+  local peer,other,state
+  for name,o in pairs(self.boxes)do
+    if o~=b and o.early and not o.base then
+      local seen=readPair(self,o)
+      if seen and seen~=o.early.stock then
+        if other then return stop() end
+        peer,other,state=name,o,seen
+      end
+    end
+  end
+  local q=other and other.early
+  if not q or q.id~=self.api.chestId(other.h) or q.bag~=r.bag or q.bagId~=id
+    or q.session and q.session~=self.session or q.host and q.host~=host
+    or other.pending or other.pair or other.blocked or other.primeCheck or other.reloaded~=nil
+    or not self.api.distinct(b.h,other.h) then return stop() end
+  local debit=single(r.stock,before)
+  if debit and debit.n<0 and earlyCredit(q.stock,state,debit) then
+    -- Never restore a source before its provisional credit has gone.
+    return wait()
+  end
+  debit=single(q.stock,state)
+  if not debit or debit.n>=0 or not earlyCredit(r.stock,before,debit) or d~=r.stock
+    or readPair(self,b)~=before or readPair(self,other)~=state then return stop() end
+  -- Neither side has ever issued a request. Adopt the host's unchanged
+  -- destination through the normal verified S path, then refresh the source.
+  q.returned,q.destination,q.target,q.key,q.host,q.session=state,b,d,k,host,self.session
+  other.resume,other.query,other.at,other.unsent=true,0,now,state
+  b.initial,b.early=before,nil
+  self.api.log("chest4 cancelling unsubmitted transfer during initial sync")
+  return true
 end
 function C:receive(f)
   local k,op=f[3],f[2]
@@ -660,11 +1168,23 @@ function C:receive(f)
     send(self,k,b,seq,status);return true
   end
   if op~="S" or #f~=9 or f[9]~=self.session or not validId(f[8]) then return false end
+  if b.hold then
+    if b.authority~=f[8] then b.hold.bad=true end
+    return false
+  end
   if b.pair then
     local p=b.pair
     if p.host~=f[8] then
       return stopPair(self,p.src,p.dst,self.boxes[p.src] or self.parked[p.src],
         self.boxes[p.dst] or self.parked[p.dst],"different transfer host")
+    end
+    if p.wait and b.resume and f[6]=="sync" and unsigned(f[5])==0 then
+      local rev=unsigned(f[4])
+      if not rev or rev<b.rev or rev==b.rev and f[7]~=b.base or not canon(f[7]) then return false end
+      -- Q has re-established this viewer. Keep both original revisions:
+      -- only T can decide whether a concurrent host edit wins.
+      b.resume=nil
+      return true
     end
     return false
   end
@@ -676,7 +1196,11 @@ function C:receive(f)
     if not (b.resume and sync) and
         (ack~=p.seq or (status~="ok" and status~="deny")) then return false end
   elseif not sync or not b.initial then return false end
-  local before=data(self,b.h); if not before then return false end
+  local before=data(self,b.h)
+  if not before then
+    if p and p.forward then p.forward.bad=true end
+    return false
+  end
   if b.authority and b.authority~=f[8] then
     if not sync then return false end
     if p or before~=(b.base or b.initial) then
@@ -685,12 +1209,22 @@ function C:receive(f)
     b.rev,b.base,b.initial,b.bag=0,nil,before,nil
   end
   if rev<b.rev or (rev==b.rev and b.base and b.base~=d) then return false end
+  if not p and not b.base and b.early and not firstSnapshot(self,k,b,before,d,now,f[8]) then return false end
   b.authority,b.resume,b.creating=f[8],nil,nil
   if p and sync then
     -- Same running host, no receipt. Retry the original operation ID and
     -- original base revision. A coincident local change is not an ACK.
     p.at=now+1.2
     transmit(self,k,b,p)
+    return true
+  end
+  if p and p.forward then return settleForward(self,p,before,d,rev,status,now) end
+  -- A positive receipt may arrive between two observed deposits. Keep a
+  -- single local copy briefly. A retry still has the same operation ID.
+  if p and p.split and not p.split.bad and status=="ok" and now<p.split.untilAt
+    and sameWindow(self,b,p,p.midpoint,now) and before==p.midpoint.last then
+    if self.relayReceipt then return false end
+    self.relayReceipt={p=p,untilAt=p.split.untilAt,message={table.unpack(f)}}
     return true
   end
   local anchor=p and p.cur or b.base or b.initial
@@ -708,15 +1242,15 @@ function C:receive(f)
     end
   end
   local target,undo,prev,guard=d
-  local step=p and before~=anchor and secondMove(self,b,p,before,now)
+  local step=p and before~=anchor and observeMove(self,b,p,before,now)
   if p and status=="deny" then
     -- Revert only a proven, exact local transfer. Never infer a player's
     -- backpack from remote quantities or touch unrelated or changed slots.
     if before~=p.cur and not step or p.recipe or not self.api.undo or not p.proof
-      or p.guard and not sameWindow(self,b,p,p.guard,now) then
+      or p.guard and not step and (not sameWindow(self,b,p,p.guard,now) or not othersQuiet(self,b)) then
       return fail(self,k,b,"conflict without transfer proof")
     end
-    undo,prev,guard=p.proof,p.prev,p.guard or step
+    undo,prev,guard=p.proof,p.prev,step or p.guard
   elseif before~=anchor then
     if not p and b.base then
       -- A new host update arrived before the UI edit could be polled.
@@ -726,7 +1260,7 @@ function C:receive(f)
     target=format(rebased)
     if not target then
       if not step or not self.api.undo then return fail(self,k,b,"edits while waiting") end
-      -- The first move settled. The second cannot merge and was never sent.
+      -- The first request settled. The remaining moves were never sent.
       undo,prev,guard,target=canon(step.mid),anchor,step,d
     end
   end
@@ -742,14 +1276,21 @@ function C:receive(f)
     end
     self.api.log("chest4 conflict reversed "..ack)
   end
+  if not b.base and self.api.cap then b.capacity=self.api.cap(b.h) end
   b.pending,b.base,b.rev,b.initial,b.query=nil,d,rev,d,now+8
   b.unsent,b.primeCheck,b.reloaded=nil,nil,nil
   if target~=d then
-    if step and not transfer(d,target,step.mid,step.final) then step=nil end
-    sendEdit(self,k,b,d,target,now,step and canon(step.mid) or nil,step)
+    if step then
+      local x,y=single(anchor,before),single(d,target)
+      if not x or not y or x.n~=y.n or y.slot~=step.slot or not like(x.e,y.e) then step=nil end
+    end
+    -- A receipt can land between an observed bag withdrawal and the next
+    -- destination poll. Do not misclassify the funded leg as a direct T.
+    local q=p and p.midpoint
+    local viaBag=q and q.moves>1 and q.direction<0 and not q.reversed and q.last==before
+    sendEdit(self,k,b,d,target,now,step and canon(step.mid) or nil,step,viaBag)
   else
-    b.bag,b.bagId=readBag(self)
-    b.bagAt,b.bagSession=now,self.session
+    rememberBag(self,b,now,readBag(self))
   end
   return true
 end

@@ -81,17 +81,24 @@ end
 -- the persistent clock for minor variations or write on every packet.
 local function goal(self,now,raw,p,localRealTime,lead)
   local age=now-p.at
-  local qualified=localRealTime and p.realtime and age>=0 and age<=.30 and
-    type(lead)=="number" and lead>=0 and lead<=.20
+  local timed=type(lead)=="number" and lead>=0 and lead<=.20
+  local qualified=localRealTime and p.realtime and age>=0 and age<=.30 and timed
   local target=p.raw+(qualified and (age+lead) or 0)
   local err=target-raw
   if math.abs(err)>1 then
     self.fine=nil
-    -- A backlog can deliver two old samples on one frame. Wait for one
-    -- normally spaced fresh pair before winding the guest's timeline back.
+    -- A backlog can arrive across several frames. Without a recent
+    -- transport estimate, confirm a rewind on a later eligible pair.
     if err<0 and (not p.regular or age>.30) then return end
+    if err<0 and not timed then
+      local t=self.rewindAt
+      if not t or now<t or now-t>3 then self.rewindAt=now;return end
+      if now-t<1 then return end
+    end
+    self.rewindAt=nil
     return target,false
   end
+  self.rewindAt=nil
   if not qualified or now<(self.nextFine or 0) or not (err>.015 and err<=1) then
     self.fine=nil
     return
@@ -111,7 +118,7 @@ end
 function Clock:tick(now, w, role, send, lead)
   if self.actor and not safe(valid,self.actor,w,self.eligible) then
     self.actor,self.last,self.at,self.pending,self.ack,self.remote=nil,nil,nil,nil,nil,nil
-    self.lastMove,self.nextFind,self.fine=nil,0,nil
+    self.lastMove,self.nextFind,self.fine,self.rewindAt=nil,0,nil,nil
   end
   if not self.actor and now>=self.nextFind then
     self.nextFind=now+5
@@ -126,7 +133,7 @@ function Clock:tick(now, w, role, send, lead)
     and math.abs((now-self.at)-(raw-self.last))<.07
   -- The guest polls at 5 Hz. A clock exposed in whole seconds may not
   -- advance on the exact poll which consumes the host's packet.
-  if not raw or forced or (self.last and raw<self.last) then self.lastMove=nil
+  if not raw or forced or (self.last and raw<self.last) then self.lastMove,self.rewindAt=nil,nil
   elseif advancing then self.lastMove=now end
   self.last,self.at=raw,now
   self.primary=a~=nil or (role=="C" and self.remote and now-self.remote.at<3) or false

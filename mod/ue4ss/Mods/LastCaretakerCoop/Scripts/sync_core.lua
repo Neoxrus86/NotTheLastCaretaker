@@ -22,7 +22,7 @@ function C.new(api, tag)
   return setmetatable({
     api = api, tag = tag, connected = false, cargo = Cargo.new(),
     items = {}, l2n = {}, n2l = {}, tomb = {}, spawned = {}, quietDestroy = {},
-    endQ = {}, newQ = {}, remoteQ = {}, uncertainSpawn = {}, states = {}, order = {}, idx = 0, shared = {},
+    endQ = {}, newQ = {}, localBirth = {}, remoteQ = {}, uncertainSpawn = {}, states = {}, order = {}, idx = 0, shared = {},
     nextSpawnTry = 0, lastMove = 0, trail = {},
     doors = {}, posShared = {}, posT = {}, plats = {}, platShared = {}, movers = {}, seen = {}, modNewQ = {}, modEndQ = {}, modOwn = {}, modTomb = {}, modRemote = {}, modQuiet = {}, recent = {}, deferred = {}, levers = {}, levShared = {}, active = {}, nextShape = 0, baseline = {}, hand = nil, remoteHand = nil, handTry = 0, hasCable = {}, newTries = {}, socks = {}, sockOrder = {}, sockIdx = 0, links = {}, linkTry = {}, nextLink = 0, applied = {}
   }, C)
@@ -108,18 +108,23 @@ end
 function C:itemBegin(pid, h, isNew)
   self.endQ[pid] = nil
   self.items[pid] = h
-  if self:tombMatch(pid, h, self:net(pid)) then
+  -- A streamed saved actor can be reported as new by BeginPlay. Its
+  -- initial scan is stronger evidence than that flag. Conversely a new
+  -- allocation can reuse a raw ID named in an earlier host snapshot.
+  local fresh = isNew and not self.seen[pid] and not self.l2n[pid]
+  if fresh then self.localBirth[pid] = true end
+  if (self.l2n[pid] or not self.localBirth[pid]) and self:tombMatch(pid, h, self:net(pid)) then
     self.quietDestroy[pid] = true
     self.api.destroy(h)
     return
   end
-  if isNew and not self.l2n[pid] and not (self.api.privateLoot and self.api.privateLoot(h)) then self.newQ[pid] = self.api.now() + SPAWN_DELAY end
+  if fresh and not (self.api.privateLoot and self.api.privateLoot(h)) then self.newQ[pid] = self.api.now() + SPAWN_DELAY end
 end
 
 function C:itemEnd(pid, reason, label)
   self.cargo:forget(self, pid)
   self.items[pid] = nil
-  if reason ~= 0 then self.newQ[pid] = nil; return end
+  if reason ~= 0 then self.newQ[pid], self.quietDestroy[pid] = nil, nil; return end
   if self.quietDestroy[pid] then self.quietDestroy[pid] = nil; return end
   if self.newQ[pid] then self.newQ[pid] = nil; return end
   if not self.l2n[pid] and not self:trusted(pid) then return end
@@ -675,7 +680,12 @@ function C:receive(line)
   if not id or id == "" then return end
   if t == "D" then
     local pid = self:loc(id)
-    if not self.n2l[id] and not self:trusted(id) then return end
+    -- A raw saved ID cannot target a tagged body or a fresh local
+    -- allocation. Ignore repeated deletes, including while EndPlay is
+    -- pending. A later registration still checks its original tombstone.
+    if self.tomb[id] or self.quietDestroy[pid] then return end
+    if not self.n2l[id] and (not self:trusted(id) or self.localBirth[pid]
+        or self.newQ[pid] or self.l2n[pid] and self.l2n[pid] ~= id) then return end
     local label = f[3] and f[3] ~= "" and f[3] or true
     local h0 = self.items[pid]
     if h0 and label ~= true and idParts(pid) then

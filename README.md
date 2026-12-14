@@ -1,29 +1,52 @@
-# Not the Last Caretaker · Sync Test
+# Not the Last Caretaker · Sync Test 6
 
-Experimental two-player fork of [MrSkelee/NotTheLastCaretaker](https://github.com/MrSkelee/NotTheLastCaretaker) for **The Last Caretaker** on Windows. Tested locally with game **0.11.0.655540**, Steam build **27024100**. Each player needs their own game. Unofficial, [MIT](LICENSE).
+[Downloads and checksums](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [По-русски](docs/sync/README.md) · [Earlier builds](docs/sync/archive/README.md)
 
-**Use a copy of your world.** A fresh host save can replace a guest's personal inventory. Save valuables in a shared chest, verify both views and wait for transfers to settle before saving on the host. An interrupted transfer on Sync Test 5 can lose or duplicate items.
+Unofficial Windows co-op for **one host and one guest**. Each player needs a copy of The Last Caretaker. Tested on **0.11.0.655540** (Steam build **27024100**). Based on [MrSkelee’s mod](https://github.com/MrSkelee/NotTheLastCaretaker) · [Original README](docs/sync/upstream.md) · [MIT](LICENSE)
 
-[Установка и проверка на русском](docs/sync/README.md) · [История обновлений](docs/sync/archive/README.md) · [Результаты двух экземпляров игры](docs/sync/archive/st5/report-ru.md)
+**Use a copy of your world.** Sync Test 6 can restore the guest’s backpack from a local profile tied to the exact host save. On first import or if verification fails, the guest may get the host’s items.
 
-## Install on both computers
+**If you are still playing together on Sync Test 5**, move the guest’s valuables into a shared chest. Have the host open it, verify the contents, wait five seconds and save manually in a separate slot.
 
-1. Exit the game, launcher and bridge. Back up all saves and the installed mod outside the game. If needed, set up the original mod and UE4SS using the [original instructions](docs/sync/upstream.md).
-2. Use the same revision of this repository on both computers. In `Voyage/Binaries/Win64`, use [CoopBridge.ps1](mod/CoopBridge.ps1) and replace the entire `ue4ss/Mods/LastCaretakerCoop/Scripts` directory with [Scripts](mod/ue4ss/Mods/LastCaretakerCoop/Scripts) from this checkout. Keep the launcher and enabled.txt. Never merge old scripts into the new set.
-3. Open the original launcher. Use the same password, choose a test save on the host, host and join. **Skip the launcher's Update button** because it installs the upstream release. A GitHub source archive is not a complete install.
-4. To roll back, exit both games and restore the previous scripts and bridge on both machines. Restoring code does not restore game progress.
+## Release files and SHA-256
 
-## What has evidence
+- **Required on both PCs** · `NTLC-Sync-Test-6-2C2F0FF7.zip`<br>
+  `15d5ef4a23b420926eb871f0e659ec118e4d3b474e9892f6f16f3b6795f6101a`
+- **Optional launcher** · `NTLC-Sync-Test-6-Launcher-2C2F0FF7-01517104.zip`<br>
+  `149848011733d76d0833fc8333cc0d5b3f30f59176392babfafb880eb7eda343`
 
-| System | Current evidence on Sync Test 5 (`AAFBD83F`) |
+Compare each ZIP’s SHA-256 with its `.zip.sha256` and the value above. Extract into separate empty folders outside the game. Each ZIP has its own `SHA256SUMS`.
+
+## Manual update on both PCs
+
+1. Close the game, launcher and bridge. Wait for Steam to sync. Back up `%LOCALAPPDATA%\Voyage\Saved`, the mod, launcher, bridge and `Win64\coop_*` outside the game and cloud storage. Verify the copies. Resolve [unfinished imports](docs/sync/save-guard.md) first.
+2. Upgrade directly from Test 5. Fresh installs require [UE4SS and the original mod](docs/sync/upstream.md) (tested with `v0.3.1-beta` and launcher `1.0.1`). Use matching game builds.
+3. In `Voyage\Binaries\Win64`, replace the entire `ue4ss\Mods\LastCaretakerCoop\Scripts` folder with `Scripts` from the main ZIP. Keep `enabled.txt`. Replace the stock `CoopBridge.ps1` with the bundled file if their hashes differ. [Check the installed files](docs/sync/CHECK-RU.md) against `SHA256SUMS`. The short code covers Lua only.
+4. **Skip Update and Update now** in the original launcher. They can overwrite the patch. For the [optional unsigned launcher](docs/sync/launcher.md) `1.0.1-sync6`, rename the extracted EXE to `NotTheLastCaretaker-Sync6.exe` before copying it beside the original in `Win64\Launcher`.
+
+## Check the guest’s backpack
+
+**First join.** Use a manual save up to 64 MiB. The guest needs one free slot (0–9) on first import or after Test 5. With both games closed, open one launcher per PC and keep it open. Use a trusted network and a password just for this game. The save travels unencrypted. Select the save and click **Host**. Enter the host’s address or invite code on the guest PC and click **Join**.
+
+Once both games load, leave inventories alone for at least 20 seconds. Wait for your partner to appear and check the same chest together. The guest takes and keeps one inexpensive item from a shared chest. Choose an item the host isn’t carrying.
+
+**Save.** Finish printing and trading. Check the shared chest together. Record counts for the chest and each bag. Stay connected and leave items alone for five seconds. The host saves manually. Wait at least five more seconds. Look for a new `profile6 guest checkpoint confirmed for slot N` in the host’s `Win64\ue4ss\UE4SS.log` for that slot. Allow up to a minute for larger worlds. If confirmation is missing, pause and save again while still connected.
+
+**Second join.** On both PCs, exit the game and close the launcher. After Steam syncs, back up the host’s world and the guest’s `Win64\coop_profile6_*.txt`. Reopen both launchers and use **Host** and **Join** to restart both games with **the exact same save**. After loading, leave inventories alone for at least 20 seconds. Wait for your partner to appear and check the same chest together. Check the guest’s log for `profile6 restored verified guest bag` and compare all three counts. If anything differs, stop transfers and keep the last good backup.
+
+## Local results
+
+[Sync Test 6 verification](docs/sync/test-6.md) · [Concurrent transfers](docs/sync/chest-races.md) · [Enemy targets and guest hits](docs/sync/close-contact.md) · [Weather and time](docs/sync/weather.md)
+
+Two instances of the game ran as host and guest on **one PC** across several builds. Internet play on two PCs remains unverified.
+
+| Area | Observations and limits |
 | --- | --- |
-| Loose cargo and chests | Identical beams, exact object IDs and simultaneous transfers tested locally. Keep personal bags separate. |
-| Night swarms | Host identities, guest replicas and confirmed deaths. Guest contact damage still uses game logic on the guest. |
-| Sky and sea | Shared world seconds, climate layers and bounded wave time adjustment. Ocean simulation runs on each computer. |
-| Progression | Limited quest steps, finished structures and fabricator visuals. Consumables, rewards and full campaign continuity require further tests. |
+| [Backpacks](docs/sync/guest-profile.md) and [chests](docs/sync/reconnect.md) | Totals held across four loads and five disconnect scenarios. Crashes can still cause item loss. Equipment and quests can differ. |
+| [Printing](docs/sync/fabricator.md) and [cargo](docs/sync/deck-finish.md) | Both saw printed parts. Queues run separately. Avoid competing for the last materials. |
+| [Ship and waves](docs/sync/ship-trial.md) | Take turns steering and sharing a recycler. Ship position and wave timing can drift. |
+| [Night swarms](docs/sync/saved-night.md) and [sharks](docs/sync/shark-health.md) | Both games matched 92 saved swarm records. Shark health converged after a simulated delay. |
 
-## Reproduce offline checks
+**Rollback.** Close both games, launchers and bridges. Wait for Steam, back up current progress and restore the previous scripts and bridge on both PCs. Before joining with an older bridge lacking receipt checks, move the guest’s `coop_native_slot.txt` and `coop_slot.txt` to backup if present and leave a free slot. Restore the world and matching guest profile separately.
 
-Use Python 3.12 and `lupa==2.8`. Run `python -B -X utf8 tests/sync/run.py` from this repository. It checks Lua 5.4 syntax and runs each suite in a fresh temporary folder with simulated engine objects. Use `--scripts PATH` to test an unpacked build. See also [native import and TCP tests](tests/README.md). Offline suites do not exercise game physics or Steam.
-
-Do not post saves, account IDs, network addresses, access codes, raw logs or screenshots containing personal data. Report the script fingerprint, game version, player roles and minimal steps to reproduce.
+[Offline tests](tests/README.md) · [Package builder](tools/package.py) · [Two-session guide in Russian](docs/sync/PLAY-RU.md). Report versions, roles and steps to reproduce. Keep saves, profiles, logs and connection details private.

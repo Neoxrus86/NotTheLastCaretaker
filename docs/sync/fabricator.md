@@ -31,4 +31,12 @@ In the first run both games placed the initial chip and beam within 0.01 cm of e
 
 In the second run a beam welded to the hull on the host and to the printer on the guest. Their centres were about 0.3 cm apart. The attempted adjustment failed and restored the previous mount. Near vertical, Euler yaw and roll each differed by over 7 degrees while the physical directions were almost equal. The regression compares quaternions for that case. A separate test recorded one box that settled on the guest's deck but slid 194 cm on the host. The native move initially reported failure at the deck surface. A controlled laboratory retry with collision briefly disabled, restored before attachment, put the host box at the measured guest transform. This manual experiment alone does not establish automatic recovery.
 
+## Pause, resume and move the output
+
+In a two-game trial on `F970DDAB` the guest paused a beam job for about seven seconds, then resumed it. The guest's iron fell from 44 to 42 and copper from 34 to 33. The host's corresponding quantities stayed unchanged. Both games produced one beam. The guest logged 17 running updates, nine paused updates and one completion. These events do not establish identical rendered animations.
+
+After a pickup and drop across the tray the part had stopped on the guest but kept sliding on the host. The gap grew from 6.43 cm to 161.91 cm, with 49.49° of angular difference. This exceeded the 70 cm limit for direct correction after a grip. The guest lifted the part again and put it on a clear section of the hull. Both transforms matched to the recorded precision within four seconds. In a separate retry the two games chose different supporting actors but measured only 0.21 cm and 2.33° apart.
+
+For a stuck output, let one player lift it and move it clear of the printer. Wait for it to stop on both screens before proceeding. Avoid having both players manipulate the same output.
+
 These figures describe particular jobs and placements. They do not guarantee a free output tray, perfect stacking, identical animations, or that every asset and every machine is supported.

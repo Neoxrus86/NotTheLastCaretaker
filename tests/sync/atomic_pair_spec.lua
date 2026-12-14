@@ -607,5 +607,351 @@ case("preack repeated retries do not issue a second operation before R",function
   assert(h.writes==4 and g.writes==0)
 end)
 
+-- Run all three-box orders, reverse delivery and overlapping fourth debits.
+do
+  local function order(g,letters)
+    setmetatable(g.book.boxes,{__pairs=function(tab)
+      local i=0
+      return function()
+        i=i+1
+        if i<=#letters then local key=letters:sub(i,i);return key,tab[key] end
+      end
+    end})
+  end
+  local function trial(letters,deny,replay)
+    local t,g,h=scene()
+    order(g,letters)
+    t:print(function() change(g.A,-2) end)
+    change(g.B,-2);change(g.C,2)
+    if deny then change(h.B,-3) end
+    t:tick()
+    local edit,move
+    for _,f in ipairs(g.out)do
+      if f[2]=="E" then assert(f[3]=="A" and not edit,letters.." single edit "..f[3]);edit=f
+      elseif f[2]=="T" then assert(f[3]=="B" and f[4]=="C" and not move);move=f end
+    end
+    assert(edit and move and g.bagWrites==0 and g.writes==0)
+    t:flush(g,h)
+    if replay then
+      -- Lose original receipts. Retry both requests, then deliver the old
+      -- receipts again in reverse order after normal reconciliation.
+      local old=h.out;h.out={}
+      h.book:receive(move);h.book:receive(edit)
+      t:flush(h,g);t:pump(10)
+      for i=#old,1,-1 do g.book:receive(old[i]) end
+    else t:flush(h,g) end
+    t:pump(12)
+    t:verify(4,deny and 0 or 1,deny and 3 or 5)
+    assert(h.writes==(deny and 1 or 3) and g.bagWrites==0)
+    assert(count(h.A)+count(h.B)+count(h.C)==(deny and 7 or 10))
+  end
+  for _,letters in ipairs({"ABC","ACB","BAC","BCA","CAB","CBA"})do
+    case("printer and transfer "..letters,function()
+      for _,deny in ipairs({false,true})do
+        trial(letters,deny,false)
+        trial(letters,deny,true)
+      end
+    end)
+  end
+  -- Host has consumed A's printer debit. Its receipt is still in flight
+  -- when the UI shows a second, independent B <-> C transfer.
+  local function delayed(letters,deny,mode,src,dst)
+    local t,g,h=scene()
+    order(g,letters)
+    t:print(function() change(g.A,-2) end)
+    t:tick();t:flush(g,h)
+    assert(count(h.A)==4 and g.book.boxes.A.pending and #h.out==1)
+    local send,seq,requests,edits=g.book.api.send,nil,0,0
+    g.book.api.send=function(...)
+      local f={...}
+      if f[2]=="E" and f[3]~="A" then edits=edits+1 end
+      if f[2]=="T" then
+        assert(f[3]==src and f[4]==dst and (not seq or seq==f[5]),"wrong or repeated transfer")
+        requests,seq=requests+1,f[5]
+      end
+      send(...)
+    end
+    change(g[src],-2);change(g[dst],2)
+    if deny then change(h[src],-3) end
+    t:tick()
+    assert(edits==0 and requests==0 and not g.book:quiet(),"premature request")
+    local a,b=g.book.boxes[src],g.book.boxes[dst]
+    assert(a.pair and a.pair==b.pair and not a.pair.seq,"missing reservation")
+    local old,read=h.out[1],g.book.api.read
+    if mode=="lost" then h.out={}
+    elseif mode=="reconnect" then reconnect(g,h)
+    elseif mode=="return" then change(g[src],2);change(g[dst],-2)
+    elseif mode=="unload" or mode=="unload sink" then
+      local key=mode=="unload" and src or dst
+      g.book:remove(key);order(g,(letters:gsub(key,"")))
+    elseif mode=="read error" then
+      g.book.api.read=function(o)if o==g[src] then error("invalid inventory") end;return read(o)end
+    elseif mode=="unreadable" then g[src].bad=true
+    elseif mode=="missing sink" then g[dst].bad=true end
+    t:flush(h,g)
+    if mode=="unload" or mode=="unload sink" or mode=="unreadable" or mode=="read error" or mode=="missing sink" then
+      t:pump(32)
+      assert(not g.book:quiet() and requests==0 and edits==0 and g.writes==0 and g.bagWrites==0)
+      assert(count(h[src])==(deny and 0 or 3) and count(h[dst])==3 and h.writes==1)
+      if mode=="unload" or mode=="unload sink" then
+        local key=mode=="unload" and src or dst
+        g.book:add(key,g[key]);order(g,letters)
+      else g[src].bad,g[dst].bad,g.book.api.read=nil,nil,read end
+    end
+    t:pump(12)
+    local moved=mode~="return"
+    local x,y=deny and 0 or (moved and 1 or 3),deny and 3 or (moved and 5 or 3)
+    t:verify(4,src=="B" and x or y,src=="B" and y or x)
+    assert(not g.book:receive(old))
+    t:pump(20)
+    t:verify(4,src=="B" and x or y,src=="B" and y or x)
+    assert(edits==0 and requests==(moved and 1 or 0) and h.writes==(moved and not deny and 3 or 1))
+  end
+  for _,letters in ipairs({"ABC","ACB","BAC","BCA","CAB","CBA"})do
+    for _,mode in ipairs({"ack","lost","reconnect","unload","unload sink","unreadable","read error","missing sink","return"})do
+      case("delayed printer "..letters.." "..mode,function()
+        for _,deny in ipairs({true,false}) do
+          delayed(letters,deny,mode,"B","C")
+          delayed(letters,deny,mode,"C","B")
+        end
+      end)
+    end
+  end
+  for _,mode in ipairs({"handle","actor","inventory","capacity","alias","revision","base","world",
+      "new count","flags","changed during wait","changed while missing","unearned receipt"})do
+    case("queued transfer rejects "..mode,function()
+      local t,g,h=scene()
+      order(g,"ACB")
+      t:print(function() change(g.A,-2) end)
+      t:tick();t:flush(g,h)
+      change(g.B,-2);change(g.C,2);change(h.B,-3)
+      t:tick()
+      local a,b=g.book.boxes.B,g.book.boxes.C
+      if mode=="handle" then
+        g.book:remove("B")
+        g.B={inv=g.B.inv,a=g.B.a,stock=g.B.stock}
+        g.book:add("B",g.B)
+      elseif mode=="actor" then g.B.a=obj(998)
+      elseif mode=="inventory" then g.C.inv=obj(999)
+      elseif mode=="capacity" then g.book.api.cap=function()return 1 end
+      elseif mode=="alias" then g.book.api.distinct=function()return false end
+      elseif mode=="revision" then a.rev=a.rev+1
+      elseif mode=="base" then b.base="-"
+      elseif mode=="world" then reconnect(g,h);h.book.instance="111-222-333"
+      elseif mode=="new count" then change(g.C,1)
+      elseif mode=="flags" then g.B.stock[1].flags=2
+      elseif mode=="changed during wait" then change(g.C,1);t:tick();change(g.C,-1)
+      elseif mode=="changed while missing" then
+        g.B.bad=true;change(g.C,1);t:tick();change(g.C,-1);g.B.bad=nil
+      elseif mode=="unearned receipt" then
+        assert(not g.book:receive({"c","R","B","C",tostring(g.book.serial+1),"ok","2,2",a.authority,g.book.session}))
+        assert(not g.book:quiet() and g.writes==0)
+        g.B.inv=obj(700)
+      end
+      local before,after=B.format(g.B.stock),B.format(g.C.stock)
+      t:flush(h,g)
+      for i=1,12 do
+        t:tick()
+        for _,f in ipairs(g.out)do assert(f[2]=="Q" or f[2]=="E" and f[3]=="A")end
+        t:flush(g,h);t:flush(h,g)
+      end
+      blocked(g)
+      assert(before==B.format(g.B.stock) and after==B.format(g.C.stock) and g.writes==0 and h.writes==1)
+      assert(count(h.B)==0 and count(h.C)==3)
+    end)
+  end
+  local function endPlay(g,key)
+    local first=assert(source:find("RegisterEndPlayPreHook(function(ctx, reason)",1,true))
+    local last=assert(source:find('for _, fn in ipairs({ "OnFabricationStarted"',first,true))
+    local actor=g[key].a
+    local handler,removed
+    local env=setmetatable({
+      RegisterEndPlayPreHook=function(fn)handler=fn end,
+      byAddr={[actor:GetAddress()]={box=key,keys={}}},core={},W={chests=g.book},
+      boxes={remove=function(_,k)removed=k end},modKey={},held={},allCables={}
+    },{__index=_G})
+    assert(load(source:sub(first,last-1),"@production-endplay","t",env))()
+    handler({get=function()return actor end},{get=function()return 3 end})
+    assert(removed==key and not g.book.boxes[key])
+  end
+  -- Native EndPlay can precede the first poll after TransferSlot. Exercise
+  -- both a readable final sample and the dying actor path that returns nil.
+  local function beforePoll(letters,side,mode,deny,job)
+    local t,g,h=scene()
+    order(g,letters)
+    if job then t:print(function()change(g.A,-2)end);t:tick();t:flush(g,h) end
+    local send,moves=g.book.api.send,0
+    g.book.api.send=function(...)
+      local f={...}
+      assert(f[2]~="E" or f[3]=="A","issued a single "..f[3])
+      if f[2]=="T" then
+        assert(f[3]=="B" and f[4]=="C")
+        moves=moves+1
+      end
+      return send(...)
+    end
+    change(g.B,-2);change(g.C,2)
+    if deny then change(h.B,-3) end
+    local queue,read=#g.out,g.book.api.read
+    if mode=="exception" then
+      g.book.api.read=function(o)if o==g[side] then error("expired component") end;return read(o)end
+    elseif mode~="EndPlay" then g[side].bad=true end
+    local unload=mode=="EndPlay" or mode=="dying"
+    if unload then
+      endPlay(g,side)
+      order(g,(letters:gsub(side,"")))
+      assert(#g.out==queue and g.writes==0 and g.bagWrites==0,"work inside EndPlay")
+    end
+    t:pump(10)
+    assert(moves==0 and not g.book:quiet() and count(h.B)==(deny and 0 or 3) and count(h.C)==3)
+    assert(g.writes==0 and g.bagWrites==0)
+    g[side].bad,g.book.api.read=nil,read
+    if unload then g.book:add(side,g[side]);order(g,letters) end
+    t:pump(12)
+    t:verify(job and 4 or 6,deny and 0 or 1,deny and 3 or 5)
+    assert(moves==1 and h.writes==(job and 1 or 0)+(deny and 0 or 2))
+  end
+  for _,letters in ipairs({"ABC","ACB","BAC","BCA","CAB","CBA"})do
+    for _,side in ipairs({"B","C"})do
+      for _,mode in ipairs({"EndPlay","dying","read gap","exception"})do
+        case("before poll "..letters.." "..side.." "..mode,function()
+          for _,deny in ipairs({false,true})do
+            beforePoll(letters,side,mode,deny,false)
+            beforePoll(letters,side,mode,deny,true)
+          end
+        end)
+      end
+    end
+  end
+  for _,side in ipairs({"B","C"})do
+    for _,mode in ipairs({"wrapper","actor","inventory","foreign count","flags","new host","slot limit"})do
+      case("unreadable EndPlay rejects "..side.." "..mode,function()
+        local t,g,h=scene()
+        change(g.B,-2);change(g.C,2)
+        g[side].bad=true;g.book:remove(side)
+        t:pump(6)
+        g[side].bad=nil
+        if mode=="wrapper" then g[side]={inv=g[side].inv,a=g[side].a,stock=g[side].stock}
+        elseif mode=="actor" then g[side].a=obj(909)
+        elseif mode=="inventory" then g[side].inv=obj(919)
+        elseif mode=="foreign count" then change(g[side],1)
+        elseif mode=="flags" then g[side].stock[1].flags=3
+        elseif mode=="new host" then reconnect(g,h);h.book.instance="123-234-345"
+        elseif mode=="slot limit" then g.book.api.cap=function()return 1 end end
+        g.book:add(side,g[side])
+        local l,r=B.format(g.B.stock),B.format(g.C.stock)
+        for i=1,16 do
+          t:tick()
+          for _,f in ipairs(g.out)do assert(f[2]=="Q","unverified edit") end
+          t:flush(g,h);t:flush(h,g)
+        end
+        blocked(g)
+        assert(count(h.B)==3 and count(h.C)==3 and B.format(g.B.stock)==l and B.format(g.C.stock)==r)
+        assert(g.writes==0 and h.writes==0)
+      end)
+    end
+  end
+  for _,mode in ipairs({"idle","other pair","bag in","bag out","printer","different item","too small"})do
+    case("unrelated unload permits "..mode,function()
+      local t,g,h=scene()
+      local bag=stock(4)
+      g.book.api.bag=function()return bag,64 end
+      if mode=="different item" then h.A.stock[1].flags=2 end
+      if mode=="too small" then h.A.stock=stock(1) end
+      t:pump(4)
+      if mode=="other pair" then change(g.B,-2);change(g.C,2)
+      elseif mode=="bag in" then change(g.C,2);bag=stock(2)
+      elseif mode=="bag out" then change(g.C,-2);bag=stock(6)
+      elseif mode=="printer" then t:print(function()change(g.C,-2)end)
+      elseif mode=="different item" or mode=="too small" then change(g.C,2) end
+      local before=g.writes
+      g.A.bad=true;g.book:remove("A")
+      assert(#g.out==0 and not g.book.parked.A and g.writes==before)
+      t:pump(12)
+      t:verify(mode=="too small" and 1 or 6,mode=="other pair" and 1 or 3,
+        mode=="idle" and 3 or (mode=="printer" or mode=="bag out") and 1 or 5)
+      assert(h.writes==(mode=="other pair" and 2 or mode=="idle" and 0 or 1))
+    end)
+  end
+  for _,side in ipairs({"B","C"})do
+    case("registration replaces "..side.." before first poll",function()
+      local t,g,h=scene()
+      change(g.B,-2);change(g.C,2)
+      g.book:add(side,{a=obj(800),inv=obj(801),stock=stock(3)})
+      assert(#g.out==0)
+      t:pump(18)
+      blocked(g)
+      assert(h.writes==0 and g.writes==0 and count(h.B)==3 and count(h.C)==3)
+    end)
+    case("unrelated edit while "..side.." becomes readable",function()
+      local t,g,h=scene()
+      order(g,"ABC")
+      change(g.B,-2);change(g.C,2)
+      g[side].bad=true
+      t:tick()
+      assert(g.book.boxes.B.pair and not g.book:quiet() and #g.out==0)
+      g[side].bad=nil;change(g.A,1)
+      t:pump(12)
+      t:verify(7,1,5)
+      assert(h.writes==3)
+    end)
+  end
+  local function mixed(parked,amount,direction)
+    local t,g,h=scene()
+    for _,x in ipairs({g,h})do
+      x.D={inv=obj(204),a=obj(104),stock=stock(4)}
+      x.book:add("D",x.D)
+      x.book.api.distance=function()return 100 end
+    end
+    t:pump(8)
+    change(g.D,-amount)
+    t:tick()
+    assert(g.book.boxes.D.pending)
+    if parked then g.book:remove("D") end
+    order(g,direction..(parked and "" or "D"))
+    t:print(function()change(g.A,-2)end)
+    change(g.B,-2);change(g.C,2);change(h.B,-3)
+    t:tick()
+    for _,f in ipairs(g.out) do
+      assert(f[2]~="T" and not (f[2]=="E" and f[3]=="C"),"pending D cannot be ignored")
+    end
+    assert(g.bagWrites==0 and h.writes==0)
+    t:flush(g,h);t:flush(h,g)
+    if parked then
+      t:pump(8)
+      assert(count(h.C)==3 and count(g.C)==5 and not g.book:quiet() and h.writes==2)
+      g.book:add("D",g.D);order(g,direction.."D")
+    end
+    t:pump(20)
+    t:verify(4,0,3)
+    assert(count(g.D)==4-amount and count(h.D)==4-amount and h.writes==2)
+
+  end
+  case("printer cannot bypass a parked matching debit",function() mixed(true,2,"ACB");mixed(true,2,"ABC") end)
+  case("printer cannot bypass an overlapping debit of another size",function() mixed(false,1,"ACB");mixed(false,1,"ABC") end)
+  case("printer cannot bypass a live second matching debit",function() mixed(false,2,"ACB");mixed(false,2,"ABC") end)
+  for _,mode in ipairs({"timeout","new change","actor","inventory","unreadable","no matching leg"}) do
+    case("no premature credit on "..mode,function()
+      local t,g,h=scene()
+      order(g,"ACB")
+      t:print(function() change(g.A,-2) end)
+      t:tick()
+      assert(g.book.boxes.A.pending)
+      if mode=="timeout" then t.now=t.now+.11
+      elseif mode=="new change" then change(g.A,-1)
+      elseif mode=="actor" then g.A.a=obj(901)
+      elseif mode=="inventory" then g.A.inv=obj(902)
+      elseif mode=="unreadable" then g.A.bad=true end
+      if mode~="no matching leg" then change(g.B,-2) end
+      change(g.C,2)
+      t:tick()
+      for _,f in ipairs(g.out)do
+        assert(f[2]~="T" and not (f[2]=="E" and f[3]=="C"),mode)
+      end
+      assert(g.bagWrites==0 and h.writes==0)
+    end)
+  end
+end
+
 print(("Atomic transfer %d/%d"):format(n-failed,n))
 assert(failed==0)
