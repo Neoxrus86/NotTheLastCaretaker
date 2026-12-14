@@ -3,6 +3,7 @@
 -- The launcher writes coop_autoload.txt ("slot=<user>/<user>_<n>" and "time=<unix seconds>") before it starts the game.
 local M = {}
 local Import = require("save_import")
+local Profile = require("guest_profile")
 local FILE = "coop_autoload.txt"
 local GS = nil
 local menuSince, fixUntil = nil, nil
@@ -52,7 +53,7 @@ local function tick()
   if os.time() - menuSince < 3 then return end -- let the menu finish opening
   os.remove(FILE)
   GS = GS or StaticFindObject("/Script/Engine.Default__GameplayStatics")
-  local imported, why = Import.complete(slot, GS)
+  local imported, why, ticket = Import.complete(slot, GS, nil, Profile.incoming)
   if not imported then
     failed = true
     log("SAVE IMPORT FAILED; staying in the main menu: " .. tostring(why))
@@ -63,7 +64,10 @@ local function tick()
   if not ok(sg) then log("could not read " .. slot) return end
   local r = gi:TravelToWorldWithSaveGame(gi.WorldMap:ToString(), sg, slot, { InternalId = 0 })
   log("loading " .. slot .. ": " .. tostring(r))
-  if r then fixUntil = os.time() + 120 end
+  if r then
+    Profile.arm(ticket)
+    fixUntil = os.time() + 120
+  end
 end
 
 LoopInGameThreadWithDelay(1000, function()

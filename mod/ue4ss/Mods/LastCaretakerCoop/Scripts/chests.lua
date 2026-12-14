@@ -188,6 +188,14 @@ function C:tick(now)
     end
   end
 end
+function C:quiet()
+  for _,list in ipairs({self.boxes,self.parked})do
+    for _,b in pairs(list)do
+      if b.pending or b.blocked or b.resume then return false end
+    end
+  end
+  return true
+end
 function C:snapshot()
   for k,b in pairs(self.boxes)do
     if self.host and b.watch>self.api.now() then

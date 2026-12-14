@@ -24,10 +24,11 @@ local function fields(raw)
     return out
 end
 
-function M.complete(slot, gs, pendingFile)
+function M.complete(slot, gs, pendingFile, identify)
     pendingFile = pendingFile or PENDING
     local raw = read(pendingFile)
     if not raw then return true end
+    local ticket
     local good, result = pcall(function()
         local p = fields(raw)
         assert(p.version == '1', 'unsupported import record')
@@ -83,12 +84,18 @@ function M.complete(slot, gs, pendingFile)
         end
         -- A previous owned save also remains in the bridge's permanent backup directory.
         if movedOld then os.remove(rollback) end
+        -- Bind a private guest profile to the received image, before the
+        -- native slot rename can change any of its serialized bytes.
+        if identify then
+            local known, value = pcall(identify, sourceFile, slot)
+            if known then ticket = value end
+        end
         os.remove(sourceFile)
         assert(os.remove(pendingFile), 'import complete, but pending record could not be removed')
         return true
     end)
     if not good then return false, tostring(result) end
-    return result
+    return result, nil, ticket
 end
 
 return M

@@ -912,6 +912,16 @@ function xa.undo(proof,old,new)
   return xa.write({inv=a:GetInventoryComponent(1),a=a,personal=true},proof)
 end
 
+function xa.replace(expected,items)
+  local a=W.controller
+  if not ok(a) then return false end
+  local inv=a:GetInventoryComponent(1)
+  if not ok(inv) or inv.Type~=1 then return false end
+  local h={inv=inv,a=a,personal=true}
+  local current=xa.read(h)
+  return current and Boxes.format(current)==expected and xa.write(h,items)
+end
+
 function api.world(r)
   return (try(function()
     local t = boatPose(r.f)
@@ -2437,7 +2447,7 @@ local function reset()
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
   sockKey, held, cables, allCables, moduleClass, sockClass = {}, {}, {}, {}, nil, nil
   W.reset()
-  enemies,W.quests,W.chests = nil,nil,nil
+  enemies,W.quests,W.chests,W.profile6 = nil,nil,nil,nil
   mobs, boxes, boats, power, handler, swarmLog = nil, nil, nil, nil, nil, false
   deckKey, baseCache, driving, helms = nil, {}, nil, {}
   lamps, lampLog = 0, 0
@@ -2692,6 +2702,10 @@ function W.tick(p, w, onPeer, vehicle)
   pawn = p
   since = since or now
   world = w
+  if not W.profile6 then
+    W.profile6=require("guest_profile").new({bag=xa.bag,replace=xa.replace,send=W.send,log=log})
+  end
+  try(W.profile6.early,W.profile6,now,Net.role,Net.connected)
   if now - since < WARMUP then return end
   if not core then
     core = Core.new(api, Net.role)
@@ -2761,6 +2775,7 @@ function W.tick(p, w, onPeer, vehicle)
     core.build:reset()
     enemies:reset(mobs.host)
     W.chests:reset(mobs.host)
+    W.profile6:link()
     W.quests:reset()
     if W.onPeerGone then try(W.onPeerGone) end
   end)
@@ -2768,7 +2783,8 @@ function W.tick(p, w, onPeer, vehicle)
     if #l>65536 then return end
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
-    if t == "P\t" or t == "E\t" then
+    if l:sub(1,3)=="p6\t" then try(W.profile6.receive,W.profile6,l,Net.role,os.clock())
+    elseif t == "P\t" or t == "E\t" then
       if k == "P" then try(W.peer4.pose, W.peer4, now, l:sub(3)) end
       onPeer(k, l:sub(3))
     elseif t == "v\t" then try(W.fab4.receive, W.fab4, l, now)
@@ -2860,6 +2876,7 @@ function W.tick(p, w, onPeer, vehicle)
   end
   if core.connected then
     try(W.chests.tick,W.chests,now)
+    try(W.profile6.tick,W.profile6,os.clock(),Net.role,W.chests)
     try(W.quests.tick,W.quests,now,W.controller)
     try(boxes.tick, boxes, now)
     try(boats.tick, boats, now)
