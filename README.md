@@ -1,47 +1,29 @@
-> **Experimental fork · Архив тестовых сборок**
+# Not the Last Caretaker · Sync Test
 
-> Two players, matching builds only. Use a backup of the world. Updates in the original launcher replace these scripts.
+Experimental two-player fork of [MrSkelee/NotTheLastCaretaker](https://github.com/MrSkelee/NotTheLastCaretaker) for **The Last Caretaker** on Windows. Tested locally with game **0.11.0.655540**, Steam build **27024100**. Each player needs their own game. Unofficial, [MIT](LICENSE).
 
-> Инструкции прошлых выпусков в [архиве](docs/sync/archive) приведены для истории. Они относятся к старым ZIP-файлам. Сохраняйте копии игры и мода перед испытаниями.
+**Use a copy of your world.** A fresh host save can replace a guest's personal inventory. Save valuables in a shared chest, verify both views and wait for transfers to settle before saving on the host. An interrupted transfer on Sync Test 5 can lose or duplicate items.
 
-> The following introduction and videos describe [the original project](https://github.com/MrSkelee/NotTheLastCaretaker).
+[Установка и проверка на русском](docs/sync/README.md) · [История обновлений](docs/sync/archive/README.md) · [Результаты двух экземпляров игры](docs/sync/archive/st5/report-ru.md)
 
-# Not the Last Caretaker
+## Install on both computers
 
-*You're not the last anymore.* Co-op mod for **The Last Caretaker**: play it with a friend. **Unofficial · 2 players · beta**
+1. Exit the game, launcher and bridge. Back up all saves and the installed mod outside the game. If needed, set up the original mod and UE4SS using the [original instructions](docs/sync/upstream.md).
+2. Use the same revision of this repository on both computers. In `Voyage/Binaries/Win64`, use [CoopBridge.ps1](mod/CoopBridge.ps1) and replace the entire `ue4ss/Mods/LastCaretakerCoop/Scripts` directory with [Scripts](mod/ue4ss/Mods/LastCaretakerCoop/Scripts) from this checkout. Keep the launcher and enabled.txt. Never merge old scripts into the new set.
+3. Open the original launcher. Use the same password, choose a test save on the host, host and join. **Skip the launcher's Update button** because it installs the upstream release. A GitHub source archive is not a complete install.
+4. To roll back, exit both games and restore the previous scripts and bridge on both machines. Restoring code does not restore game progress.
 
-[![Two players in the same world](docs/media/poster.jpg)](https://mrskelee.github.io/NotTheLastCaretaker/#video)
+## What has evidence
 
-**[Watch the video](https://mrskelee.github.io/NotTheLastCaretaker/#video)**
+| System | Current evidence on Sync Test 5 (`AAFBD83F`) |
+| --- | --- |
+| Loose cargo and chests | Identical beams, exact object IDs and simultaneous transfers tested locally. Keep personal bags separate. |
+| Night swarms | Host identities, guest replicas and confirmed deaths. Guest contact damage still uses game logic on the guest. |
+| Sky and sea | Shared world seconds, climate layers and bounded wave time adjustment. Ocean simulation runs on each computer. |
+| Progression | Limited quest steps, finished structures and fabricator visuals. Consumables, rewards and full campaign continuity require further tests. |
 
-## Install (both players)
+## Reproduce offline checks
 
-1. Install **[UE4SS for The Last Caretaker](https://www.nexusmods.com/thelastcaretaker/mods/4)**.
-2. Download **[NotTheLastCaretaker.zip](https://github.com/MrSkelee/NotTheLastCaretaker/releases/latest)**.
-3. Extract it into `<game folder>/Voyage/Binaries/Win64`.
+Use Python 3.12 and `lupa==2.8`. Run `python -B -X utf8 tests/sync/run.py` from this repository. It checks Lua 5.4 syntax and runs each suite in a fresh temporary folder with simulated engine objects. Use `--scripts PATH` to test an unpacked build. See also [native import and TCP tests](tests/README.md). Offline suites do not exercise game physics or Steam.
 
-## Play
-
-1. Close the game and open **Launcher\NotTheLastCaretaker.exe**. Same password for both players.
-2. The host picks the save and presses **Host**. The friend presses **Join** next to the host's name, or the host presses **Invite**.
-3. When you are connected, the game starts and **loads the save by itself**. The friend gets a copy of it in a slot of their own.
-
-The launcher also checks that both of you have the same mod and game version, and updates the mod with one click.
-
-Not on the same Wi-Fi? Use a VPN: with Hamachi or Radmin you see each other in the launcher, with Tailscale use the invite code. [Something not working?](docs/TROUBLESHOOTING.md)
-
-## What works
-
-| ✅ Shared | ❌ Not yet |
-|---|---|
-| Players, names, held items, flashlight, attacks | Backpacks |
-| Doors, ladders, buttons, levers, lights, elevators | Quests, building |
-| Items, engine cylinders, batteries and fuel cans | Fabricator animation |
-| Containers, cables, power, repairs, shredder | |
-| The boat (one at the helm) and its paint | |
-| Monsters: egg sacks, sharks and the others around the world | |
-| Time of day, weather and waves | |
-
-Game version **0.8.5.651027** · [Report a bug](../../issues/new?template=bug_report.yml) · [MIT license](LICENSE)
-
-Fan-made, not affiliated with the developers. You need your own copy of the game. The launcher source is in [`launcher/`](launcher).
+Do not post saves, account IDs, network addresses, access codes, raw logs or screenshots containing personal data. Report the script fingerprint, game version, player roles and minimal steps to reproduce.
