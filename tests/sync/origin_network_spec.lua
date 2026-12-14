@@ -473,6 +473,51 @@ do
   for _,mode in ipairs{"immediate","queued","late","twice","unknown"} do recycle(mode) end
 end
 
+-- Natural culling may dispatch the second BP event either side of
+-- the first empty scan. A second empty scan and the native free list
+-- are independent checks, never a replacement for both events.
+do
+  local function culled(mode)
+    setup(2,0,false,false)
+    tick(65)
+    live(1);live(2)
+    local slot,k=host.slots[1],host.keys[1]
+    local row=host.o.rows[host.ord[1]]
+    if mode~="first" then host.e:death(slot,"event") end
+    if mode=="early" then host.e:death(slot,"event") end
+    host.e:spawnEvent(slot)
+    host:drop(k)
+    if mode=="same" then
+      clock=clock+.03
+      host.e:death(slot,"event")
+    end
+    clock=clock+.22
+    host:tick();deliver(host,guest)
+    guest:tick();deliver(guest,host)
+    assert(not next(guest.killed) and row.state~="dead")
+    if mode~="same" and mode~="early" then host.e:death(slot,mode=="call" and "call" or "event") end
+    if mode=="duplicate" then host.e:death(slot,"event") end
+    if mode=="twice" then host.e:spawnEvent(slot) end
+    if mode=="unknown" then host.e:spawnEvent(nil) end
+    if mode=="expired" then clock=clock+.36 end
+    if mode=="busy" then host.h.FreeParticles={} end
+    if mode=="duplicateFree" then host.h.FreeParticles[2]=k end
+    if mode=="unloaded" then host.h.FreeParticles={};host.h.UnloadedParticles={k} end
+    if mode=="ambiguous" then host.h.UnloadedParticles={k} end
+    if mode=="switched" then function host.h:GetFullName()return "OtherHandler" end end
+    if mode=="active" then host.h.FreeParticles={};host.h.ActiveParticles[2]=k end
+    tick(50)
+    if mode=="same" or mode=="between" then
+      assert(row.state=="dead" and guest.killed[guest.keys[1]]==1 and guest.e.removed==1,mode)
+    else
+      assert(row.state~="dead" and not next(guest.killed),mode)
+    end
+    if mode~="expired" and mode~="switched" and mode~="unknown" then live(2) end
+  end
+  for _,mode in ipairs{"same","between","first","early","duplicate","call","unknown","twice",
+      "expired","busy","unloaded","duplicateFree","ambiguous","switched","active"} do culled(mode) end
+end
+
 -- Loss of identity alone is never a reason to create a generic replica.
 for _,mode in ipairs{"unkeyed","call"} do
   setup(2,0,false,false)
@@ -515,4 +560,114 @@ do
   tick(75)
   assert(guest.e.epoch~=epoch)
   live(1);live(2)
+end
+
+-- Far initial swimmers only. The measured host state may initialize the
+-- guest copy once during join. Both worlds still share exactly one slot.
+local function distant(mode)
+  clock,joined,hold,intercept,received=0,false,false,nil,{o6=0}
+  host,guest=engine(true,1),engine(false,1)
+  for _,s in ipairs{host,guest} do
+    local p=s.h.Particles[1]
+    p.Location=vec(14200);p.Location.Z=-95;p.SelectedVolumeID=23
+    p.Velocity=vec(-380)
+  end
+  for i=0,369 do
+    clock=i/10
+    if i==100 then host:start();host.e.a.motion=true end
+    if i==250 then
+      local p=host.h.Particles[1]
+      p.Location=vec(mode=="cross" and -1500 or mode=="close" and 900 or 1450)
+      p.Location.Z=mode=="surface" and 15 or -150
+    end
+    if i<100 then host:warm() else host:tick();host.queue={} end
+    if i>=270 then guest:warm() end
+    if mode=="before" and i==270 then guest.o:hit(guest.slots[1]) end
+    if i==332 then
+      if mode=="breach" then guest.h.Particles[1].Location.Z=31 end
+      if mode=="above" then guest.h.Particles[1].Location.Z=126 end
+      if mode=="deep" then guest.h.Particles[1].Location.Z=-1100 end
+      if mode=="approached" then guest.h.Particles[1].Location.X=7500 end
+    end
+    if i==351 then guest.h.Particles[1].Location=vec(14200);guest.h.Particles[1].Location.Z=-95 end
+  end
+  guest:start()
+  guest.e.a.motion=mode~="no-motion"
+  joined=true
+  local moved=0
+  local ref=guest.h.Particles[1]
+  local before=guest.o.rows[1].life
+  local function place(view,...)
+    moved=moved+1
+    local done=require("swarm_view").arrive(view,...)
+    if done then assert(ref.Location.X==1450 and ref.Location.Z==-150 and ref.Velocity.X==-380) end
+    return mode~="failedWrite" and done or false
+  end
+  guest.o.v.arrive=place
+  if mode=="hit" then guest.e:hit(guest.slots[1]) end
+  if mode=="hostHit" then host.e:hit(host.slots[1]) end
+  if mode=="earlyHit" then host.o:hit(host.slots[1]) end
+  if mode=="rejoin" then
+    -- Complete proof with no matching volume, then reset the transport while
+    -- the original swimmer is still far away. No late initialization.
+    ref.SelectedVolumeID=37
+    tick(30)
+    assert(guest.o.arena and moved==0)
+    host.e:reset(true);guest.e:reset(false)
+    ref.SelectedVolumeID=23
+  end
+  if mode=="oneArea" then
+    local water=guest.e.v.water
+    local calls=0
+    function guest.e.v:water(...)
+      calls=calls+1
+      if calls==1 then return water(self,...) end
+      return 37
+    end
+  end
+  if mode=="noNewFrame" or mode=="failedWrite" then
+    for i=1,55 do
+      tick(1)
+      if moved>0 then break end
+    end
+    assert(moved==1)
+    local seq=guest.e.remote[BASE+1].seq
+    clock=clock+.235
+    guest:tick()
+    assert(not guest.e.links[BASE+1] and guest.e.remote[BASE+1].seq==seq)
+    tick(35)
+    live(1)
+    assert(moved==1)
+    return
+  end
+  if mode=="local" then guest.e.a.shared=function() return false end end
+  if mode=="sleep" then ref.bSleeping=true end
+  if mode=="volume" then ref.SelectedVolumeID=1 end
+  if mode=="unset" then ref.SelectedVolumeID=-1 end
+  if mode=="busy" then ref.bDestroyOnUnload=true end
+  if mode=="old" then guest.o.start=clock-25 end
+  if mode=="recycle" then guest.e:spawnEvent(guest.slots[1]) end
+  if mode=="late" then
+    local send=host.e.a.send
+    host.e.a.send=function(channel,op,...)
+      if channel=="j" and op=="M" then return end
+      return send(channel,op,...)
+    end
+  end
+  tick(85)
+  assert(guest.calls==0 and not next(guest.killed) and ref==guest.h.Particles[1])
+  if mode=="ok" or mode=="breach" then
+    assert(moved==1 and guest.o.rows[1].life==before and math.abs(ref.Location.X-1450)<50 and ref.Location.Z==-150)
+    live(1)
+    host.e:reset(true);guest.e:reset(false)
+    tick(60);live(1)
+    assert(moved==1)
+  else
+    assert(ref.Location.X==14200 and ref.Location.Z==-95 and ref.Velocity.X==-380,mode)
+    assert(not next(guest.e.links) and moved<=1)
+  end
+end
+for _,mode in ipairs{"ok","cross","close","surface","hit","sleep","volume","unset","busy","recycle","no-motion","local","old","late",
+    "earlyHit","hostHit","noNewFrame","failedWrite","oneArea","breach","above","deep","before","approached","rejoin"} do
+  distant(mode)
 end

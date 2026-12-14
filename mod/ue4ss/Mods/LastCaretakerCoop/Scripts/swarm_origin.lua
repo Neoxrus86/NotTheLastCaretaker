@@ -51,6 +51,11 @@ local function key(v,slot,p)
   f[11],f[12],f[13]=volume,destroy and 1 or 0,asleep and 1 or 0
   return string.pack("<ddddddddddi4BB",table.unpack(f))
 end
+local function far(p,o)
+  -- Swimmers bob around sea level as waves pass. Discard a life that
+  -- comes inside 80 m, drops far below the surface or rises over 1 m.
+  return o and p.z<100 and p.z> -950 and (p.x-o.x)^2+(p.y-o.y)^2+(p.z-o.z)^2>8000^2
+end
 local function capture(self,obs)
   local rows,unique={},{}
   for slot,p in pairs(obs.members) do
@@ -58,7 +63,7 @@ local function capture(self,obs)
       local k=key(self.v,slot,p)
       if not k or unique[k] or #rows>=160 then return abort(self) end
       unique[k]=true
-      rows[#rows+1]={key=k,slot=slot,life=p.life,state="live"}
+      rows[#rows+1]={key=k,slot=slot,life=p.life,state="live",far=not self.hitBefore and p.z<0 and far(p,obs.origin)}
     end
   end
   if #rows==0 then return abort(self) end
@@ -69,6 +74,8 @@ local function capture(self,obs)
   local raw={}
   for i,r in ipairs(rows) do
     if old[i].key~=r.key or old[i].slot~=r.slot or old[i].life~=r.life then return abort(self) end
+    r.far=r.far and old[i].far
+    r.startedFar=r.far
     raw[i],r.key=r.key,nil
     self.bySlot[r.slot]=i
   end
@@ -78,16 +85,33 @@ end
 function O.new(log)
   return setmetatable({v=View.new(log),log=log,bySlot={},next=0},O)
 end
+function O:hit(slot)
+  local i=self.bySlot[slot]
+  if i then
+    local row=self.rows[i]
+    row.far,row.startedFar=nil,nil
+  elseif not self.raw then
+    self.hitBefore=true
+  end
+end
 -- Call only on the native BP death event for this world. KillParticle
 -- entry, disappearance, and being unloaded do not establish a death.
 function O:death(slot,now)
-  local i=self.raw and self.bySlot[slot]
-  if not i then return end
+  if not self.raw or not slot then return end
+  local i=self.bySlot[slot]
+  local d=self.recheck and self.recheck[slot]
+  local r=i and self.rows[i] or d and d.row
+  if not r then return end
   now=now or os.clock()
-  local r=self.rows[i]
-  if not r.event and number(now) and now>=self.at and now-self.at<.5
-      and self.v:sameLife(slot,r.life,true) then
+  if not number(now) or now<self.at or now-self.at>=.5 then return end
+  if not d and not r.event and self.v:sameLife(slot,r.life,true) then
     r.event=now
+  elseif (d or r.event) and (d and not self.v.births[slot] or not d and self.v.births[slot]==1)
+      and not self.v.unkeyed then
+    -- The same index received a second BP death AFTER the exact spawn.
+    -- Keep only a timestamp and reject any additional notifications.
+    r.afterCount=(r.afterCount or 0)+1
+    r.after=now
   end
 end
 -- Use the original View instance for the first real enemy scan. After
@@ -111,23 +135,30 @@ function O:observe(obs,now)
   if self.recheck then
     for slot,d in pairs(self.recheck) do
       local p=obs.members[slot]
-      if p and p.replaces==d.row.life and p.life~=d.row.life and p.kind==NIGHT
-          and now>=d.at and now-d.at<.56 and self.v:sameLife(slot,p.life) then
-        d.row.state,d.row.deadAt="dead",d.at
+      if now>=d.at and now-d.at<.56 then
+        local r=d.row
+        local replaced=p and p.replaces==r.life and p.life~=r.life and p.kind==NIGHT
+            and not r.after and self.v:sameLife(slot,p.life)
+        local returned=not p and r.afterCount==1 and r.after>d.at and r.after<=now
+            and obs.returned and obs.returned[slot]==r.life
+        if replaced or returned then
+          r.state,r.deadAt="dead",d.at
+        end
       end
     end
     self.recheck=nil
   end
   for slot,i in pairs(self.bySlot) do
     local p,r=obs.members[slot],self.rows[i]
+    if r.far and (not p or not far(p,obs.origin)) then r.far=nil end
     local recorded=r.event and now>=r.event and now-r.event<.56
     if obs.disputed and obs.disputed[slot] then
-      if recorded and not p and obs.queued and obs.queued[slot] then
+      if recorded and not p and obs.queued and obs.queued[slot] and obs.queued[slot].life==r.life then
         self.recheck=self.recheck or {}
         self.recheck[slot]={at=r.event,row=r}
       end
       r.state="lost"
-    elseif recorded and p and p.born and p.replaces==r.life and p.life~=r.life
+    elseif recorded and not r.after and p and p.born and p.replaces==r.life and p.life~=r.life
         and p.kind==NIGHT and self.v:sameLife(slot,p.life) then
       r.state,r.deadAt="dead",r.event
     elseif not p then

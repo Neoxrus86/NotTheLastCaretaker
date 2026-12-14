@@ -2,6 +2,7 @@
 -- A high ID is never a permission to spawn or to choose the nearest slot.
 -- Both peers independently capture and compare every byte. No engine
 -- indices, addresses, native references or process-dependent sort order.
+local Motion=require("swarm_motion")
 local M={base=2147483487}
 M.__index=M
 local NIGHT="DA_SwarmTemplate_Night"
@@ -123,9 +124,43 @@ function M:receive(e,f,now)
     send(self,e,"R")
     self.repeats,self.next=2,now+.5
   end
+  self.first=not self.o.arena
   self.o.arena,self.epoch,self.agreed=room(e),e.epoch,true
   e.a.log("enemy6 initial Night agreed count="..#self.o.rows)
   return true
+end
+-- A far swimmer can start more than a hundred metres behind on a
+-- staggered launch. Import only the initial state of an untouched, remote
+-- swimmer, from the current host simulation. Never use this for a new
+-- spawn, ordinary drift correction, late reconnect, or a combat encounter.
+local function arrive(e,r,p,id,now)
+  if not e.match.first or not r.far or r.attempted or not e.v.arrive or not e.a.motion or type(e.a.shared)~="function"
+      or not e.a.shared() or e.damage[r.slot] or e.spawnFault or e.waiting
+      or now-e.a.initial.start>=22 or not near(e.origin,e.mate,800) then return end
+  local b,w=e.births[id],e.remote[id]
+  if not b or not b.late or b.status or e.spent[b.key] or not recent(now,b.at,8)
+      or not w or w.ended or w.notified or not w.motion or not w.previous
+      or not near(w.p,w.previous,130) or w.seen<6 or w.seq<b.seq+1 or not recent(now,w.t,.17)
+      or not recent(now,e.motion.ready,3.2) or not e.motion.lead then return end
+  -- Two distinct, consecutive host samples and two independent local
+  -- scans must agree on water. This transient ID is a veto, not proof.
+  if p.z>=0 or w.p.z>= -5 or w.previous.z>= -5 or not w.area or w.area~=w.priorArea
+      or not e.v.water or e.v:water(r.slot,r.life)~=w.area then
+    r.water=nil
+    return
+  end
+  local prev=r.water
+  r.water={area=w.area,epoch=e.epoch,seq=w.seq,at=now}
+  if not prev or prev.area~=w.area or prev.epoch~=e.epoch or w.seq<=prev.seq
+      or not recent(now,prev.at,.4) then return end
+  local age=now-w.motion.base-w.motion.ms*.001+e.motion.lead
+  if age<-.04 or age>.24 or not Motion.arrival(p,w.p,w.motion.v,e.origin,e.mate) then return end
+  -- Spend before touching the native object. Do not bind until a separate
+  -- clean scan sees this same life back in reach of a fresh host frame.
+  r.attempted,r.frame,r.water=e.epoch,w.seq,nil
+  local done=e.v:arrive(r.slot,r.life,p,w.p,w.motion.v,e.mate,w.area)
+  if done then r.arrival=now end
+  e.a.log("enemy6 initial distant Night id="..id.." placed="..tostring(done==true))
 end
 function M:tick(e,obs,now)
   local o=self.o
@@ -161,10 +196,13 @@ function M:tick(e,obs,now)
       local k=r.slot
       local p=obs.members[k]
       if p and p.life==r.life and e.reserved[k]==r.life and not j.ids[id] and not j.slots[k]
-          and not e.links[id] and not e.retired[id] and not e.dead[k] and o.v:sameLife(k,r.life)
-          and near(e.origin,p,3400) and near(e.mate,p,3400) then
-        j:bind(k,r.life,id,"initial",now,1,true)
-        self.used[i]=true
+          and not e.links[id] and not e.retired[id] and not e.dead[k] and o.v:sameLife(k,r.life) then
+        if near(e.origin,p,3400) and near(e.mate,p,3400) then
+          j:bind(k,r.life,id,"initial",now,1,true)
+          self.used[i]=true
+        else
+          arrive(e,r,p,id,now)
+        end
       end
     end
   end

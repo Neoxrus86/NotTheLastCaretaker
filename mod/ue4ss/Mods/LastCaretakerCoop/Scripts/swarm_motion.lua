@@ -18,6 +18,18 @@ local function clear(a,b,p,radius)
   return (u-f*x)^2+(v-f*y)^2+(w-f*z)^2>radius^2
 end
 
+-- Guard one initial handover in open water. The guest has never
+-- approached this swimmer, and the entire segment clears both players.
+function M.arrival(l,dest,v,origin,mate)
+  if not (valid(v) and l and dest and origin and mate) then return false end
+  local gap=length2(l,dest)
+  return gap>5600^2 and gap<21000^2 and length2(mate,origin)<800^2
+      and l.z<0 and l.z> -950 and dest.z< -5 and dest.z> -950
+      and length2(l,origin)>8000^2 and length2(l,mate)>8000^2
+      and length2(dest,origin)<2300^2 and length2(dest,mate)<2300^2
+      and clear(l,dest,origin,1000) and clear(l,dest,mate,1000)
+end
+
 -- B -> Y -> Z measures round trip once per heartbeat. Times attached to S
 -- count milliseconds since B on the host; no synchronized wall clocks needed.
 function M.beat(s,seq,now)

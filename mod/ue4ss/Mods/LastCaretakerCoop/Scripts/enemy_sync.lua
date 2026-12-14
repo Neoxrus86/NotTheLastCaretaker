@@ -8,7 +8,8 @@
 -- birth only. R epoch seq id birthSeq status: bounded guest readback.
 -- M = host has confirmed a sustained close encounter on a late join.
 -- T = linked guest particle died in an independently observed contact.
--- Optional Y/Z echo and four extra S fields on bound Night paths only.
+-- Optional Y/Z echo and four extra S fields on tracked Night paths.
+-- A fifth field is allowed only on proven, initially distant saved lives.
 local Motion = require("swarm_motion")
 local History = require("swarm_history")
 local Match = require("swarm_match")
@@ -115,7 +116,7 @@ function E:observing()
 end
 function E:trackingInitial(now)
   local o=self.a.initial
-  return o and o.raw and (next(o.bySlot) or not o.arena and now-o.start<75) and now>=o.at and now-o.at<.6
+  return o and o.raw and (next(o.bySlot) or o.recheck or not o.arena and now-o.start<75) and now>=o.at and now-o.at<.6
 end
 function E:spawnEvent(slot)
   if self.v.spawnEvent then self.v:spawnEvent(slot) end
@@ -128,7 +129,10 @@ end
 -- Hook payloads are reduced to two numbers. Never invoke engine methods on
 -- particles from the callback and never transmit a key supplied by the peer.
 function E:hit(slot)
-  if not self.applying then self.damage[slot]=self.a.now() end
+  if not self.applying then
+    self.damage[slot]=self.a.now()
+    if self.a.initial then self.a.initial:hit(slot) end
+  end
 end
 function E:death(slot,evidence)
   if self.applying then return end
@@ -196,9 +200,19 @@ function E:death(slot,evidence)
 end
 function E:emit(op,a,v)
   local p=a.p
-  if v and op=="S" and p.kind==NIGHT and a.reply=="bound" then
+  if v and op=="S" and p.kind==NIGHT and (a.reply=="bound"
+      or a.id>Match.base and a.late and a.birth and self.seq-a.birth<65 and Match.ready(self,a.id,a.t)) then
     local ms,x,y,z=Motion.encode(self.motion,a.t,v)
     if ms then
+      if a.id>Match.base and not a.reply and self.v.water then
+        local row=self.a.initial.rows[a.id-Match.base]
+        local area=row and row.startedFar and self.v:water(row.slot,row.life)
+        if area then
+          self.a.send("j",op,self.epoch,self.seq,a.id,p.kind,string.format("%.0f",p.x),
+            string.format("%.0f",p.y),string.format("%.0f",p.z),ms,x,y,z,area)
+          return
+        end
+      end
       self.a.send("j",op,self.epoch,self.seq,a.id,p.kind,string.format("%.0f",p.x),
         string.format("%.0f",p.y),string.format("%.0f",p.z),ms,x,y,z)
       return
@@ -541,9 +555,14 @@ function E:receive(f)
     return true
   end
   if epoch~=self.epoch or seq<self.seq or seq-self.lastB>64 or (op~="S" and op~="D") then return false end
-  local motion
+  local motion,area
   if #f~=9 then
-    if #f~=13 or op~="S" or f[6]~=NIGHT or not self.a.motion then return false end
+    if #f==14 then
+      area=uint(f[14],1000000)
+      local id=uint(f[5],2147483647)
+      if not area or not id or id<=Match.base or not Match.ready(self,id,now) then return false end
+    elseif #f~=13 then return false end
+    if op~="S" or f[6]~=NIGHT or not self.a.motion then return false end
     motion=Motion.decode(self.motion,now,uint(f[10],2900),
         {x=coord(f[11]),y=coord(f[12]),z=coord(f[13])})
     if not motion then return false end
@@ -569,7 +588,8 @@ function E:receive(f)
     local period=self.stats and self.stats.active>115 and .115 or .078
     self.nextScan=math.min(self.nextScan,math.max(now,self.lastMotionScan+period))
   end
-  self.remote[id]={p=p,t=now,seq=seq,motion=motion,notified=before and before.notified,
+  self.remote[id]={p=p,t=now,seq=seq,motion=motion,area=area,notified=before and before.notified,
+    priorArea=before and before.area,
     first=before and before.first or seq,seen=before and (before.seen or 0)+1 or 1,
     previous=before and seq==before.seq+1 and now-before.t<.4 and now-before.t>.05 and before.p or nil}
   self.received=self.received+1
@@ -820,6 +840,10 @@ end
 function E:resolve(now,obs)
   self.history:resolve(self,obs,now,function(id,r,p,wire,same)
     local b=self.births[id]
+    if id>Match.base then
+      local row=self.a.initial.rows[id-Match.base]
+      if row.attempted==self.epoch and wire.seq<=row.frame then return false end
+    end
     if not same and (not b or b.status or self.spent[b.key]) then return false end
     if same and b and b.status~="bound" then return false end
     if not b then

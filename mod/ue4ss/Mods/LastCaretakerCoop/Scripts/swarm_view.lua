@@ -198,7 +198,7 @@ local function inspect(self,s,handlers,history,wid,now)
               and self.gone[slot] and prev.clean and s.clean and p.kind==NIGHT
               and prev.now<now and now-prev.now<.6 then
             s.queued=s.queued or {}
-            s.queued[slot]={life=p.life,tid=p.tid}
+            s.queued[slot]={life=p.life,tid=p.tid,id=id,pk=k}
           end
         elseif not (now>prev.now and now-prev.now<0.65) then why="gap"
         elseif old.localRemoval then why="local-remove"
@@ -275,6 +275,22 @@ local function generations(self,s,history,refs,wid,now)
     end
   end
   s.birthCount,s.changed= self.birthCount,added
+  -- A particle can be born and immediately culled before ActiveParticles
+  -- contains it. On the single follow-up allowed after a disputed index,
+  -- check the free list once, independently of any death notification.
+  if certain and not self.unkeyed and prev.queued then
+    local flags
+    for slot,q in pairs(prev.queued) do
+      local g=history[q.id]
+      if g and not g.live[q.pk] and not self.births[slot] then
+        if flags==nil then flags=safe(released,self.handlers[q.id],g) or false end
+        if type(flags)=="table" and flags[q.pk]=="free" then
+          s.returned=s.returned or {}
+          s.returned[slot]=q.life
+        end
+      end
+    end
+  end
 end
 local function collect(self,world,pawn,primary,report,now)
   local wid = address(world)
@@ -447,7 +463,19 @@ function View:birthMatches(candidate,member)
   return member and member.born and member.kind==NIGHT and r and not r.lost and r.tid==candidate.tid
     and self:sameLife(candidate.slot,member.life)
 end
-local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin)
+function View:water(slot,stamp)
+  if not self:sameLife(slot,stamp) then return end
+  return safe(function()
+    local r=self.refs[slot]
+    if r.kind~=NIGHT or r.lost or current(r.h,self.wid)~=r.id or keyAt(r.h.ActiveParticles,r.idx)~=r.pk then return end
+    local p=particle(r.h,r.pk)
+    if not p or identify(p)~=NIGHT or address(p.SwarmTemplate)~=r.tid or p.bSleeping~=false
+        or p.bDestroyOnUnload~=false then return end
+    local area=p.SelectedVolumeID
+    if type(area)=="number" and area%1==0 and area>=0 and area<=1000000 then return area end
+  end)
+end
+local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin,initial,area)
   local r = self.refs[slot]
   if not r or r.kind ~= kind or current(r.h,self.wid) ~= r.id then return false end
   if stamp and not self:sameLife(slot,stamp) then return false end
@@ -481,6 +509,15 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,orig
   local dist = math.sqrt(dx*dx+dy*dy+dz*dz)
   local v = p.Velocity
   if not position(v) then return false end
+  if initial then
+    if not stamp or kind~=NIGHT or r.lost or area==nil or p.SelectedVolumeID~=area or p.bSleeping~=false or p.bDestroyOnUnload~=false
+        or (l.x-initial.x)^2+(l.y-initial.y)^2+(l.z-initial.z)^2>1
+        or not Motion.arrival(l,{x=x,y=y,z=z},velocity,self.origin,mate) then return false end
+    local loc=p.Location
+    loc.X,loc.Y,loc.Z=x,y,z
+    v.X,v.Y,v.Z=velocity.x,velocity.y,velocity.z
+    return true
+  end
   if velocity then
     if not stamp or kind~=NIGHT then return false end
     local at,speed=Motion.step(l,{x=x,y=y,z=z},step,velocity,origin or self.origin,mate,origin~=nil)
@@ -516,6 +553,10 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,orig
   local scale = dist > MAX_SPEED/gain and MAX_SPEED/dist or gain
   v.X,v.Y,v.Z = dx*scale,dy*scale,dz*scale
   return true
+end
+function View:arrive(slot,stamp,initial,p,velocity,mate,area)
+  if not initial or not p or not stamp or not velocity or not mate then return false end
+  return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,nil,velocity,mate,nil,initial,area)==true
 end
 function View:move(slot,kind,x,y,z,stamp,step)
   return safe(checked,self,slot,kind,false,x,y,z,stamp,step) == true

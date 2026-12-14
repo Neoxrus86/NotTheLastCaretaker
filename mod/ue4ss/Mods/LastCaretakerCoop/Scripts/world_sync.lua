@@ -2602,7 +2602,7 @@ local function observeParticle(hp,kp,kind)
     if type(k)=="number" and k>=0 and k%1==0 and ok(h) then
       local slot=tostring(h:GetAddress()).."/"..tostring(k)
       if not enemies then
-        if kind=="call" then W.origin6.v:lost(slot) end
+        if kind=="call" then W.origin6.v:lost(slot) elseif kind=="hit" then W.origin6:hit(slot) end
       elseif kind=="hit" then enemies:hit(slot) else enemies:death(slot,kind) end
     end
   end)
@@ -2995,7 +2995,7 @@ function W.tick(p, w, onPeer, vehicle)
       if #l <= (k=="j" and 240 or 1500) then
         local f = {}
         for v in (l .. "\t"):gmatch("([^\t]*)\t") do
-          if #f>=13 then return end
+          if #f>=14 then return end
           f[#f+1]=v
         end
         try(enemies.receive,enemies,f)
