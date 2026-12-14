@@ -12,7 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = "mod/ue4ss/Mods/LastCaretakerCoop/Scripts/"
 BRIDGE = "mod/CoopBridge.ps1"
-BRIDGE_SHA = "3937a7c39db83ed8f73a0695ef6dba3cfb252f9b5acfb6bc207db81fc8c50ddc"
+BRIDGE_SHA = "8b7ba06990ae0d2056a57809596fdb1dee8b1b039e95fe283b001d086a741a9b"
 DOCS = ("docs/sync/INSTALL-RU.txt", "docs/sync/CODEX-RU.txt")
 FIXED = ("LICENSE", BRIDGE, *DOCS)
 REQUIRED = {"main.lua", "world_sync.lua", "guest_profile.lua", "network.lua",

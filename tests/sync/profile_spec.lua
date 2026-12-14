@@ -96,5 +96,53 @@ attempt(nil)
 assert(not c.p:receive("p6\tS\t../path\t0\t2","C",t))
 assert(not c.p:receive("p6\tS\t"..string.rep("a",32).."\t"..string.rep("b",32).."\t1","H",t))
 assert(not Profile.incoming(src,"../other"))
+-- Only the guest advances to a native autosave slot. Keep the host on
+-- its separate normal slot and simulate a transport restart in the middle.
+boxes.quiet=function()return true end
+local auto=id.."/"..id.."_AutoSave_0"
+local function autoRun(n,guestSlot)
+ for i=1,n do
+  t=t+.27
+  state.slot=slot;h.p:tick(t,"H",boxes)
+  state.slot=guestSlot;c.p:tick(t,"C",boxes)
+  while #h.tx>0 do assert(c.p:receive(table.remove(h.tx,1),"C",t)) end
+  while #c.tx>0 do assert(h.p:receive(table.remove(c.tx,1),"H",t)) end
+ end
+ state.slot=slot
+end
+assert(not Profile.incoming(src,auto))
+local unknown=side(personal)
+state.slot=auto
+unknown.p:tick(t,"C",boxes)
+assert(not unknown.p.user)
+state.slot=slot
+run(9)
+c.p:link()
+autoRun(12,auto)
+put("after-auto")
+last.UE4SSLastSeenUtc.Ticks=6
+autoRun(18,auto)
+assert(h.logs[#h.logs]:find("confirmed"))
+attempt(c.items)
+for _,name in ipairs({auto.."_1",id.."/"..id2.."_AutoSave_0",id2.."/"..id2.."_AutoSave_0",auto.."/.."})do
+ state.slot=name
+ t=t+.4
+ c.p:tick(t,"C",boxes)
+ assert(not c.p.user and not c.p.result)
+end
+state.slot=slot
+run(8)
+local prior=#h.logs
+put("rotating host save")
+last.UE4SSLastSeenUtc.Ticks=7
+state.slot=auto
+run(10)
+assert(#h.logs==prior and not h.p.offer and not h.p.job)
+state.slot=slot
+put("manual host save after two autosaves")
+last.UE4SSLastSeenUtc.Ticks=8
+autoRun(18,auto)
+assert(h.logs[#h.logs]:find("confirmed for slot 4"))
+attempt(c.items)
 io.open=open
 print("PASS local guest checkpoints, exact-file rollback, transitions, busy and foreign save guards")

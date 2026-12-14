@@ -1,4 +1,4 @@
-﻿# The Last Caretaker Co-op - TCP bridge. Usage: -Role H (host)  or  -Role C -Ip <host address>
+# The Last Caretaker Co-op - TCP bridge. Usage: -Role H (host)  or  -Role C -Ip <host address>
 # Optional: -Name <nick>  -Save <slot|none> (host)  -Receive <y|n> (guest)  -Strict (refuse a different game version)
 # The launcher passes the password in the COOP_PASSWORD environment variable.
 param([ValidateSet('H','C')][string]$Role, [string]$Ip, [int]$Port = 27015, [string]$Password, [string]$Dir = $PSScriptRoot,
@@ -108,32 +108,82 @@ public static class CoopSave {
       f.Write(data, 0, data.Length); f.Flush(true);
     }
   }
+  // Local duplicate detection only. Match guest_profile.lua over the exact
+  // native slot bytes. SAVE3 separately checks the incoming file with SHA-256.
+  static string NativeImage(string path) {
+    if (!BitConverter.IsLittleEndian || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+    using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+      long size = f.Length;
+      if (size < 4 || size > 64 * 1024 * 1024) return null;
+      var buf = new byte[32768];
+      unchecked {
+        ulong a = 0xcbf29ce484222325UL, b = 0x243f6a8885a308d3UL;
+        while (f.Position < size) {
+          int n = (int)Math.Min(size - f.Position, buf.Length);
+          for (int off = 0, got; off < n; off += got) {
+            got = f.Read(buf, off, n - off);
+            if (got == 0) return null;
+          }
+          for (int i = 0; i < n; ) {
+            bool word = n - i >= 8;
+            ulong x = word ? BitConverter.ToUInt64(buf, i) : buf[i];
+            i += word ? 8 : 1;
+            a = (a ^ x) * 0x100000001b3UL;
+            b = (((b << 17) | (b >> 47)) + x) * 0x9e3779b185ebca87UL;
+          }
+        }
+        return (a ^ (ulong)size).ToString("x16") + (b + (ulong)size).ToString("x16");
+      }
+    }
+  }
+  static string Choose(string dir, string id, string memo, out string owned) {
+    owned = null;
+    if (File.Exists(memo)) {
+      string target = File.ReadAllText(memo).Trim();
+      var m = Regex.Match(target, "^" + id + "/" + id + "_([0-9])\\z");
+      if (m.Success) {
+        string slot = m.Groups[1].Value;
+        string path = Path.Combine(dir, id + "_" + slot + ".sav");
+        if (!File.Exists(path)) return slot;
+        string receipt = Path.Combine(Path.GetDirectoryName(memo), "coop_native_receipt.txt");
+        if (File.Exists(receipt) && new FileInfo(receipt).Length == target.Length + 34) {
+          string proof = Encoding.ASCII.GetString(File.ReadAllBytes(receipt));
+          var match = Regex.Match(proof, "^" + target + "\n([a-f0-9]{32})\n\\z");
+          if (match.Success && NativeImage(path) == match.Groups[1].Value) {
+            owned = match.Groups[1].Value;
+            return slot;
+          }
+        }
+        Console.WriteLine("[save] Previous slot has no matching receipt. Keeping it intact.");
+      }
+    }
+    for (int i = 0; i < 10; i++)
+      if (!File.Exists(Path.Combine(dir, id + "_" + i + ".sav"))) return i.ToString();
+    throw new IOException("all 10 save slots are in use: no verified guest slot available");
+  }
   public static string Store(byte[] data, string hash, string dir, string backups, string memo, string pending) {
     if (!Regex.IsMatch(hash, "^[0-9A-F]{64}$") || Hash(data) != hash) throw new IOException("the received save is damaged");
     Validate(data);
     dir = Path.GetFullPath(dir);
     string id = Path.GetFileName(dir), slot = null;
     if (!Regex.IsMatch(id, "^\\d{17}$")) throw new IOException("invalid local player save folder");
-    if (File.Exists(memo)) {
-      string previous = File.ReadAllText(memo).Trim();
-      var match = Regex.Match(previous, "^" + id + "/" + id + "_(\\d)$");
-      if (match.Success) slot = match.Groups[1].Value;
-    }
-    if (slot == null) for (int i = 0; i < 10 && slot == null; i++)
-      if (!File.Exists(Path.Combine(dir, id + "_" + i + ".sav"))) slot = i.ToString();
-    if (slot == null) throw new IOException("all 10 save slots are in use: free one and try again");
+    string owned;
+    slot = Choose(dir, id, memo, out owned);
     string transfer = Guid.NewGuid().ToString("N");
     string source = id + "/coop_incoming_" + transfer, target = id + "/" + id + "_" + slot;
     string stage = Path.Combine(dir, "coop_incoming_" + transfer + ".sav");
     string to = Path.Combine(dir, id + "_" + slot + ".sav"), backup = "";
-    if (File.Exists(to)) {
+    if (owned != null) {
       Directory.CreateDirectory(backups);
       backup = Path.GetFullPath(Path.Combine(backups, transfer + "_slot" + slot + ".sav"));
       File.Copy(to, backup, false);
+      if (NativeImage(backup) != owned) throw new IOException("previous guest slot changed during backup");
+    } else if (File.Exists(to)) {
+      throw new IOException("free guest slot is no longer available");
     }
     DurableWrite(stage, data);
     string tmp = pending + "." + transfer + ".tmp";
-    string record = "version=1\nsource=" + source + "\nslot=" + target + "\nroot=" + Path.GetDirectoryName(dir).Replace('\\', '/') +
+    string record = "version=1\nreceipt=1\nsource=" + source + "\nslot=" + target + "\nroot=" + Path.GetDirectoryName(dir).Replace('\\', '/') +
       "\ntransfer=" + transfer + "\nbackup=" + backup.Replace('\\', '/') + "\n";
     try {
       DurableWrite(tmp, new UTF8Encoding(false).GetBytes(record));

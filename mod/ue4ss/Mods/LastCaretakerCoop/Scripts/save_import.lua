@@ -24,6 +24,26 @@ local function fields(raw)
     return out
 end
 
+-- Compare against the native file at the next join, even when someone
+-- later uses the same slot for a personal world. A stale or missing
+-- receipt only costs a free slot. It must never grant permission by name.
+local function receipt(pending, transfer, slot, native)
+    if not native or native.slot ~= slot or type(native.save) ~= 'string'
+        or #native.save ~= 32 or not native.save:match('^[0-9a-f]+$') then return end
+    local path, n = pending:gsub('coop_import%.txt$', 'coop_native_receipt.txt')
+    if n ~= 1 then return end
+    local temp = path .. '.' .. transfer .. '.tmp'
+    if exists(temp) then return end
+    local body = slot .. '\n' .. native.save .. '\n'
+    local f = io.open(temp, 'wb')
+    if not f then return end
+    local written = f:write(body)
+    local closed = f:close()
+    if not written or not closed or read(temp) ~= body then return end
+    if exists(path) and not os.remove(path) then return end
+    return os.rename(temp, path)
+end
+
 function M.complete(slot, gs, pendingFile, identify)
     pendingFile = pendingFile or PENDING
     local raw = read(pendingFile)
@@ -56,6 +76,11 @@ function M.complete(slot, gs, pendingFile, identify)
         local check = gs:LoadGameFromSlot(temporary, 0)
         assert(valid(check) and text(check:GetSlotName()) == slot, 'native save read-back failed')
         assert(exists(temporaryFile), 'native save was written to an unexpected folder')
+        local native
+        if p.receipt == '1' and identify then
+            local known, value = pcall(identify, temporaryFile, slot)
+            if known then native = value end
+        end
         if p.backup == '' then
             assert(not exists(targetFile), 'target slot appeared after receiving the save')
         else
@@ -63,8 +88,13 @@ function M.complete(slot, gs, pendingFile, identify)
             assert(backup and read(targetFile) == backup, 'target slot changed after receiving the save')
         end
         local movedOld = false
-        if exists(targetFile) then
+        if p.backup ~= '' then
             assert(os.rename(targetFile, rollback), 'could not preserve the previous guest save')
+            local saved = read(rollback)
+            if not saved or saved ~= read(p.backup) then
+                assert(os.rename(rollback, targetFile), 'target changed, recover previous save from ' .. rollback)
+                error('target changed during publication')
+            end
             movedOld = true
         end
         local moved, why = os.rename(temporaryFile, targetFile)
@@ -92,6 +122,7 @@ function M.complete(slot, gs, pendingFile, identify)
         end
         os.remove(sourceFile)
         assert(os.remove(pendingFile), 'import complete, but pending record could not be removed')
+        if native then pcall(receipt, pendingFile, p.transfer, slot, native) end
         return true
     end)
     if not good then return false, tostring(result) end

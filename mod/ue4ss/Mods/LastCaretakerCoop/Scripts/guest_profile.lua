@@ -54,8 +54,9 @@ local function encode(t)
   local parsed=Boxes.parse(data)
   if parsed and Boxes.format(parsed)==data then return data end
 end
-local function profile(slot)
+local function profile(slot,auto)
   local id,other=slot:match("^(%d+)/(%d+)_%d$")
+  if not id and auto then id,other=slot:match("^(%d+)/(%d+)_AutoSave_%d$") end
   if id and #id==17 and id==other then return digest(id) end
 end
 local function location(user,save)
@@ -180,7 +181,9 @@ function P:receive(line,role,now)
     local id,answer=line:match("^p6\tA\t(%x+)\t([a-z]+)$")
     if not self.offer or id~=self.offer.save or (answer~="ok" and answer~="skip") then return false end
     self.offer=nil
-    note(self,answer=="ok" and "guest checkpoint confirmed" or "guest checkpoint skipped")
+    local slot=self.slot and self.slot:match("^%d+/%d+_(%d)$")
+    local suffix=slot and " for slot "..slot or ""
+    note(self,(answer=="ok" and "guest checkpoint confirmed" or "guest checkpoint skipped")..suffix)
     return true
   end
   local id,expected,age=line:match("^p6\tS\t(%x+)\t(%x+)\t(%d+)$")
@@ -190,17 +193,28 @@ function P:receive(line,role,now)
     self.api.send(self.result.line);return true
   end
   if self.pending or now<(self.acceptAt or 0) then return false end
-  self.pending={save=id,expected=expected,at=now,need=1.25+tonumber(age)/1000,bag=self.bag}
+  self.pending={user=self.user,save=id,expected=expected,at=now,need=1.25+tonumber(age)/1000,bag=self.bag}
   self.acceptAt=now+1.5
   return true
 end
 local function guest(self,now,slot)
+  -- After the first automatic save, the running game changes its last
+  -- slot. A matching autosave can continue an already observed identity.
+  -- It cannot establish one or arm a restoration.
   local user=profile(slot)
+  if user then
+    self.identity=user
+  elseif self.identity and profile(slot,true)==self.identity then
+    user=self.identity
+  end
+  if self.user~=user then
+    self.pending,self.result,self.bag,self.stable=nil,nil,nil,nil
+  end
   self.user=user
   local r=self.pending
   if not user or not r or now<r.at+.55 then return end
   self.pending=nil
-  local ok=now-r.at<2 and r.bag==self.bag and settled(self,r.at,r.need)
+  local ok=r.user==user and now-r.at<2 and r.bag==self.bag and settled(self,r.at,r.need)
     and not self.ticket and write(user,r.save,r.expected,self.bag)
   local line="p6\tA\t"..r.save.."\t"..(ok and "ok" or "skip")
   self.result={save=r.save,expected=r.expected,line=line}
@@ -211,6 +225,9 @@ local function host(self,now,slot,stamp,last,age)
   if not self.stamp then self.stamp,self.slot=stamp,slot;return end
   if self.stamp~=stamp or self.slot~=slot then
     self.stamp,self.slot,self.job,self.offer=stamp,slot,nil,nil
+    -- The launcher offers manual slots. Never acknowledge a rotating
+    -- autosave as the host's selected world or accumulate unusable files.
+    if slot:match("_AutoSave_%d+$") then return end
     if type(age)~="number" or not (age>=0 and age<=2) or not settled(self,now,age+1.25) then
       note(self,"skipped busy save");return
     end
@@ -248,7 +265,7 @@ function P:tick(now,role,chests)
     if not slot then return end
     local bag=not self.ticket and chests:quiet() and encode(self.api.bag()) or nil
     if bag~=self.bag then self.stable,self.bag=now,bag end
-    if role=="H" then host(self,now,slot,stamp,last,age)
+    if role=="H" then self.identity=nil;host(self,now,slot,stamp,last,age)
     elseif role=="C" then guest(self,now,slot) end
   end
   if role=="H" then work(self,now) end
