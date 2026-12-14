@@ -19,7 +19,7 @@ local BIRTH_TIME, BIRTH_RADIUS, LOOT_TIME, LOOT_RADIUS = 6, 1500, 4, 900
 function M.new(api)
   return setmetatable({ api = api, host = false, eggs = {}, lateEggs = {}, events = {}, seen = nil, mine = {}, idOf = {},
     mirror = {}, mirrorOf = {}, npcs = {}, loot = {}, nextEgg = 0, nextSwarm = 0, nextNpc = 0, last = {}, gone = {},
-    loose = {}, looseOf = {}, looseN = 0, mirrorAddr = {}, mine2 = {} }, M)
+    loose = {}, looseOf = {}, looseN = 0, mirrorAddr = {}, mine2 = {}, unread = {} }, M)
 end
 
 local function near(a, b, r)
@@ -106,6 +106,14 @@ function M:tickEggs(now)
 end
 
 -- ---------- swarm ----------
+-- The Night template belongs exclusively to ambient synchronization, even
+-- next to an egg. A nil result is an unreadable slot, not a confirmed larva.
+-- Older adapters have no template lookup.
+local function night(self, pk)
+  if self.api.night then return self.api.night(pk) end
+  return false
+end
+
 function M:closestEvent(p, now)
   local best, bd
   for key, ev in pairs(self.events) do
@@ -123,37 +131,44 @@ end
 function M:tickSwarm(now)
   local list = self.api.active()
   if not list then return end
-  local alive = {}
+  local alive, unread = {}, {}
   for _, pk in ipairs(list) do alive[pk] = true end
   if self.seen then
     for pk in pairs(alive) do
-      if not self.seen[pk] then
+      if not self.seen[pk] or self.unread[pk] then
         local p = self.api.particle(pk)
         local key = p and self:closestEvent(p, now)
-        if key then
+        if key and (not self.unread[pk] or self.unread[pk]==self.events[key]) then
           local ev = self.events[key]
-          if ev.owner then
+          local ambient = night(self, pk)
+          if ambient == nil then
+            unread[pk] = ev
+          elseif ambient == false and ev.owner then
             ev.n = ev.n + 1
             local id = key .. "#" .. ev.n
             self.mine[pk], self.idOf[id] = id, pk
-          else
+          elseif ambient == false then
             ev.free[#ev.free + 1] = pk
           end
         end
       end
     end
   end
-  self.seen = alive
+  self.seen, self.unread = alive, unread
   -- mine: stream positions, report deaths
   local out = {}
   for pk, id in pairs(self.mine) do
-    local p = alive[pk] and self.api.particle(pk)
-    if not p then
+    local ambient = alive[pk] and night(self, pk)
+    local p = ambient == false and self.api.particle(pk)
+    if not alive[pk] then
       self.mine[pk], self.idOf[id] = nil, nil
       self:lootWindow(self.last[id])
       self.last[id] = nil
       self.api.send("X", id)
-    else
+    elseif ambient then
+      -- A recycled slot does not prove the previous occupant died.
+      self.mine[pk], self.idOf[id], self.last[id], self.gone[id] = nil, nil, nil, true
+    elseif p then
       self.last[id] = p
       out[#out + 1] = string.format("%s=%.0f,%.0f,%.0f", id, p.x, p.y, p.z)
       if #out >= 40 then
@@ -165,23 +180,31 @@ function M:tickSwarm(now)
   if #out > 0 then self.api.send("W", table.concat(out, ";")) end
   -- mirrors killed here by the local player
   for pk, id in pairs(self.mirrorOf) do
-    if not alive[pk] then
+    if not alive[pk] or night(self, pk) then
       self.mirrorOf[pk], self.mirror[id] = nil, nil
       self.gone[id] = true -- a late position must not revive it
-      self.api.send("X", id)
+      if not alive[pk] then self.api.send("X", id) end
     end
   end
   -- surplus monsters born here that the other PC does not have
   for key, ev in pairs(self.events) do
     if now - ev.t > BIRTH_TIME + 2 then
+      local removed = 0
       for _, pk in ipairs(ev.free) do
-        if alive[pk] and not self.mirrorOf[pk] then
+        if alive[pk] and not self.mirrorOf[pk] and night(self, pk)==false then
           self:lootWindow(self.api.particle(pk))
           self.api.kill(pk)
+          removed = removed+1
         end
       end
-      if #ev.free > 0 then self.api.log("surplus monsters removed: " .. #ev.free) end
+      if removed > 0 then self.api.log("surplus monsters removed: " .. removed) end
       self.events[key] = nil
+    else
+      -- An unused candidate can disappear or turn into a Night slot before W.
+      for i=#ev.free,1,-1 do
+        local pk=ev.free[i]
+        if not alive[pk] or night(self, pk) then table.remove(ev.free,i) end
+      end
     end
   end
 end
@@ -192,13 +215,34 @@ function M:onPosition(id, x, y, z)
     local key = id:match("^(.*)#%d+$")
     local ev = key and self.events[key]
     while ev and not ev.owner and #ev.free > 0 and not pk do
-      local cand = table.remove(ev.free, 1)
-      if self.seen and self.seen[cand] and not self.mirrorOf[cand] then pk = cand end
+      local cand = ev.free[1]
+      if self.seen and self.seen[cand] and not self.mirrorOf[cand] then
+        local ambient = night(self,cand)
+        if ambient==nil then return end
+        if not ambient then pk=cand end
+      end
+      table.remove(ev.free, 1)
     end
     if not pk then return end
     self:pair(id, pk)
   end
-  self.api.steer(pk, x, y, z)
+  -- A packet may arrive before tickSwarm notices a recycled index.
+  local ambient = night(self,pk)
+  if ambient then
+    self.mirrorOf[pk], self.mirror[id], self.gone[id] = nil, nil, true
+  elseif ambient==false then
+    self.api.steer(pk, x, y, z)
+  end
+end
+
+-- Exclude the egg path, including its pending mirrors, from ambient matching.
+function M:reserved(pk,p,now)
+  if p.kind=="DA_SwarmTemplate_Night" then return false end
+  if self.mine[pk] or self.mirrorOf[pk] or self:closestEvent(p,now) then return true end
+  for _,ev in pairs(self.events) do
+    for _,candidate in ipairs(ev.free) do if candidate==pk then return true end end
+  end
+  return false
 end
 
 -- ---------- NPCs ----------
@@ -254,6 +298,7 @@ function M:tickNpcs(now)
       n.alive = false
       self:lootWindow(self.api.pos(n.h))
       self.api.send("Y", key)
+      if self.api.connected() then self.api.log("enemy3 local NPC death "..key) end
     elseif a == true then
       n.alive = true
       if self.host then
@@ -336,7 +381,7 @@ function M:receive(f)
       pk = self.idOf[id]
       if pk then self.mine[pk], self.idOf[id] = nil, nil end
     end
-    if pk then
+    if pk and night(self,pk)==false then
       self:lootWindow(self.api.particle(pk))
       self.api.kill(pk)
     end
@@ -347,6 +392,7 @@ function M:receive(f)
   elseif t == "Y" then
     local n = self.npcs[id]
     if n and n.alive then
+      self.api.log("enemy3 peer NPC death "..id)
       n.alive = false
       self:lootWindow(self.api.pos(n.h))
       self.api.npcKill(n.h)

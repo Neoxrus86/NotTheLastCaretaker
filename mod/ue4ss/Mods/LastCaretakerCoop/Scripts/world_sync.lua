@@ -6,7 +6,8 @@ local Core, Net, Mobs, Gear = require("sync_core"), require("network"), require(
 local Rot = require("rot")
 local Boxes, Boats, Tag = require("boxes"), require("boats"), require("nametag")
 local Power = require("power")
-local mobs, boxes, boats, power
+local mobs, boxes, boats, power, enemies
+local Enemy, SwarmView = require("enemy_sync"), require("swarm_view")
 local lamps, lampLog = 0, 0
 local W = {}
 local SPAWN_RADIUS, NEW_RADIUS, WARMUP, RF_WAS_LOADED = 8000, 900, 10, 0x80000
@@ -1637,6 +1638,14 @@ function ma.particle(k)
     return { x = l.X, y = l.Y, z = l.Z }
   end))
 end
+function ma.night(k)
+  return (try(function()
+    local h=swarm()
+    if not h or type(k)~="number" or k<0 or k%1~=0 or k>=#h.Particles then return end
+    local t=h.Particles[k+1].SwarmTemplate
+    if ok(t) then return t:GetFName():ToString()=="DA_SwarmTemplate_Night" end
+  end))
+end
 function ma.kill(k)
   try(function()
     local h = swarm()
@@ -2187,6 +2196,7 @@ local function reset()
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
   sockKey, held, cables, allCables, moduleClass, sockClass = {}, {}, {}, {}, nil, nil
   W.reset()
+  enemies = nil
   mobs, boxes, boats, power, handler, swarmLog = nil, nil, nil, nil, nil, false
   deckKey, baseCache, driving, helms = nil, {}, nil, {}
   lamps, lampLog = 0, 0
@@ -2197,7 +2207,58 @@ local function reset()
   Gear.drop()
 end
 
+-- Probe reflected game functions at startup and after the world has loaded.
+-- No callback parameters or engine objects are kept between frames.
+local hooks={}
+local function observeParticle(hp,kp,kind)
+  if not enemies or not core or not core.connected then return end
+  pcall(function()
+    local h,k=hp:get(),kp:get()
+    if type(k)=="number" and k>=0 and k%1==0 and ok(h) then
+      local slot=tostring(h:GetAddress()).."/"..tostring(k)
+      if kind=="hit" then enemies:hit(slot) else enemies:death(slot,kind) end
+    end
+  end)
+end
+-- On the BP death notification the particle may still expose its
+-- Instigator. Missing attribution is never a player kill.
+local function nativeDeath(ctx,_,param)
+  if not enemies or not core or not core.connected or enemies.applying then return end
+  pcall(function()
+    local h,k=ctx:get(),param:get()
+    if not ok(h) or type(k)~="number" or k<0 or k%1~=0 or k>=#h.Particles then return end
+    local who="event"
+    local okRead,byMe=pcall(function()
+      if not ok(W.controller) then return false end
+      local data=h:GetParticle(k)
+      local source=data.Instigator:Get()
+      return ok(source) and (source:GetAddress()==W.controller:GetAddress() or
+             (ok(W.controller.Pawn) and source:GetAddress()==W.controller.Pawn:GetAddress()))
+    end)
+    if okRead and byMe then who="player" end
+    enemies:death(tostring(h:GetAddress()).."/"..tostring(k),who)
+  end)
+end
+local function support()
+  local function hook(key,fn)
+    if hooks[key] then return end
+    local full="/Script/Voyage.Voyage"..key
+    local okHook,pre,post=pcall(RegisterHook,full,fn)
+    hooks[key]=okHook and ((type(pre)=="number" and pre>0) or (type(post)=="number" and post>0))
+    log("enemy3 "..key.." registered="..tostring(hooks[key])..(okHook and "" or " "..tostring(pre):sub(1,160)))
+  end
+  -- This Blueprint is only in memory after the map streams in.
+  if core and not hooks.blueprint then
+    local path="/Game/Blueprints/AI/Swarm/BP_SwarmHandler.BP_SwarmHandler_C:OnParticleDeath_Event"
+    local done,pre,post=pcall(RegisterHook,path,nativeDeath)
+    hooks.blueprint=done and ((type(pre)=="number" and pre>0) or (type(post)=="number" and post>0))
+    log("enemy3 BP death registered="..tostring(hooks.blueprint)..(done and "" or " "..tostring(pre):sub(1,130)))
+  end
+  hook("SwarmHandler:KillParticle",function(h,k)observeParticle(h,k,"call")end)
+  hook("SwarmHandler:DamageParticle",function(h,k)observeParticle(h,k,"hit")end)
+end
 function W.start()
+  support()
   RegisterBeginPlayPostHook(function(ctx)
     if core and #queue < 20000 then queue[#queue + 1] = { ctx:get(), os.clock() } end
   end)
@@ -2344,6 +2405,17 @@ function W.tick(p, w, onPeer, vehicle)
   if not core then
     core = Core.new(api, Net.role)
     mobs = Mobs.new(ma)
+    support()
+    try(function()
+      local cls=StaticFindObject("/Script/Voyage.VoyageSwarmHandler")
+      if not ok(cls) then return end
+      local names={}
+      cls:ForEachFunction(function(fn)
+        if #names<30 then names[#names+1]=fn:GetFName():ToString() end
+      end)
+      log("enemy3 swarm API: "..table.concat(names,","))
+    end)
+    enemies = Enemy.new({now=ma.now,send=ma.send,log=log,loot=function(p) mobs:lootWindow(p) end},SwarmView.new(log))
     boxes = Boxes.new(xa)
     boats = Boats.new(ba)
     power = Power.new(pa)
@@ -2373,7 +2445,10 @@ function W.tick(p, w, onPeer, vehicle)
   queue = keep
 
   -- A peer may already have sent Q while this world was loading.
-  Net.syncStart(core, now, W.weatherReset)
+  Net.syncStart(core, now, function()
+    W.weatherReset()
+    enemies:reset(mobs.host)
+  end)
   if Net.connected then Net.receive(function(l)
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
@@ -2389,6 +2464,12 @@ function W.tick(p, w, onPeer, vehicle)
       local f = {}
       for v in (l:sub(3) .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
       try(W.extraReceive, k, f)
+    elseif t == "j\t" then
+      if #l <= 240 then
+        local f = {}
+        for v in (l .. "\t"):gmatch("([^\t]*)\t") do f[#f+1]=v end
+        try(enemies.receive,enemies,f)
+      end
     elseif t:sub(2) == "\t" and Mobs.types[k] then
       local f = {}
       for v in (l:sub(3) .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
@@ -2422,6 +2503,13 @@ function W.tick(p, w, onPeer, vehicle)
     end
   end
   try(mobs.tick, mobs)
+  if core.connected then
+    if not hooks.blueprint and now>=(hooks.next or 0) and (hooks.attempts or 0)<4 then
+      hooks.next,hooks.attempts=now+8,(hooks.attempts or 0)+1
+      support()
+    end
+    try(enemies.tick, enemies, now, world, pawn, handler, mobs)
+  end
   try(W.extras, now)
   if not core.connected and next(helms) then
     for _, e in pairs(helms) do
