@@ -61,8 +61,24 @@ local function save(self,h,s)
   local want=canon(s)
   return want and self.api.write(h,want)==true and data(self,h)==s
 end
+-- A transport can reconnect while both game worlds stay alive. Give the
+-- loaded world an identity independent of the TCP session and the save slot.
+-- These ephemeral IDs fence stale messages. They are not player identities.
+local generation=0
+local function newId()
+  generation=generation+1
+  return string.format("%d-%d-%d",os.time(),math.floor(os.clock()*1000000)%1000000000,generation)
+end
+local function validId(v)
+  return type(v)=="string" and #v<=40 and v:match("^%d+%-%d+%-%d+$") and v
+end
+local function sessionOwner(v)
+  return type(v)=="string" and #v<=52 and validId(v:match("^([%d%-]+)%.%d+$"))
+end
 function C.new(api)
-  return setmetatable({api=api,boxes={},parked={},host=false,serial=os.time()*1000,due=0},C)
+  local id=newId()
+  return setmetatable({api=api,boxes={},parked={},host=false,serial=os.time()*1000,due=0,
+    instance=id,link=0,session=id..".0"},C)
 end
 function C:add(k,h)
   local b=self.boxes[k] or self.parked[k] or {rev=0,history={},lastSeq=0,watch=0}
@@ -73,48 +89,79 @@ function C:remove(k)
   local b=self.boxes[k]
   if not b then return end
   if self.host then
-    self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,history={},blocked=b.blocked}
+    self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,
+      history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners}
   elseif b.pending or b.blocked then
     b.h=nil;self.parked[k]=b
   end
   self.boxes[k]=nil
 end
 function C:reset(host)
-  self.host=host;self.due=0;self.parked={}
-  local prev=self.boxes;self.boxes={}
-  for k,b in pairs(prev)do self:add(k,b.h) end
+  self.link=self.link+1
+  if self.host~=host then
+    -- Switching roles is not a continuation of the old session.
+    self.instance=newId()
+    self.parked={}
+    local prev=self.boxes;self.boxes={}
+    for k,b in pairs(prev)do self:add(k,b.h) end
+  end
+  self.host,self.due,self.session=host,0,self.instance.."."..self.link
+  self.proof,self.bagRead=nil,false
+  for _,list in ipairs({self.boxes,self.parked}) do
+    for _,b in pairs(list)do
+      b.viewer,b.watch,b.query=nil,0,0
+      if not host and (b.pending or b.base or b.initial) then
+        -- Keep the *previous* base even when the item moved just before the
+        -- 160 ms poll. The first snapshot must not overwrite an unseen edit.
+        b.resume=true
+        b.at=self.api.now()
+      end
+    end
+  end
 end
 local function send(self,k,b,n,outcome)
-  if b.current then self.api.send("c","S",k,b.rev,n or 0,outcome or "sync",b.current) end
+  if b.current and b.viewer then
+    self.api.send("c","S",k,b.rev,n or 0,outcome or "sync",b.current,self.instance,b.viewer)
+  end
 end
 local function current(self,k,b,d)
   if b.current==d then return false end
   b.current=d;b.rev=b.rev+1;b.history[b.rev]=d;b.history[b.rev-12]=nil
   return true
 end
+local function query(self,k,b)
+  self.api.send("c","Q",k,self.session,b.pending and b.pending.seq or 0)
+end
+local function transmit(self,k,b,p)
+  self.api.send("c","E",k,p.seq,p.revision,p.cur,b.authority,self.session)
+end
 local function sendEdit(self,k,b,prev,cur,now,proof)
   if b.pending then return end
   self.serial=self.serial+1
   local p={seq=self.serial,revision=b.rev,prev=prev,cur=cur,proof=proof,at=now+1.2}
   b.pending=p
-  self.api.send("c","E",k,p.seq,p.revision,p.cur)
+  transmit(self,k,b,p)
 end
 local function client(self,k,b,d,now)
   local p=b.pending
+  if b.resume then
+    if now>=b.query then query(self,k,b);b.query=now+1.3 end
+    return
+  end
   if p then
     if now>p.at then
       p.at=now+2
-      self.api.send("c","E",k,p.seq,p.revision,p.cur)
+      transmit(self,k,b,p)
     end
     return
   end
   if not b.base then
     b.initial=b.initial or d
-    if now>=b.query then self.api.send("c","Q",k);b.query=now+1.3 end
+    if now>=b.query then query(self,k,b);b.query=now+1.3 end
   elseif b.base~=d then
     sendEdit(self,k,b,b.base,d,now,b.bag)
   else
-    if now>=b.query then self.api.send("c","Q",k);b.query=now+8 end
+    if now>=b.query then query(self,k,b);b.query=now+8 end
     if not self.bagRead then
       self.bagRead=true
       self.proof=self.api.bag and self.api.bag() or nil
@@ -128,7 +175,7 @@ function C:tick(now)
   for k,b in pairs(self.boxes)do
     if now>=b.at and not b.blocked then
       local near=(self.api.distance(b.h) or 1e9)<1600
-      local open=near or b.pending or b.watch>now
+      local open=near or b.pending or b.resume or b.watch>now
       b.at=now+(open and .15 or 1)
       if open then
         local d=data(self,b.h)
@@ -162,15 +209,25 @@ function C:receive(f)
     local d=data(self,b.h)
     if not d then return false end
     current(self,k,b,d)
-    if op=="Q" and #f==3 then
-      b.watch=now+14; b.at=now
-      send(self,k,b);return true
+    if op=="Q" and #f==5 then
+      local owner,want=sessionOwner(f[4]),unsigned(f[5])
+      if not owner or not want then return false end
+      b.viewer,b.watch,b.at=f[4],now+14,now
+      local receipt=b.receipts and b.receipts[owner]
+      if receipt and want>0 and receipt.seq==want then
+        send(self,k,b,want,receipt.result)
+      else send(self,k,b) end
+      return true
     end
-    if op~="E" or #f~=6 then return false end
+    local owner=sessionOwner(f[8])
+    if op~="E" or #f~=8 or not owner or f[7]~=self.instance or f[8]~=b.viewer then return false end
     local seq,rev,change=unsigned(f[4]),unsigned(f[5]),canon(f[6])
     if not seq or seq==0 or not rev or not change then return false end
-    if seq<=b.lastSeq then
-      if seq==b.lastSeq and b.lastResult then send(self,k,b,seq,b.lastResult) end
+    local receipt=b.receipts and b.receipts[owner]
+    if receipt and seq<=receipt.seq then
+      if seq==receipt.seq and rev==receipt.rev and f[6]==receipt.body then
+        send(self,k,b,seq,receipt.result)
+      end
       return false
     end
     b.watch=now+14
@@ -180,18 +237,42 @@ function C:receive(f)
     local status="deny"
     if combined and save(self,b.h,combined) then current(self,k,b,combined);status="ok"
     elseif data(self,b.h)~=d then return fail(self,k,b,"write verification") end
+    if not b.receipts then b.receipts,b.owners={},{} end
+    if not receipt then
+      b.owners[#b.owners+1]=owner
+      if #b.owners>8 then b.receipts[table.remove(b.owners,1)]=nil end
+    end
+    b.receipts[owner]={seq=seq,rev=rev,result=status,body=f[6]}
     b.lastSeq,b.lastResult=seq,status
     self.api.log("chest4 "..status.." seq="..seq.." rev="..b.rev)
     send(self,k,b,seq,status);return true
   end
-  if op~="S" or #f~=7 then return false end
+  if op~="S" or #f~=9 or f[9]~=self.session or not validId(f[8]) then return false end
   local rev,ack,status,d=unsigned(f[4]),unsigned(f[5]),f[6],f[7]
-  if not rev or rev<1 or not ack or rev<b.rev or (rev==b.rev and b.base and b.base~=d) or not canon(d) then return false end
+  if not rev or rev<1 or not ack or not canon(d) then return false end
   local p=b.pending
+  local sync=ack==0 and status=="sync"
   if p then
-    if ack~=p.seq or (status~="ok" and status~="deny") then return false end
-  elseif ack~=0 or status~="sync" or not b.initial then return false end
+    if not (b.resume and sync) and
+        (ack~=p.seq or (status~="ok" and status~="deny")) then return false end
+  elseif not sync or not b.initial then return false end
   local before=data(self,b.h); if not before then return false end
+  if b.authority and b.authority~=f[8] then
+    if not sync then return false end
+    if p or before~=(b.base or b.initial) then
+      return fail(self,k,b,"different host world with unconfirmed changes")
+    end
+    b.rev,b.base,b.initial,b.bag=0,nil,before,nil
+  end
+  if rev<b.rev or (rev==b.rev and b.base and b.base~=d) then return false end
+  b.authority,b.resume=f[8],nil
+  if p and sync then
+    -- Same running host, no receipt. Retry the original operation ID and
+    -- original base revision. A coincident local change is not an ACK.
+    p.at=now+1.2
+    transmit(self,k,b,p)
+    return true
+  end
   local anchor=p and p.cur or b.base or b.initial
   local target=d
   if p and status=="deny" then

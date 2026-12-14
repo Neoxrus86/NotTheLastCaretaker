@@ -223,7 +223,8 @@ local function deny(old,new,proof,now,snapshot,setup)
   b.base,b.initial,b.rev=B.format(old),B.format(old),1
   b.pending={seq=4,cur=B.format(new),prev=B.format(old),proof=proof}
   if setup then setup(h.inv,p) end
-  local result=c:receive({"c","S","k","2","4","deny",B.format(snapshot)})
+  b.authority="123-456-1"
+  local result=c:receive({"c","S","k","2","4","deny",B.format(snapshot),b.authority,c.session})
   return result,h.inv.slots,p.slots,b.blocked,logs
 end
 for name,direction in pairs({deposit={{},slot(2),slot(2),{}},withdraw={slot(2),{}, {},slot(2)}})do
@@ -260,9 +261,9 @@ test("reloading the same host chest cannot replay an acknowledged edit",function
   host:add("k",h)
   local requests={}
   xa.send=function(...)requests[#requests+1]={...}end
-  assert(host:receive({"c","Q","k"}))
+  assert(host:receive({"c","Q","k","123-456-1.1","0"}))
   local rev=requests[#requests][4]
-  local edit={"c","E","k","10",tostring(rev),B.format(slot(2))}
+  local edit={"c","E","k","10",tostring(rev),B.format(slot(2)),host.instance,"123-456-1.1"}
   assert(host:receive(edit))
   check(h.inv.slots,slot(2))
   local last=host.boxes.k.rev
@@ -271,7 +272,7 @@ test("reloading the same host chest cannot replay an acknowledged edit",function
   host:add("k",v)
   host:receive(edit)
   check(v.inv.slots,slot(3,"C"))
-  assert(host:receive({"c","Q","k"}))
+  assert(host:receive({"c","Q","k","123-456-1.1","0"}))
   assert(host.boxes.k.rev>last,"revision rolled back on load")
 end)
 print(("ST4 simulated chest adapter: %d passed / %d, %d failed"):format(tests-#failed,tests,#failed))

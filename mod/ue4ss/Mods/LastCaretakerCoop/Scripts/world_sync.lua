@@ -2787,7 +2787,7 @@ function W.tick(p, w, onPeer, vehicle)
     elseif t=="c\t" and #l<=60700 then
       local fs={}
       for v in (l.."\t"):gmatch("([^\t]*)\t") do
-        if #fs>=7 then return end
+        if #fs>=9 then return end
         fs[#fs+1]=v
       end
       try(W.chests.receive,W.chests,fs)
