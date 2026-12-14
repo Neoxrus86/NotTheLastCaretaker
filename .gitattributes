@@ -1,0 +1,3 @@
+# The update checks the SHA-256 of these files byte for byte on Windows.
+/mod/CoopBridge.ps1 text eol=lf
+/tools/Check-Coop.ps1 text eol=lf

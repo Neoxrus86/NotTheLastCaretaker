@@ -3,7 +3,7 @@
 # The launcher passes the password in the COOP_PASSWORD environment variable.
 param([ValidateSet('H','C')][string]$Role, [string]$Ip, [int]$Port = 27015, [string]$Password, [string]$Dir = $PSScriptRoot,
   [string]$Name, [string]$Save, [string]$Receive, [switch]$Strict, [string]$SaveRoot = (Join-Path $env:LOCALAPPDATA 'Voyage\Saved\SaveGames'))
-$Dir = (Resolve-Path $Dir).Path
+$Dir = (Resolve-Path -LiteralPath $Dir).Path
 if (-not $Role) { $Role = if ((Read-Host '[H]ost or [J]oin?') -match '^[hH]') { 'H' } else { 'C' } }
 if ($Role -eq 'C' -and -not $Ip) { $Ip = Read-Host "Host IP address" }
 if (-not $Password -and $env:COOP_PASSWORD) { $Password = $env:COOP_PASSWORD }
@@ -12,7 +12,7 @@ if (-not $Password) { $Password = Read-Host "Password (the same for both players
 # settings remembered between sessions
 $cfgFile = Join-Path $Dir 'coop_settings.txt'
 $cfg = @{}
-if (Test-Path $cfgFile) { Get-Content $cfgFile -Encoding UTF8 | ForEach-Object { $k, $v = $_ -split '=', 2; if ($v) { $cfg[$k] = $v } } }
+if (Test-Path -LiteralPath $cfgFile) { Get-Content -LiteralPath $cfgFile -Encoding UTF8 | ForEach-Object { $k, $v = $_ -split '=', 2; if ($v) { $cfg[$k] = $v } } }
 if (-not $Name) {
   $def = if ($cfg.name) { $cfg.name } elseif ($Role -eq 'H') { 'Player 1' } else { 'Player 2' }
   $Name = Read-Host "Your name in game [$def]"
@@ -21,15 +21,15 @@ if (-not $Name) {
 $Name = ($Name -replace '[^\p{L}\p{N} _.\-]', '').Trim(); if ($Name.Length -gt 20) { $Name = $Name.Substring(0, 20) }
 if (-not $Name) { $Name = 'Player' }
 $cfg.name = $Name
-$cfg.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } | Set-Content $cfgFile -Encoding UTF8
+$cfg.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } | Set-Content -LiteralPath $cfgFile -Encoding UTF8
 
 # the fingerprints of the mod and of the game must match on both PCs
 function Get-ModVersion {
   foreach ($m in 'LastCaretakerCoop', 'MultiplayerSync') {
     foreach ($b in 'ue4ss\Mods', 'Mods') {
       $p = Join-Path $Dir "$b\$m\Scripts"
-      if (Test-Path $p) {
-        $t = Get-ChildItem $p -Filter *.lua | Sort-Object Name | ForEach-Object { $_.Name + ([IO.File]::ReadAllText($_.FullName) -replace "`r", '') }
+      if (Test-Path -LiteralPath $p) {
+        $t = Get-ChildItem -LiteralPath $p -Filter *.lua | Sort-Object Name | ForEach-Object { $_.Name + ([IO.File]::ReadAllText($_.FullName) -replace "`r", '') }
         $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes(($t -join "`n")))
         return [BitConverter]::ToString($h, 0, 4).Replace('-', '')
       }
@@ -39,17 +39,20 @@ function Get-ModVersion {
 }
 $modVersion = Get-ModVersion
 $exe = Join-Path $Dir 'VoyageSteam-Win64-Shipping.exe'
-$gameVersion = if (Test-Path $exe) { [string](Get-Item $exe).Length } else { '0' }
+$gameVersion = if (Test-Path -LiteralPath $exe) { [string](Get-Item -LiteralPath $exe).Length } else { '0' }
 
 # saves
-$userDir = Get-ChildItem $SaveRoot -Directory -ErrorAction SilentlyContinue | Where-Object Name -match '^\d{17}$' |
-  Sort-Object { (Get-ChildItem $_.FullName -Filter *.sav | Measure-Object LastWriteTime -Maximum).Maximum } -Descending | Select-Object -First 1
+$userDir = Get-ChildItem -LiteralPath $SaveRoot -Directory -ErrorAction SilentlyContinue | Where-Object Name -match '^\d{17}$' |
+  Sort-Object { (Get-ChildItem -LiteralPath $_.FullName -Filter *.sav | Measure-Object LastWriteTime -Maximum).Maximum } -Descending | Select-Object -First 1
+if ($env:NTLC_SAVE_PROFILE -and $env:NTLC_SAVE_PROFILE -cne [string]$userDir.Name) {
+  throw 'Save profile changed or missing. Refresh saves in the launcher and confirm the selected world.'
+}
 $sendPath = ''; $saveDir = ''
 if ($userDir) { $saveDir = $userDir.FullName }
 if ($Role -eq 'H') {
   Write-Host "Your IP addresses (give your friend the right one):"
   Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notmatch '^(127|169\.254)\.' } | ForEach-Object { Write-Host ("  {0}  ({1})" -f $_.IPAddress, $_.InterfaceAlias) }
-  $list = @(if ($userDir) { Get-ChildItem $saveDir -Filter *.sav | Where-Object Name -match '^\d{17}_\d\.sav$' | Sort-Object LastWriteTime -Descending })
+  $list = @(if ($userDir) { Get-ChildItem -LiteralPath $saveDir -Filter *.sav | Where-Object Name -match '^\d{17}_\d\.sav$' | Sort-Object LastWriteTime -Descending })
   if ($list.Count) {
     if (-not $Save) {
       Write-Host "Which save do you want to play together? Your friend receives a copy."
@@ -59,6 +62,9 @@ if ($Role -eq 'H') {
       if (-not $Save) { $Save = $def }
     }
     $pick = $list | Where-Object { $_.BaseName.Split('_')[1] -eq $Save } | Select-Object -First 1
+    if ($env:NTLC_SAVE_PROFILE -and $pick -and ($pick.PSIsContainer -or $pick.BaseName -cne ($env:NTLC_SAVE_PROFILE + '_' + $Save))) {
+      throw 'Selected slot belongs to another save profile. No save sent.'
+    }
     if ($pick) { $sendPath = $pick.FullName; Write-Host "Your friend will receive slot $Save. Load slot $Save in the game." }
     elseif ($Save -match "^(?i:n|none)$") { Write-Host "No save will be sent (explicit choice)." }
     else { throw "Selected save not found. Choose an existing slot, or N explicitly." }

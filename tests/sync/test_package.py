@@ -116,12 +116,13 @@ foreach ($case in Get-ChildItem -Directory) {
         self.assertEqual(result[name + ".sha256"], (digest + "  " + name + "\n").encode())
         with zipfile.ZipFile(io.BytesIO(result[name])) as archive:
             expected = {"Scripts/" + k for k in pkg.REQUIRED}
-            expected.update({"LICENSE", "INSTALL-RU.txt", "CODEX-RU.txt", "CoopBridge.ps1"})
+            expected.update({"LICENSE", "INSTALL-RU.txt", "CODEX-RU.txt", "CoopBridge.ps1", "Check-Coop.ps1"})
             self.assertEqual(archive.namelist(), sorted(expected | {"SHA256SUMS"}))
             rows = archive.read("SHA256SUMS").decode("ascii").splitlines()
             self.assertEqual(rows, [hashlib.sha256(archive.read(k)).hexdigest() + "  " + k
                                     for k in sorted(expected)])
             self.assertEqual(archive.read("CoopBridge.ps1"), self.files[pkg.BRIDGE])
+            self.assertEqual(archive.read("Check-Coop.ps1"), self.files[pkg.CHECK])
             for item in archive.infolist():
                 self.assertEqual(item.date_time, (1980, 1, 1, 0, 0, 0))
                 self.assertEqual(item.external_attr >> 16, 0o100644)
@@ -136,6 +137,10 @@ foreach ($case in Get-ChildItem -Directory) {
             pkg.build(self.files, "bad")
         with self.assertRaises(ValueError):
             pkg.build({**self.files, pkg.BRIDGE: b"changed"})
+        with self.assertRaisesRegex(ValueError, "checker"):
+            pkg.build({**self.files, pkg.CHECK: b"changed"})
+        with self.assertRaisesRegex(ValueError, "checker"):
+            pkg.build({k: v for k, v in self.files.items() if k != pkg.CHECK})
         with self.assertRaises(ValueError):
             pkg.build({k: v for k, v in self.files.items() if not k.endswith("main.lua")})
         for path in ("../escape.lua", "lab.lua", "old_probe.lua", "Main.lua", "private.lua"):

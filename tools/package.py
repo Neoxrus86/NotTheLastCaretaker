@@ -12,9 +12,11 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = "mod/ue4ss/Mods/LastCaretakerCoop/Scripts/"
 BRIDGE = "mod/CoopBridge.ps1"
-BRIDGE_SHA = "aa1de404b91f6607a2cd592e62f206375f2decc7f109ad9f4bfd12237987a53b"
+BRIDGE_SHA = "026eae7f27dea3958d674444af9154fc70ed21b054c15976b3ac57d396d655b4"
 DOCS = ("docs/sync/INSTALL-RU.txt", "docs/sync/CODEX-RU.txt")
-FIXED = ("LICENSE", BRIDGE, *DOCS)
+CHECK = "tools/Check-Coop.ps1"
+CHECK_SHA = "e12079b4f39c581e122fa2228ac063a1041af66f18cc0e74b267f2c60e28f191"
+FIXED = ("LICENSE", BRIDGE, CHECK, *DOCS)
 REQUIRED = {"main.lua", "world_sync.lua", "guest_profile.lua", "network.lua",
             "save_import.lua", "autoload.lua"}
 REQUIRE = re.compile(rb"""\brequire\s*\(?\s*['"]([a-z0-9_]+)['"]""")
@@ -69,7 +71,7 @@ def indexed():
             raise ValueError("Expected a regular, unambiguous Git blob")
         ids[path] = oid
     if not set(FIXED) <= ids.keys():
-        raise ValueError("Stage the bridge, license and both instructions before release")
+        raise ValueError("Stage the bridge, checker, license and both instructions before release")
     stream = io.BytesIO(git("cat-file", "--batch", data=b"".join(v + b"\n" for v in ids.values())))
     files = {}
     for path, oid in ids.items():
@@ -100,6 +102,8 @@ def sums(files):
 def build(files, expect=None, trial=False):
     if sha(files[BRIDGE]) != BRIDGE_SHA:
         raise ValueError("Unreviewed bridge")
+    if sha(files.get(CHECK, b"")) != CHECK_SHA:
+        raise ValueError("Unreviewed checker")
     scripts = {p[len(SCRIPTS):]: b for p, b in files.items() if p.startswith(SCRIPTS)}
     if not REQUIRED <= scripts.keys():
         raise ValueError("Incomplete Lua set")
@@ -121,7 +125,8 @@ def build(files, expect=None, trial=False):
         raise ValueError("Different script fingerprint")
     name = "NTLC-Sync-Test-6-" + ("PREVIEW-" if trial else "") + version[:8] + ".zip"
     payload = {"Scripts/" + k: b for k, b in scripts.items()}
-    payload.update({"LICENSE": files["LICENSE"], "CoopBridge.ps1": files[BRIDGE]})
+    payload.update({"LICENSE": files["LICENSE"], "CoopBridge.ps1": files[BRIDGE],
+                    "Check-Coop.ps1": files[CHECK]})
     for doc in DOCS:
         text = files[doc].decode("utf-8-sig")
         for key, value in {"archive": name, "count": str(len(scripts)), "code": version[:8],
