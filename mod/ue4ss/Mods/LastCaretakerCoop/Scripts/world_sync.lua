@@ -2462,7 +2462,7 @@ end
 -- No callback parameters or engine objects are kept between frames.
 local hooks={}
 local function observeParticle(hp,kp,kind)
-  if not enemies or not core or not core.connected then return end
+  if not enemies or not core or not (core.connected or enemies:observing()) then return end
   pcall(function()
     local h,k=hp:get(),kp:get()
     if type(k)=="number" and k>=0 and k%1==0 and ok(h) then
@@ -2474,7 +2474,7 @@ end
 -- On the BP death notification the particle may still expose its
 -- Instigator. Missing attribution is never a player kill.
 local function nativeDeath(ctx,_,param)
-  if not enemies or not core or not core.connected or enemies.applying then return end
+  if not enemies or not core or not (core.connected or enemies:observing()) or enemies.applying then return end
   pcall(function()
     local h,k=ctx:get(),param:get()
     if not ok(h) or type(k)~="number" or k<0 or k%1~=0 or k>=#h.Particles then return end
@@ -2517,7 +2517,7 @@ local function support()
   if not hooks.spawn then
     local success,pre,post=pcall(RegisterHook,"/Script/Voyage.VoyageSwarmHandler:SpawnParticle",function()end,
       function(ctx,result)
-        if not enemies or not core or not core.connected then return end
+        if not enemies or not core or not (core.connected or enemies:observing()) then return end
         local slot=try(function()
           local h,k=ctx:get(),result:get()
           if ok(h) and type(k)=="number" and k>=0 and k<=1000000 and k%1==0 then
@@ -2724,7 +2724,7 @@ function W.tick(p, w, onPeer, vehicle)
       end)
       log("enemy3 swarm API: "..table.concat(names,","))
     end)
-    enemies = Enemy.new({nightSpawn=true,motion=true,playback=true,
+    enemies = Enemy.new({nightSpawn=true,motion=true,playback=true,continuity=true,
       peer=function(t) return W.night5.peer(W,t) end,
       target=function(t,p) return W.night5.target(W,t,p) end,
       contact=W.night5.verify,
@@ -2864,6 +2864,8 @@ function W.tick(p, w, onPeer, vehicle)
     -- Claims are timestamped inside receive() above. The frame start can
     -- predate the newest report, making valid same-frame deaths look future.
     try(enemies.tick, enemies, os.clock(), world, pawn, handler, mobs)
+  elseif enemies.history then
+    try(enemies.history.offline,enemies.history,enemies,os.clock(),world,pawn,handler)
   end
   try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C")
   try(W.extras, now)

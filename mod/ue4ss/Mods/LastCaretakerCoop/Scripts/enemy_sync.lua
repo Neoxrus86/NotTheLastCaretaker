@@ -10,6 +10,7 @@
 -- T = linked guest particle died in an independently observed contact.
 -- Optional Y/Z echo and four extra S fields on bound Night paths only.
 local Motion = require("swarm_motion")
+local History = require("swarm_history")
 local E = {}
 E.__index = E
 local RADIUS, LIMIT = 8000, 192
@@ -93,13 +94,21 @@ function E:reset(host)
   self.newCount,self.taggedKills,self.birthSent,self.skipped,self.separationNotes=0,0,0,0,0
   self.lastReady,self.firstGuestFrame,self.lastShared=nil,nil,nil
   serial=serial+1
+  local keep=self.a.continuity and self.host==host and self.history
+  if self.a.continuity then
+    self.history=keep or History.new(host,serial)
+    self.history:reset()
+  end
   self.host=host
   self.epoch=host and (tostring(os.time()).."-"..serial) or nil
-  self.seq,self.nextId,self.beat,self.nextScan,self.nextLog,self.lastB=0,0,0,0,0,0
+  self.seq,self.nextId,self.beat,self.nextScan,self.nextLog,self.lastB=0,keep and self.nextId or 0,0,0,0,0
   self.localIds,self.remote,self.links,self.pending,self.dead,self.retired={},{},{},{},{},{}
   self.moved,self.removed,self.expired,self.received,self.deaths,self.declared,self.reject=0,0,0,0,0,0,0
   self.claims,self.accepted,self.bpDeaths,self.byPlayer={},0,0,0
   self.stats,self.nextPeer,self.damage,self.notices,self.applying=nil,0,{},0,false
+end
+function E:observing()
+  return self.history and self.history:observing(self.a.now())
 end
 function E:spawnEvent(slot)
   if self.v.spawnEvent then self.v:spawnEvent(slot) end
@@ -116,6 +125,7 @@ function E:hit(slot)
 end
 function E:death(slot,evidence)
   if self.applying then return end
+  if self.history then self.history:event(self.v,slot,self.a.now(),evidence) end
   local sound=true
   if evidence=="player" or evidence=="event" then
     self.bpDeaths=self.bpDeaths+1
@@ -260,15 +270,20 @@ function E:publish(now,obs,rows,types)
   if now>=self.beat then
     self.beat=now+2
     if self.a.motion then Motion.beat(self.motion,self.seq,now) end
-    self.a.send("j","B",self.epoch,self.seq,obs.groups,obs.active,count,obs.unknown,obs.unloaded,obs.free)
+    if self.history then
+      self.a.send("j","B",self.epoch,self.seq,obs.groups,obs.active,count,obs.unknown,obs.unloaded,obs.free,self.history.arena)
+    else
+      self.a.send("j","B",self.epoch,self.seq,obs.groups,obs.active,count,obs.unknown,obs.unloaded,obs.free)
+    end
   end
   for i=1,count do
     local r=rows[i]
     local a=old[r.slot]
     local replaced=a and a.life and a.life~=r.p.life
     if not a or replaced or a.p.kind~=r.p.kind or now-a.t>0.65 or dist(a.p,r.p)>1000^2 or self.dead[r.slot] then
-      self.nextId=self.nextId+1
-      a={id=self.nextId,seen=0,life=r.p.life}
+      local prior=self.history and self.history:reuse(r.slot,r.p.life,self.epoch)
+      if not prior then self.nextId=self.nextId+1 end
+      a={id=prior or self.nextId,seen=0,life=r.p.life}
       if self.seq>=4 and enabled(self) and obs.clean and r.p.kind==NIGHT and r.p.born and r.p.life
           and (not self.a.peer or (self.mate and dist(self.mate,r.p)<3200^2)) then
         a.birth=self.seq
@@ -290,6 +305,8 @@ function E:publish(now,obs,rows,types)
     end
     a.t,a.p,a.seen=now,point(r.p),a.seen+1
     alive[r.slot]=a
+    local oldLife=self.history and self.history.ids[a.id]
+    if oldLife and oldLife.life==a.life and a.reply=="bound" then oldLife.live=now end
     local near=self.mate and r.p.kind==NIGHT and dist(self.mate,r.p)<2300^2
     if near and obs.clean and enabled(self) and a.life then
       local seen
@@ -352,6 +369,9 @@ function E:receive(f)
   local op,epoch,seq=f[2],f[3],uint(f[4],2147483647)
   if not seq or seq<1 or type(epoch)~="string" or #epoch>24 or not epoch:match("^%d+%-%d+$") then return false end
   local now=self.a.now()
+  if self.history and (op=="q" or op=="x") then
+    return #f==6 and self.history:receive(self,op,epoch,seq,f[5],uint(f[6],2147483647),now)
+  end
   if self.a.motion and epoch==self.epoch then
     if self.host and op=="Y" and #f==4 then
       local ms=Motion.echo(self.motion,seq,now)
@@ -382,10 +402,15 @@ function E:receive(f)
         end
       else
         local found
-        for _,a in pairs(self.localIds) do
+        for slot,a in pairs(self.localIds) do
           if a.id==id and a.birth==birth and not a.reply and status~="removed" and status~="lost" and status~="reported" then
             a.reply=status;found=true
-            if status=="bound" then self.receipts[id]={birth=birth,at=now} end
+            if status=="bound" then
+              self.receipts[id]={birth=birth,at=now}
+              if self.history and a.p.kind==NIGHT and a.life then
+                self.history:bind(slot,a.life,id,epoch,now,birth,a.late)
+              end
+            end
             break
           end
         end
@@ -439,7 +464,9 @@ function E:receive(f)
     return true
   end
   if op=="B" then
-    if #f~=10 then return false end
+    if self.history then
+      if #f~=11 or type(f[11])~="string" or #f[11]>44 or not f[11]:match("^%x+%-%x+%-%x+$") then return false end
+    elseif #f~=10 then return false end
     for i=5,10 do if not uint(f[i],10000000) then return false end end
     if tonumber(f[7])>LIMIT or tonumber(f[7])>tonumber(f[6]) then return false end
     if self.epoch~=epoch then
@@ -447,6 +474,7 @@ function E:receive(f)
       self:reset(false);self.epoch=epoch
       self.firstSeq=seq
     elseif seq<=self.lastB or seq<self.seq then return false end
+    if self.history and not self.history:room(f[11]) then return false end
     self.epochs[epoch]=seq
     self.lastB,self.seq,self.atB=seq,seq,now
     if self.a.motion then
@@ -567,6 +595,10 @@ function E:checkBirth(now,obs)
   self.links[id]={slot=c.slot,prev=point(p),at=now,boundAt=now,count=1,seq=r.seq,stamp=p.life,life=p.life}
   self.pending[id]=nil
   self.newCount=self.newCount+1
+  if self.history then
+    local b=self.births[id]
+    if b then self.history:bind(c.slot,p.life,id,self.epoch,now,b.seq,b.late) end
+  end
   status(self,id,"bound","immediate="..tostring(c.initial).." verified=next-scan")
 end
 -- Always give the existing local population first refusal. If the guest
@@ -603,7 +635,7 @@ function E:tryBirth(now,obs)
   end
   local chosen,score,pointToUse
   for id,b in pairs(self.births) do
-    if not b.status and not self.spent[b.key] then
+    if not b.status and not self.spent[b.key] and not (self.history and self.history.ids[id]) then
       local r=self.remote[id]
       if self.closed[id] or not r or r.ended or now-b.at>(b.late and (shared and 7 or 5) or shared and 3.6 or 1.75) or self.links[id] or r.notified then
         self.skipped=self.skipped+1
@@ -749,6 +781,33 @@ function E:frame(now,world,pawn)
   self.frameCost=self.frameCost+math.max(0,self.a.now()-now)
 end
 
+function E:resolve(now,obs)
+  self.history:resolve(self,obs,now,function(id,r,p,wire,same)
+    local b=self.births[id]
+    if not same and (not b or b.status or self.spent[b.key]) then return false end
+    if same and b and b.status~="bound" then return false end
+    if not b then
+      b={seq=r.birth,late=r.late,at=now,key=self.epoch.."/"..id,status="bound"}
+      self.births[id]=b
+    end
+    self.spent[b.key],self.stamped[id],self.closed[id]=true,r.life,true
+    self.links[id]={slot=r.slot,prev=point(p),at=now,boundAt=now,count=1,seq=wire.seq,stamp=r.life,life=r.life}
+    self.pending[id]=nil
+    if not same then status(self,id,"bound","restored from continuous observations") end
+    self.a.log("enemy6 resumed verified Night id="..id)
+    return true
+  end,function(id,r,p)
+    self.applying=true
+    local ok,removed=pcall(self.v.remove,self.v,r.slot,NIGHT,r.life)
+    self.applying=false
+    self.closed[id],self.remote[id],self.pending[id],self.retired[id]=true,nil,nil,now+4
+    if ok and removed then
+      self.removing[id]={slot=r.slot,life=r.life,at=now,recovered=true}
+      self.removed=self.removed+1
+      if self.a.loot then self.a.loot(p) end
+    end
+  end)
+end
 function E:follow(now,obs,rows)
   local budget
   if self.a.playback and obs.clean and self.v.frameOrigin and self.mate and flag(self.a.shared) then
@@ -761,12 +820,14 @@ function E:follow(now,obs,rows)
   self.play=nil
   self:prune(now)
   self:checkBirth(now,obs)
+  if self.history and enabled(self) then self:resolve(now,obs) end
   -- KillParticle can return void. Only confirm after a fresh, clean scan
   -- observes the exact key absent. A changed occupant is never retried.
   for id,d in pairs(self.removing) do
     local p=obs.members[d.slot]
     if obs.clean and now-d.at<.65 and not p then
       self.taggedKills=self.taggedKills+1
+      if d.recovered then self.a.log("enemy6 recovered host death verified absent id="..id) end
       status(self,id,"removed","confirmed absent")
       self.removing[id]=nil
     elseif not obs.clean or now-d.at>=.45 or not p or p.life~=d.life then
@@ -846,7 +907,12 @@ function E:follow(now,obs,rows)
           self.separationNotes=self.separationNotes+1
           self.a.log(("enemy5 separation id=%d delta=%.0f,%.0f,%.0f cm"):format(id,p.x-r.p.x,p.y-r.p.y,p.z-r.p.z))
         end
-        status(self,id,"lost",why)
+        local remembered=self.history and self.history.ids[id]
+        if remembered and remembered.life==a.stamp and (why=="expired" or why=="late host" or why=="late scan") then
+          self.a.log("enemy6 suspended Night id="..id)
+        else
+          status(self,id,"lost",why)
+        end
       end
     else
       taken[a.slot]=true
@@ -929,7 +995,7 @@ function E:follow(now,obs,rows)
   -- Require a mutual nearest neighbour of the same template, unambiguous on
   -- both sides and stable over two distinct host frames. No slot sharing.
   for id,r in pairs(self.remote) do
-    if not self.closed[id] and not self.links[id] and not r.ended and not r.notified and now-r.t<0.5
+    if not self.closed[id] and not self.links[id] and not (self.history and self.history.ids[id]) and not r.ended and not r.notified and now-r.t<0.5
        and not (self.spawnFault and r.p.kind==NIGHT) then
       for k,p in pairs(localMap) do
         if not self.reserved[k] and not taken[k] and r.p.kind==p.kind then
@@ -1043,6 +1109,7 @@ function E:tick(now,world,pawn,primary,mobs)
   local obs,err=self.v:scan(world,pawn,primary,now,self.host and self.a.motion)
   if not obs or not pos(obs.origin) then
     self.play,self.playAt=nil,nil
+    if self.history then self.history:observe(nil,now,true) end
     self.links,self.pending,self.localIds,self.dead,self.claims={},{},{},{},{}
     if self.waiting then
       self.spawnFault=true
@@ -1060,6 +1127,7 @@ function E:tick(now,world,pawn,primary,mobs)
     local ok,p=pcall(self.a.peer,now)
     if ok and pos(p) then self.mate=p end
   end
+  if self.history then self.history:observe(obs,now,true) end
   for slot in pairs(obs.confirmed or {}) do self:death(slot,"counter") end
   for slot,t in pairs(self.damage) do if now-t>0.65 or not obs.members[slot] then self.damage[slot]=nil end end
   if self.host then
