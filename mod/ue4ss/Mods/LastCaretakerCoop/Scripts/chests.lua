@@ -84,9 +84,35 @@ function C.new(api)
   return setmetatable({api=api,boxes={},parked={},host=false,serial=os.time()*1000,due=0,
     instance=id,link=0,session=id..".0"},C)
 end
-function C:add(k,h)
+-- A locally built, empty player box can be filled before the one-second
+-- inventory warmup (or while disconnected). Observe the empty preimage
+-- once. Never infer emptiness or overwrite an unverified first deposit.
+local function observeNew(self,k,b)
+  local p=b.creating
+  if p.failed or not rawequal(p.handle,b.h) or not rawequal(p.inv,b.h.inv) or not rawequal(p.actor,b.h.a) then
+    p.failed=true
+    return fail(self,k,b,"unconfirmed local build")
+  end
+  if p.waitEmpty then
+    local d=data(self,b.h)
+    if not d then return end
+    if d~="-" then p.failed=true;return fail(self,k,b,"unverified initial contents") end
+    b.initial,p.waitEmpty=d,nil
+  end
+  -- g A can be the last packet before another disconnect. Until the first
+  -- authoritative state, the box has no chest generation of its own yet.
+  if p.confirmed then
+    local room=p.current()
+    if not room then return end
+    if p.room~=room then return fail(self,k,b,"different build host") end
+    b.at=0
+    return true
+  end
+end
+function C:add(k,h,proposal)
   local b=self.boxes[k] or self.parked[k] or {rev=0,history={},lastSeq=0,watch=0}
   b.check=nil
+  if b.pair and not rawequal(b.h,h) then b.pair.streamed=true end
   if not self.host and b.h~=h and (b.pending or b.unsent or b.primeCheck) then
     -- Streaming can recreate the old native inventory before the receipt
     -- arrives. Its contents are not a second player edit or a cancellation.
@@ -95,6 +121,13 @@ function C:add(k,h)
   end
   b.h,b.at,b.query,b.supply=h,self.api.now()+1,0,nil
   self.parked[k],self.boxes[k]=nil,b
+  if proposal and not self.host and k:match("^newC%-?%d+:BP_Inventory_PlayerBox[%w_]*_C$") then
+    b.creating,proposal.waitEmpty,proposal.handle,proposal.inv=proposal,true,h,h.inv
+    if b.base or b.initial or b.pending or b.pair or b.blocked or b.reloaded~=nil then
+      proposal.failed=true
+    end
+    observeNew(self,k,b)
+  end
 end
 function C:remove(k)
   local b=self.boxes[k]
@@ -102,7 +135,8 @@ function C:remove(k)
   if self.host then
     self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,
       history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners}
-  elseif b.pending or b.pair or b.blocked or b.unsent or b.primeCheck then
+  elseif b.pending or b.pair or b.blocked or b.unsent or b.primeCheck or b.creating then
+    if b.creating then b.creating.failed=true end
     b.h=nil;self.parked[k]=b
   end
   self.boxes[k]=nil
@@ -177,6 +211,16 @@ local function paired(self,t,now)
   t.link,t.due=self.session,now+1.25
   self.api.send("c","T",t.src,t.dst,t.seq,t.spec,t.host,self.session)
 end
+local function beginPair(self,k,b,d,cur,key,other,x,otherCur,now)
+  if d.n>0 then k,key,b,other,d,x,cur,otherCur=key,k,other,b,x,d,otherCur,cur end
+  self.serial=self.serial+1
+  local t={src=k,dst=key,seq=self.serial,host=b.authority,left=cur,right=otherCur,
+    ls=d.slot,rs=x.slot,item=d.e,lh=b.h,rh=other.h,li=b.h.inv,ri=other.h.inv,la=b.h.a,ra=other.h.a,
+    spec=table.concat({b.rev,other.rev,d.slot,x.slot,-d.n},",")}
+  b.pair,other.pair=t,t
+  paired(self,t,now)
+  return true
+end
 local function pairStart(self,k,b,prev,cur,now)
   local function watched(o)
     -- Replies to two Qs arrive one at a time. The peer chest can still be
@@ -189,6 +233,19 @@ local function pairStart(self,k,b,prev,cur,now)
   if not watched(b) or b.resume or b.pending or b.base~=prev or not b.authority then return end
   local d=single(prev,cur)
   if not d then return end
+  -- A guest may fill a newly built box from an existing one before the
+  -- host has assigned a revision. Wait for the first authoritative state
+  -- of that exact deposit instead of sending an independent withdrawal.
+  -- The regular pair checks below still have to pass on both inventories.
+  if d.n<0 then
+    for _,o in pairs(self.boxes) do
+      if o.creating and o.initial=="-" and not o.blocked then
+        local after=data(self,o.h)
+        local add=after and single(o.initial,after)
+        if not after or add and add.n==-d.n and like(d.e,add.e) then return true end
+      end
+    end
+  end
   local key,other,x,otherCur
   for name,o in pairs(self.boxes)do
     if o~=b and watched(o) then
@@ -203,13 +260,7 @@ local function pairStart(self,k,b,prev,cur,now)
     end
   end
   if not other then return end
-  if d.n>0 then k,key,b,other,d,x,cur,otherCur=key,k,other,b,x,d,otherCur,cur end
-  self.serial=self.serial+1
-  local t={src=k,dst=key,seq=self.serial,host=b.authority,left=cur,right=otherCur,
-    spec=table.concat({b.rev,other.rev,d.slot,x.slot,-d.n},",")}
-  b.pair,other.pair=t,t
-  paired(self,t,now)
-  return true
+  return beginPair(self,k,b,d,cur,key,other,x,otherCur,now)
 end
 local function readPair(self,b)
   for _=1,2 do
@@ -217,11 +268,43 @@ local function readPair(self,b)
     if ok and d then return d end
   end
 end
+local function samePair(self,t,a,b)
+  return a and b and a.pair==t and b.pair==t and a.authority==t.host and b.authority==t.host
+    and rawequal(a.h,t.lh) and rawequal(b.h,t.rh) and rawequal(a.h.inv,t.li)
+    and rawequal(b.h.inv,t.ri) and rawequal(a.h.a,t.la) and rawequal(b.h.a,t.ra)
+    and (not self.api.distinct or self.api.distinct(a.h,b.h))
+end
+-- Accept at most one observed follow-up on exactly the two original slots.
+-- A one-sided sample, a third candidate or a different native lifetime
+-- taints the entire pair, even if a later snapshot happens to add up again.
+local function follow(self,t,a,b,l,r,now)
+  if not l or not r or t.streamed or t.unsafe or t.unreadable or not samePair(self,t,a,b)
+    or t.nextL and (t.nextL~=l or t.nextR~=r) then return end
+  for _,o in ipairs({a,b})do
+    if o.primeCheck or (o.craftUntil or 0)>=now or o.pending or o.unsent or o.reloaded~=nil then return end
+  end
+  local d,x=single(t.left,l),single(t.right,r)
+  if not d or not x or d.slot~=t.ls or x.slot~=t.rs or d.n~=-x.n
+    or not like(d.e,t.item) or not like(x.e,t.item)
+    or d.slot>=self.api.cap(a.h) or x.slot>=self.api.cap(b.h) then return end
+  for _,o in pairs(self.boxes)do
+    if o~=a and o~=b and (o.base or o.initial) then
+      if o.pending or o.unsent or o.pair or o.primeCheck or o.blocked
+        or readPair(self,o)~=(o.base or o.initial) then return end
+    end
+  end
+  for _,o in pairs(self.parked)do
+    if o.pending or o.unsent or o.pair or o.primeCheck then return end
+  end
+  if readPair(self,a)~=l or readPair(self,b)~=r then return end
+  t.nextL,t.nextR=l,r
+  return d,x
+end
 -- A guarded two-inventory commit. Never retry a native write. Compensate
 -- only the exact local post-image. Missing or foreign data stops writes.
-local function commit(self,a,b,x,y,u,v)
+local function commit(self,a,b,x,y,u,v,guard)
   local function put(o,before,after)
-    if readPair(self,o)~=before then return nil end
+    if readPair(self,o)~=before or guard and not guard() then return nil end
     local ok,done=pcall(self.api.write,o.h,canon(after),before)
     return ok and done==true
   end
@@ -296,12 +379,27 @@ local function receivePair(self,f,now)
   i,j=unsigned(i),unsigned(j)
   if not i or not j or i<a.rev or j<b.rev or (f[6]~="fault" and f[6]~="ok" and f[6]~="deny") then return false end
   if f[6]=="ok" and (i~=a.rev+1 or j~=b.rev+1) then return false end
-  if f[6]=="fault" or readPair(self,a)~=t.left or readPair(self,b)~=t.right then
+  if f[6]=="fault" or t.unsafe or not samePair(self,t,a,b) or t.streamed and f[6]=="deny" then
+    return stopPair(self,k,l,a,b,"transfer unsettled")
+  end
+  local left,right=readPair(self,a),readPair(self,b)
+  local changed=left~=t.left or right~=t.right
+  local d,x
+  if changed then d,x=follow(self,t,a,b,left,right,now) end
+  if changed and not d or not changed and t.nextL or not samePair(self,t,a,b) then
     return stopPair(self,k,l,a,b,"transfer unsettled")
   elseif f[6]=="ok" then
     a.base,b.base,a.rev,b.rev=t.left,t.right,i,j
-  else
-    if commit(self,b,a,t.right,t.left,b.base,a.base)~="ok" then
+    if d then return beginPair(self,k,a,d,left,l,b,x,right,now) end
+  elseif left~=a.base or right~=b.base then
+    -- The first debit was refused. Undo only the exact combined delta.
+    -- Debit the surplus side first, even if the return exceeded the debit.
+    local net=single(a.base,left)
+    local function guard()return self.session==f[9] and not t.streamed and samePair(self,t,a,b)end
+    local result
+    if net and net.n>0 then result=commit(self,a,b,left,right,a.base,b.base,guard)
+    elseif net then result=commit(self,b,a,right,left,b.base,a.base,guard) end
+    if result~="ok" or not guard() then
       return stopPair(self,k,l,a,b,"transfer reversal failed")
     end
   end
@@ -313,6 +411,23 @@ end
 local function sendEdit(self,k,b,prev,cur,now,proof)
   if b.pending then return end
   if pairStart(self,k,b,prev,cur,now) then return end
+  -- Do not credit a third chest for a matching withdrawal from either
+  -- side of an unsettled pair. Neither a receipt nor a failed reversal
+  -- proves that a subsequent deposit was independently funded.
+  local add=single(prev,cur)
+  if add and add.n>0 then
+    for name,o in pairs(self.boxes) do
+      local t=o.pair
+      if t and like(t.item,add.e) then
+        local expected=name==t.src and (t.nextL or t.left) or (t.nextR or t.right)
+        local seen=readPair(self,o)
+        local debit=seen and single(expected,seen)
+        if not seen or debit and debit.n==-add.n and like(debit.e,add.e) then
+          return fail(self,k,b,"deposit from unsettled transfer")
+        end
+      end
+    end
+  end
   -- A recipe can debit the same item that the backpack just received
   -- from another source. Matching counts alone cannot prove a transfer.
   if b.primeCheck or (b.craftUntil and now<=b.craftUntil) then proof=nil end
@@ -323,7 +438,19 @@ local function sendEdit(self,k,b,prev,cur,now,proof)
   transmit(self,k,b,p)
 end
 local function client(self,k,b,d,now)
-  if b.pair then paired(self,b.pair,now);return end
+  if b.pair then
+    local t=b.pair
+    local expected=k==t.src and (t.nextL or t.left) or (t.nextR or t.right)
+    if not t.unsafe and d~=expected then
+      local src,dst=self.boxes[t.src],self.boxes[t.dst]
+      local l=src and (b==src and d or readPair(self,src))
+      local r=dst and (b==dst and d or readPair(self,dst))
+      if not follow(self,t,src,dst,l,r,now) then
+        t.unsafe=true
+      end
+    end
+    paired(self,t,now);return
+  end
   local p=b.pending
   if p and b.reloaded==nil then p.followup=(d~=p.cur and d or nil) end
   if b.resume then
@@ -361,7 +488,7 @@ end
 -- starts before the first host reply. Ordinary changes still use C.merge.
 function C:source(k,h,now,prime,paired)
   local b=self.boxes[k]
-  if self.host or not b or b.blocked or not h or b.h~=h then return false end
+  if self.host or not b or b.blocked or b.creating or not h or b.h~=h then return false end
   local active=b.supply and b.supply>now
   b.supply=now+4
   if not active or prime then b.at=now end
@@ -406,9 +533,10 @@ function C:tick(now)
   if now<self.due then return end
   self.due=now+.16; self.bagRead=false
   for k,b in pairs(self.boxes)do
-    if now>=b.at and not b.blocked then
+    local ready=not b.creating or not b.blocked and observeNew(self,k,b)
+    if ready and now>=b.at and not b.blocked then
       local near=(self.api.distance(b.h) or 1e9)<1600
-      local open=near or b.pair or b.pending or b.resume or b.unsent or b.primeCheck or b.watch>now or (b.supply and b.supply>now)
+      local open=near or b.creating or b.pair or b.pending or b.resume or b.unsent or b.primeCheck or b.watch>now or (b.supply and b.supply>now)
       b.at=now+(open and .15 or 1)
       if open then
         local d=data(self,b.h)
@@ -416,7 +544,7 @@ function C:tick(now)
           if self.host then
             if current(self,k,b,d) and b.watch>now then send(self,k,b) end
           else client(self,k,b,d,now) end
-        end
+        elseif b.pair then b.pair.unreadable=true end
       elseif not self.host and (b.base or b.initial) then
         -- Leaving range can happen between two polls. Drop the base only
         -- after a final clean read. Preserve an unconfirmed first debit.
@@ -431,7 +559,7 @@ end
 function C:quiet()
   for _,list in ipairs({self.boxes,self.parked})do
     for _,b in pairs(list)do
-      if b.pending or b.pair or b.blocked or b.resume or b.unsent or b.primeCheck then return false end
+      if b.pending or b.pair or b.blocked or b.resume or b.unsent or b.primeCheck or b.creating then return false end
     end
   end
   return true
@@ -448,6 +576,7 @@ function C:receive(f)
   if op=="T" or op=="R" then return receivePair(self,f,self.api.now()) end
   local b=k and self.boxes[k]
   if not b or b.blocked or #k>400 then return false end
+  if b.creating and (not b.creating.confirmed or not observeNew(self,k,b)) then return false end
   local now=self.api.now()
   if self.host then
     if op~="Q" and op~="E" then return false end
@@ -513,7 +642,7 @@ function C:receive(f)
     b.rev,b.base,b.initial,b.bag=0,nil,before,nil
   end
   if rev<b.rev or (rev==b.rev and b.base and b.base~=d) then return false end
-  b.authority,b.resume=f[8],nil
+  b.authority,b.resume,b.creating=f[8],nil,nil
   if p and sync then
     -- Same running host, no receipt. Retry the original operation ID and
     -- original base revision. A coincident local change is not an ACK.

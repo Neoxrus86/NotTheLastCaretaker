@@ -441,5 +441,171 @@ for _,first in ipairs({"B","C"})do
   end
 end
 
+-- A second native transfer can finish before the first pair receipt arrives.
+-- Test both sides of the actual protocol, with no single-inventory fallback.
+local function again(g,n)
+  change(g.B,-n);change(g.C,n)
+end
+local function onlyTransfer(g,first,n)
+  local r
+  for _,f in ipairs(g.out)do
+    assert(f[2]~="E")
+    if f[2]=="T" then assert(not r);r=f end
+  end
+  assert(r and tonumber(r[5])==tonumber(first[5])+1 and r[6]=="2,2,1,1,"..math.abs(n))
+  assert(r[3]==(n>0 and "B" or "C") and r[4]==(n>0 and "C" or "B"))
+  assert(g.writes==0 and g.bagWrites==0 and not g.book:quiet())
+  return r
+end
+for _,n2 in ipairs({1,-1,-2,-3})do
+  for _,status in ipairs({"ok","deny"})do
+    for _,poll in ipairs({false,true})do
+      case("preack "..status.." delta="..n2.." polled="..tostring(poll),function()
+        local t,g,h,r=request()
+        if status=="deny" then h.B.stock=stock(0) end
+        local ack=answer(t,g,h,r,status)
+        again(g,n2)
+        if poll then t:tick() end
+        assert(g.book:receive(ack))
+        assert(not g.book:receive(ack))
+        if status=="ok" then
+          onlyTransfer(g,r,n2)
+          t:pump(12);t:verify(6,1-n2,5+n2)
+          assert(h.writes==4 and g.writes==0)
+        else
+          assert(count(g.B)==3 and count(g.C)==3 and g.writes==(n2==-2 and 0 or 2))
+          for _,f in ipairs(g.out)do assert(f[2]=="Q") end
+          t:pump(12);t:verify(6,0,3);assert(h.writes==0)
+        end
+      end)
+    end
+  end
+end
+for _,mode in ipairs({"lost first T","lost first R","first reconnect","lost deny","lost second T",
+                        "lost second R","second reconnect","second deny","denied return"})do
+  case("preack "..mode,function()
+    local t,g,h,r=request()
+    if mode=="lost deny" then h.B.stock=stock(0) end
+    local ack
+    if mode~="lost first T" then ack=answer(t,g,h,r,mode=="lost deny" and "deny" or "ok") end
+    local d=mode=="denied return" and -2 or 1
+    again(g,d)
+    if mode=="first reconnect" then
+      reconnect(g,h);assert(not g.book:receive(ack))
+    elseif mode:find("second") or mode=="denied return" then
+      assert(g.book:receive(ack))
+      local r2=onlyTransfer(g,r,d)
+      g.out={}
+      if mode=="second deny" or mode=="denied return" then h.C.stock=stock(8) end
+      if mode~="lost second T" then
+        local deny=mode=="second deny" or mode=="denied return"
+        local ack2=answer(t,g,h,r2,deny and "deny" or "ok")
+        if mode=="second reconnect" then reconnect(g,h);assert(not g.book:receive(ack2)) end
+        if deny then assert(g.book:receive(ack2));assert(count(g.B)==1 and count(g.C)==5) end
+      end
+    end
+    t:pump(23)
+    if mode=="lost deny" then t:verify(6,0,3);assert(h.writes==0)
+    elseif mode=="second deny" or mode=="denied return" then t:verify(6,1,8);assert(h.writes==2)
+    else t:verify(6,0,6);assert(h.writes==4 and g.writes==0) end
+  end)
+end
+for _,status in ipairs({"ok","deny"})do
+  for _,mode in ipairs({"foreign count","other slot","flags","payload","third chest","single observed",
+    "changed again","printer","reload","replacement","inventory","actor","aliased","unreadable",
+    "lost observation","parked edit","capacity"})do
+    case("preack refuse "..mode.." "..status,function()
+      local t,g,h,r=request()
+      if status=="deny" then h.B.stock=stock(0) end
+      local ack=answer(t,g,h,r,status)
+      if mode=="lost observation" then g.B.bad=true;t:tick();g.B.bad=false end
+      if mode=="parked edit" then change(g.A,-1);t:tick();g.out={};g.book:remove("A") end
+      if mode=="printer" then t:print(function()again(g,1)end)
+      elseif mode=="single observed" then change(g.B,-1);t:tick();change(g.C,1)
+      else again(g,1) end
+      if mode=="foreign count" then change(g.C,1)
+      elseif mode=="other slot" then g.C.stock[1].n=5;g.C.stock[0]=stock(1)[1]
+      elseif mode=="flags" then g.C.stock[1].flags=2
+      elseif mode=="payload" then g.C.stock[1].hex="01ff"
+      elseif mode=="third chest" then change(g.A,1)
+      elseif mode=="changed again" then t:tick();again(g,-1)
+      elseif mode=="reload" then g.book:remove("B");g.book:add("B",g.B)
+      elseif mode=="replacement" then
+        g.B={inv=g.B.inv,a=g.B.a,stock=g.B.stock};g.book:add("B",g.B)
+      elseif mode=="inventory" then g.B.inv=obj(501)
+      elseif mode=="actor" then g.C.a=obj(602)
+      elseif mode=="aliased" then g.book.api.distinct=function()return false end
+      elseif mode=="capacity" then g.book.api.cap=function()return 1 end
+      elseif mode=="unreadable" then g.C.bad=true end
+      local l,r2=B.format(g.B.stock),B.format(g.C.stock)
+      assert(not g.book:receive(ack));blocked(g)
+      assert(B.format(g.B.stock)==l and B.format(g.C.stock)==r2 and g.writes==0)
+      for _,f in ipairs(g.out)do assert(f[2]~="E" and f[2]~="T")end
+    end)
+  end
+end
+case("preack foreign change during reversal",function()
+  local t,g,h,r=request()
+  h.B.stock=stock(0)
+  local ack=answer(t,g,h,r,"deny")
+  again(g,1)
+  local api=g.book.api;local write=api.write
+  api.write=function(o,x)
+    assert(o~=g.B,"overwrote foreign contents")
+    local result=write(o,x)
+    if g.writes==1 then g.B.stock=stock(8) end
+    return result
+  end
+  assert(not g.book:receive(ack));blocked(g)
+  assert(count(g.B)==8 and count(g.C)==6 and g.writes==2)
+end)
+case("preack replacement during reversal never credits a new inventory",function()
+  local t,g,h,r=request()
+  h.B.stock=stock(0)
+  local ack=answer(t,g,h,r,"deny")
+  again(g,1)
+  local api=g.book.api;local write=api.write
+  api.write=function(o,x)
+    assert(o~=g.B,"credited replacement")
+    local result=write(o,x)
+    g.B.inv=obj(503)
+    return result
+  end
+  assert(not g.book:receive(ack));blocked(g)
+  assert(count(g.B)==0 and g.writes==1)
+end)
+case("preack full stack to zero then metadata-preserving return",function()
+  local t,g,h=scene()
+  h.B.stock[1].hex="01ff";h.C.stock={}
+  t:pump(6);t:verify(6,3,0)
+  g.C.stock[0]=g.B.stock[1];g.B.stock={}
+  t:tick();t:flush(g,h)
+  local ack=assert(table.remove(h.out,1))
+  assert(ack[2]=="R" and ack[6]=="ok")
+  g.B.stock[1]=g.C.stock[0];g.C.stock={}
+  local writes=g.writes
+  assert(g.book:receive(ack))
+  assert(g.out[1][2]=="T" and g.out[1][6]:match(",0,1,3$"))
+  t:pump(12);t:verify(6,3,0)
+  assert(h.B.stock[1].hex=="01ff" and g.B.stock[1].hex=="01ff" and h.writes==4 and g.writes==writes)
+end)
+case("preack repeated retries do not issue a second operation before R",function()
+  local t,g,h,r=request()
+  local ack=answer(t,g,h,r,"ok")
+  again(g,1)
+  for _=1,16 do t:tick()end
+  local retries=0
+  for _,f in ipairs(g.out)do
+    if f[2]=="T" then assert(f[5]==r[5] and f[6]==r[6]);retries=retries+1
+    else assert(f[2]=="Q") end
+  end
+  assert(retries>=2 and not g.book:quiet() and g.writes==0)
+  t:flush(g,h)
+  assert(g.book:receive(ack))
+  onlyTransfer(g,r,1)
+  t:flush(h,g);t:pump(10);t:verify(6,0,6)
+  assert(h.writes==4 and g.writes==0)
+end)
+
 print(("Atomic transfer %d/%d"):format(n-failed,n))
 assert(failed==0)

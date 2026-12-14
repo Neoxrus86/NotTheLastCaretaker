@@ -29,8 +29,13 @@ function R.item(c,n,r)
   c.uncertainSpawn[n]=true
   return true
  end
+ -- A saved, single printer output may already be in the guest's hand when
+ -- the host snapshot arrives. Link only the verified existing actor. The
+ -- native ID, hand, motion trail and world object do not change here.
+ local held=c.held==pid
  if not R.source(c.tag,n,pid) or not c:trusted(pid) or c.tomb[pid] or c.endQ[pid]
-    or c.newQ[pid] or c.l2n[pid] or c.n2l[n] or c.held==pid then return decline("busy") end
+    or c.newQ[pid] or c.l2n[pid] or c.n2l[n]
+    or held and (r.flags==nil or not c.connected or not c.trail[pid]) then return decline("busy") end
  local a=c.items[pid]
  if not a then
   r.resolveUntil=r.resolveUntil or c.api.now()+6
@@ -39,7 +44,11 @@ function R.item(c,n,r)
  end
  local d=c.api.describe(a)
  if not d or d.class~=r.class or (r.flags~=nil and r.flags~=d.flags) or not sameItems(d.items,r.items)
-    or not c.api.savedItem or not c.api.savedItem(a,pid,r) then return decline("mismatch") end
+    or not c.api.savedItem or not c.api.savedItem(a,pid,r) or c.items[pid]~=a then return decline("mismatch") end
+ -- An unlinked local grip was never accepted under this network key.
+ -- Only a subsequent real held packet can start a paired grip for f6.
+ local grips=c.cargo and c.cargo.grips
+ if r.flags~=nil and grips and grips[pid] and grips[pid].who==c.tag then grips[pid]=nil end
  c.n2l[n],c.l2n[pid],c.spawned[n]=pid,n,pid
  c.api.log("cargo5 linked saved item")
  return true
@@ -59,7 +68,8 @@ function R.module(c,reg,a,old,key,chests,boxes,power,sockKey,modKey,addr)
  local chest
  if reg.box then
   chest=chests.boxes[old]
-  if reg.box~=old or not chest or chest.pending or chest.blocked or not chest.h
+  if reg.box~=old or not chest or chest.pending or chest.pair or chest.blocked or chest.creating
+     or chest.reloaded~=nil or not chest.h
      or chest.h.a~=a or chests.boxes[key] or chests.parked[key] then return end
  end
  if reg.power and (reg.power~=old or not power.mods[old] or power.mods[key]) then return end
@@ -80,7 +90,14 @@ function R.module(c,reg,a,old,key,chests,boxes,power,sockKey,modKey,addr)
  if chest then
   reg.box=key
   chests.boxes[old]=nil
-  chests.boxes[key]={h=chest.h,at=0,query=0,rev=0,history={},lastSeq=0,watch=0}
+  -- The native inventory is unchanged. Keep the observed pre-edit image
+  -- even if its original Q never found a matching key on the host. Starting
+  -- from the current contents would forget a withdrawal or deposit. Only
+  -- the new identity's first S may supply a revision, never the old one.
+  chests.boxes[key]={h=chest.h,at=0,query=0,rev=0,history={},lastSeq=0,watch=0,
+    initial=chest.base or chest.initial,unsent=chest.unsent,supply=chest.supply,
+    authority=chest.authority,
+    primeCheck=chest.primeCheck,craftUntil=chest.craftUntil}
  end
  if reg.power then
   reg.power=key

@@ -1,5 +1,5 @@
 -- Sync Test 4. Synchronise finished module actors, never recipes, queues or costs.
--- u key class x y z pitch yaw roll boat [mount] [host-native-id]
+-- u key class x y z pitch yaw roll boat [mount] [host-native-id | w<host arena>]
 -- x key            native destruction of a tracked module, never a stream-out
 -- g A key          registered under this exact key (idempotent)
 local B = {}
@@ -27,6 +27,9 @@ local function keyParts(k)
   if not side then id,name=k:match("^(%-?%d+):([%w_]+_C)$") end
   if pid(id) and #name<=120 then return name,side,id end
 end
+local function arena(s)
+  return type(s)=="string" and #s<=44 and s:match("^%x+%-%x+%-%x+$") or nil
+end
 -- Reject arbitrary assets and mismatched keys before any LoadAsset call.
 function B.allowed(path,name)
   if type(path)~="string" or #path>300 then return false end
@@ -52,13 +55,49 @@ function B.parse(line,role)
   local frame,mount,source=f[10],f[11] or "",f[12] or ""
   if frame~="" and (#frame>100 or not frame:match("^BP_Boat_[%w_]+_C$")) then return end
   if mount~="" and not (mount=="V" and frame~="") then return end
-  if source~="" and (role~="C" or not pid(source)) then return end
+  local room
+  if source~="" and role=="H" then
+    room=source:sub(1,1)=="w" and arena(source:sub(2))
+    if not room then return end
+    source=""
+  elseif source~="" and (role~="C" or not pid(source)) then return end
   local limit=frame=="" and 1e8 or 10000
   local r={class=f[3], x=numeric(f[4],limit), y=numeric(f[5],limit), z=numeric(f[6],limit),
     p=numeric(f[7],360), w=numeric(f[8],360), r=numeric(f[9],360),
-    f=frame~="" and frame or nil, mount=mount, source=source, name=name}
+    f=frame~="" and frame or nil, mount=mount, source=source, name=name,room=room}
   if not (r.x and r.y and r.z and r.p and r.w and r.r) then return end
   return f[2],r
+end
+-- Keep the exact native result. An unrelated world or a replacement actor
+-- must never turn a delayed proposal into a new build. No inventory payload
+-- is replayed here. The chest protocol owns all container edits.
+function B:begin(key,a)
+  local c=self.c
+  if c.tag=="C" and self.room then
+    if not c.connected or not a or self.guest[key] or count(self.guest)>=CAP then return end
+    self.guest[key]={actor=a,room=arena(self.room()),current=self.room,expires=c.api.now()+LIFETIME}
+  end
+  c:modNew(key)
+  return true
+end
+local function stop(self,key)
+  local p=self.guest[key]
+  if p then p.failed=true end
+  self.guest[key],self.c.modNewQ[key],self.sent[key],self.describing[key]=nil,nil,nil,nil
+end
+local function ready(self,key,p,now)
+  local c=self.c
+  local room=arena(self.room())
+  if now>=p.expires or p.failed or c.movers[key]~=p.actor or c.modTomb[key] or c.modEndQ[key]
+     or (c.transportRole and c.transportRole~="C") or p.room and room and p.room~=room then
+    stop(self,key)
+    self:note("guest proposal stopped "..key)
+    return false
+  end
+  if not c.connected or not room then return end
+  p.room=room
+  if p.waitEmpty then return end
+  return true
 end
 function B:note(s)
   local now=self.c.api.now()
@@ -70,7 +109,18 @@ end
 function B:publish(key,again)
   local c=self.c
   local a=c.movers[key]
-  local name,side=keyParts(key)
+  local name,side,id=keyParts(key)
+  local job=self.guest[key]
+  if self.room and c.tag=="C" then
+    if not job or side~="C" then return false end
+    local ok=ready(self,key,job,c.api.now())
+    if not ok then
+      if ok==nil and not again then c.modNewQ[key]=c.api.now()+.35 end
+      return false,ok==nil
+    end
+    local checked,same=pcall(self.b.matches,a,key,name,side,id)
+    if not checked or not same then stop(self,key);return false end
+  end
   if not a or not side or c.modTomb[key] or c.modEndQ[key] then return false end
   local r=c.api.modDescribe(a)
   if not r then
@@ -79,11 +129,15 @@ function B:publish(key,again)
     if n<8 then c.modNewQ[key]=c.api.now()+0.4 end
     return false
   end
-  if not B.allowed(r.class,name) then return false end
+  if not B.allowed(r.class,name) or job and r.source~=id then
+    if job then stop(self,key) end
+    return false
+  end
   self.describing[key]=nil
   if not c.connected then return c.tag=="H" end
+  if job and not ready(self,key,job,c.api.now()) then return false end
   local msg=table.concat({"u",key,r.class,r.x,r.y,r.z,r.p,r.w,r.r,r.f or "",r.mount or "",
-                           c.tag=="H" and r.source or ""},"\t")
+                           c.tag=="H" and r.source or job and "w"..job.room or ""},"\t")
   if not B.parse(msg,c.tag=="H" and "C" or "H") then return false end
   local now=c.api.now()
   local prev=self.sent[key]
@@ -132,6 +186,11 @@ function B:receive(line)
   if t=="g\t" then
     local key=line:match("^g\tA\t([%w_:%-]+)$")
     if key and self.sent[key] and c.movers[key] and not c.modTomb[key] then
+      local job=self.guest[key]
+      if job then
+        if not ready(self,key,job,c.api.now()) then return true end
+        job.confirmed,self.guest[key]=true,nil
+      end
       self.sent[key],self.confirmed[key]=nil,true
       self:note("ack "..key)
     end
@@ -140,6 +199,8 @@ function B:receive(line)
   if t=="x\t" then self:remove(line:sub(3));return true end
   local key,r=B.parse(line,c.tag)
   if not key or c.modTomb[key] or c.modEndQ[key] then return true end
+  if c.tag=="H" and self.room and (not r.room or r.room~=arena(self.room())) then return true end
+  if c.tag=="C" and self.guest[key] and not ready(self,key,self.guest[key],c.api.now()) then return true end
   if c.movers[key] then
     local ok,match=pcall(self.b.matches,c.movers[key],key,r.name,true)
     if ok and match then self:ack(key,c.movers[key]) end
@@ -166,6 +227,10 @@ function B:process(key,offer,now)
   if now<offer.at then return end
   offer.at=now+0.4
   local r=offer.r
+  if c.tag=="H" and self.room and (not r.room or r.room~=arena(self.room())) then
+    self.inbox[key]=nil
+    return
+  end
   local world=r
   if r.f then
     world=c.api.world(r)
@@ -194,6 +259,10 @@ function B:tick(now)
   local c=self.c
   if not c.connected or now<(self.nextTick or 0) then return end
   self.nextTick=now+0.1
+  for key,p in pairs(self.guest) do
+    if not c.modNewQ[key] and not self.sent[key] then stop(self,key)
+    else ready(self,key,p,now) end
+  end
   -- Resolve an entire simultaneous batch before choosing a winner. Different
   -- identities in the same physical space are never interchangeable.
   local conflicts={}
@@ -226,18 +295,21 @@ function B:tick(now)
         self:note("no registration confirmation "..key)
       else
         t.at=now+1.5
-        if not self:publish(key,true) then self.sent[key]=nil end
+        local sent,wait=self:publish(key,true)
+        if not sent and not wait then self.sent[key]=nil end
       end
     end
   end
 end
 function B:reset()
   self.inbox,self.nextTick={},0
+  -- Never assign an unknown original generation from a later connection.
+  for key,p in pairs(self.guest) do if not p.room then stop(self,key) end end
   -- Preserve issued keys, tombstones and unacknowledged results for this world.
   for _,s in pairs(self.sent) do s.at=self.c.api.now()+1 end
 end
-function B.attach(c,b)
-  local self=setmetatable({c=c,b=b,inbox={},sent={},attempted={},confirmed={},describing={},
+function B.attach(c,b,room)
+  local self=setmetatable({c=c,b=b,room=room,guest={},inbox={},sent={},attempted={},confirmed={},describing={},
                             baseReceive=c.receive},B)
   c.sendMod=function(_,key) return self:publish(key,false) end
   c.build=self

@@ -211,7 +211,10 @@ function M.new(o)
       local old=r.source..":"..r.name
       local a=c.movers[old]
       if c.seen and c.seen[r.source] then
-        if not a then return end
+        -- This is an existing saved actor. A hand grab or its motion tail
+        -- is temporary. Wait in the bounded offer queue instead of spending
+        -- the one creation attempt on a rekey that must currently refuse.
+        if not a or c.held==old or c.trail[old] then return end
         if c.tag~="C" or not Saved.runtime(r.source) or not c:trusted(r.source)
            or (key:sub(1,4)=="newH" and key~="newH"..old)
            or not b.matches(a,old,r.name,nil,r.source) or o.path(a:GetClass())~=r.class

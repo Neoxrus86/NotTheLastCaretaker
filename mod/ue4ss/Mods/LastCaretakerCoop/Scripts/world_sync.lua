@@ -351,8 +351,8 @@ local function register(a, isNew)
           root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and root:IsSimulatingPhysics(none())) then
         local key="new"..core.tag..id..":"..a:GetClass():GetFName():ToString()
         if core.movers[key] or core.modTomb[key] then return true end
+        if not core.build:begin(key,a) then return true end
         modKey[addr]=key
-        core:modNew(key)
       end
     end
   end
@@ -365,7 +365,7 @@ local function register(a, isNew)
         reg.mover = bk
         core:moverAdd(bk, a)
       end
-      W.chests:add(bk, { a = a, inv = a:GetComponentByClass(StaticFindObject("/Script/Voyage.VoyageBaseInventoryComponent")) })
+      W.chests:add(bk, { a = a, inv = a:GetComponentByClass(StaticFindObject("/Script/Voyage.VoyageBaseInventoryComponent")) },core.build.guest[bk])
     end
     if not k.module then return true end
   end
@@ -2489,7 +2489,10 @@ function W.buildInit()
       if core.movers[k]==a then core:moverRemove(k) end
     end
   })
-  require("build_sync").attach(core,b)
+  require("build_sync").attach(core,b,function()
+    local h=enemies and enemies.history
+    if h and h.host==(core.tag=="H") then return h.host and h.arena or h.peer end
+  end)
   W.printer6=require("printer_mount").new(core,
     function(a,pid)
       local key=a:GetAddress()
