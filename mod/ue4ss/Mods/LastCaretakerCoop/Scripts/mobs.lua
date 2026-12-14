@@ -6,9 +6,9 @@
 --   F egg                      egg sack completely removed
 --   W id=x,y,z;id=x,y,z...     positions of the monsters born on the sender
 --   X id                       monster died
---   U npc x y z yaw            NPC position (host only)
+--   U npc x y z yaw [H|C|-]    NPC position and player target (host only)
 --   Y npc                      NPC died
---   n id class x y z yaw       monster without a fixed id, controlled by the host (born from a sack or a spawner)
+--   n id class x y z yaw [H|C|-] monster without a fixed id, controlled by the host (born from a sack or a spawner)
 --   o id                       that monster left the host's world (unloaded, not dead)
 -- Monsters are never created through Lua (the game struct has hidden fields): the egg really bursts on both PCs
 -- and the monsters born there are paired one to one.
@@ -305,13 +305,15 @@ function M:tickNpcs(now)
         local p = self.api.npcPose(n.h)
         if p then
           local l = n.sent
-          if not l or math.abs(p.x - l.x) + math.abs(p.y - l.y) + math.abs(p.z - l.z) > 8 or now - n.sentT > 2 then
+          local elapsed=l and now-n.sentT or 1e9
+          if not l or p.target~=l.target or elapsed>1.5 or elapsed>=(p.gap or .1) and
+              (math.abs(p.x-l.x)+math.abs(p.y-l.y)+math.abs(p.z-l.z)>8 or math.abs((p.w-l.w+180)%360-180)>12) then
             n.sent, n.sentT = p, now
             local xs, ys, zs, ws = string.format("%.0f", p.x), string.format("%.0f", p.y), string.format("%.0f", p.z), string.format("%.0f", p.w)
             if n.loose then
-              if n.cls then self.api.send("n", key, n.cls, xs, ys, zs, ws) end
+              if n.cls then self.api.send("n",key,n.cls,xs,ys,zs,ws,p.target or "-") end
             else
-              self.api.send("U", key, xs, ys, zs, ws)
+              self.api.send("U",key,xs,ys,zs,ws,p.target or "-")
             end
           end
         end
@@ -388,7 +390,11 @@ function M:receive(f)
   elseif t == "U" then
     local n = self.npcs[id]
     local x, y, z, w = num(f[3]), num(f[4]), num(f[5]), num(f[6])
-    if n and n.alive and not self.host and x and y and z and w then self.api.npcMove(n.h, x, y, z, w) end
+    local tag=f[7] or "-"
+    if #f>7 or not(tag=="H" or tag=="C" or tag=="-") then return end
+    if n and n.alive and not n.loose and not self.host and x and y and z and w and math.abs(w)<=720 then
+      self.api.npcMove(n.h,x,y,z,w,tag)
+    end
   elseif t == "Y" then
     local n = self.npcs[id]
     if n and n.alive then
@@ -399,24 +405,28 @@ function M:receive(f)
     end
     if #id <= 40 then self.gone[id] = true end
   elseif t == "n" then
-    if self.host or #id > 40 or self.gone[id] then return end
+    if self.host or #id>14 or not id:match("^s[1-9]%d*$") or self.gone[id] or #f>8 then return end
+    local tag=f[8] or "-"
+    if tag~="H" and tag~="C" and tag~="-" then return end
     local cls = f[3]
     local x, y, z, w = num(f[4]), num(f[5]), num(f[6]), num(f[7])
-    if not (cls and #cls < 300 and cls:match("^/Game/[%w_/%.%-]+$") and x and y and z and w) then return end
+    if not (cls and #cls<300 and cls:match("^/Game/[%w_/%-]+%.[%w_%-]+_C$") and x and y and z
+        and w and math.abs(w)<=720) then return end
     local n = self.npcs[id]
     if n then
-      if n.alive then self.api.npcMove(n.h, x, y, z, w) end
+      if n.mirror and n.cls==cls and n.alive then self.api.npcMove(n.h,x,y,z,w,tag) end
     elseif self.api.canSpawnNpc(x, y, z) then
       local h = self.api.npcSpawn(cls, x, y, z, w)
       local addr = h and self.api.addr(h)
       if addr then
         self.mirrorAddr[addr] = id
-        self.npcs[id] = { h = h, alive = true, loose = true, mirror = true }
+        self.npcs[id] = { h = h, alive = true, loose = true, mirror = true, cls=cls }
+        if tag~="-" then self.api.npcMove(h,x,y,z,w,tag) end
       end
     end
   elseif t == "o" then
     local n = self.npcs[id]
-    if n and n.mirror then
+    if not self.host and n and n.mirror then
       self.npcs[id] = nil
       local addr = self.api.addr(n.h)
       if addr then self.mirrorAddr[addr], self.looseOf[addr] = nil, nil end
@@ -436,7 +446,7 @@ function M:tick()
     self:tickSwarm(now)
   end
   if now >= self.nextNpc then
-    self.nextNpc = now + 0.15
+    self.nextNpc = now + 0.09
     self:tickNpcs(now)
     self:tickOwnLoose(now)
   end

@@ -1,5 +1,6 @@
 -- Only the host advertises a fresh, protected remote avatar to local AI.
--- Never replace an occupied target, force navigation or alter health/collision.
+-- The host offers idle brains a sight stimulus. A guest can also follow
+-- a verified player target of the same NPC. Neither side assigns damage.
 local P={}
 P.__index=P
 local function safe(f,...)
@@ -62,7 +63,10 @@ local function withdraw(self)
   end
   self.log("peer4 stale avatar withdrawn")
 end
+local expire
 function P:reset()
+  if expire then expire(self) end
+  self.aim,self.noteAt={},0
   withdraw(self)
   self.last,self.next,self.report=nil,0,0
 end
@@ -107,6 +111,80 @@ local function distance(a,b)
   local x,y,z=q.X,q.Y,q.Z
   local p=b:K2_GetActorLocation()
   return math.sqrt((x-p.X)^2+(y-p.Y)^2+(z-p.Z)^2)
+end
+-- The local controller always owns damage and hit reactions. Share only a
+-- player label from the host. A label cannot address any other game object.
+function P:interest(l,now)
+  local q=self.last
+  if q and now>=q.t and now-q.t<1.25 then
+    return math.sqrt((l.X-q.x)^2+(l.Y-q.y)^2+(l.Z-q.z)^2)
+  end
+  return 1e10
+end
+local function simple(a,wid)
+  local t=StaticFindObject("/Script/Voyage.VoyageNPCSimpleAIController")
+  if not actor(a,wid) or not valid(t) or not a:IsAlive() then return end
+  local c=a:GetController()
+  if actor(c,wid) and c:IsA(t) and address(c.Pawn)==address(a) then return c end
+end
+function P:target(a,p,other,w,now)
+  local wid=address(w)
+  if not wid or not actor(p,wid) then return end
+  local c=simple(a,wid)
+  local v=c and address(c.CurrentTarget)
+  if not v then return end
+  if v==address(p) and p:IsAlive()==true then return "H" end
+  if v==address(other) and dummy(other,wid) and self:interest(other:K2_GetActorLocation(),now)<850 then return "C" end
+end
+local function releaseAim(x)
+  if not x or x.tag~="H" or not actor(x.c,x.wid) or address(x.c)~=x.cid
+     or address(x.c.CurrentTarget)~=x.tid or not dummy(x.c.CurrentTarget,x.wid) then return end
+  x.c:SetCurrentTarget(nil)
+end
+expire=function(self,now)
+  for k,x in pairs(self.aim or {})do
+    if now==nil or now<x.at or now-x.at>2.6 then
+      safe(releaseAim,x)
+      self.aim[k]=nil
+    end
+  end
+end
+function P:follow(a,p,other,w,now,tag)
+  local wid=address(w)
+  if not wid or (tag~="H" and tag~="C") or not actor(p,wid) or not dummy(other,wid)
+     or address(p)==address(other) or name(other)~=name(p) or p:IsAlive()~=true
+     or self:interest(other:K2_GetActorLocation(),now)>850 then return end
+  local c=simple(a,wid)
+  if not c then return end
+  local target=tag=="H" and other or p
+  local cid,tid=address(c),address(target)
+  local prev=self.aim[cid]
+  local current=address(c.CurrentTarget)
+  if current==tid then
+    if prev and prev.tid==tid then prev.at=now end
+    return
+  end
+  -- Do not interrupt combat with another creature or override a friendly
+  -- interaction. Check this world's hostility, range and visibility.
+  if current and current~=address(p) and current~=address(other) then return end
+  if valid(c.FriendlyTarget) or target:IsAlive()~=true then return end
+  if prev and prev.tid==tid and now-prev.tryAt<.5 then return end
+  local r=c.TargetGiveUpDistance
+  if type(r)~="number" or not(r>0 and distance(a,target)<=math.min(r,8500)) then return end
+  local cls=StaticFindObject("/Script/Voyage.VoyageAIComponent")
+  if not valid(cls) then return end
+  local brain=a:GetComponentByClass(cls)
+  if not valid(brain) or address(brain:GetOwner())~=address(a) then return end
+  local agg=brain:IsAggressiveTowards(target)
+  if type(agg)~="number" or not (agg>0 and agg<1e8) or c:CheckAggroTargetValidity(target)~=true then return end
+  if name(a)=="BP_NPC_Shark_C" and a:CanAggroTarget(target)~=true then return end
+  if c:LineOfSightTo(target,{X=0,Y=0,Z=0},false)~=true or address(c.CurrentTarget)~=current then return end
+  self.aim[cid]={c=c,cid=cid,wid=wid,tid=tid,tag=tag,at=now,tryAt=now}
+  c:SetCurrentTarget(target)
+  if address(c.CurrentTarget)==tid and now>=self.noteAt then
+    self.noteAt=now+1
+    self.log("peer5 guest accepted host target="..tag.." actor="..name(a))
+  end
 end
 local function free(c)
   return not valid(c.CurrentTarget) and not valid(c.FriendlyTarget) and not valid(c:GetFocusActor())
@@ -168,8 +246,15 @@ local function scan(self,p,x,now)
 end
 function P:tick(now,world,pawn,a,isHost,connected)
   local last=self.last
-  if not connected or not isHost or not last or now<last.t or now-last.t>1.8 then
+  expire(self,connected and not isHost and last and now or nil)
+  if not connected or not last or now<last.t or now-last.t>1.8 then
     if self.tracked or self.last then self:reset() end
+    return
+  end
+  -- A guest also needs the measured peer pose to validate close groups.
+  -- Only the host registers a target with the perception system.
+  if not isHost then
+    if self.tracked then withdraw(self) end
     return
   end
   if now<self.next then return end

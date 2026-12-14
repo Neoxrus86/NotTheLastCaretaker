@@ -1,6 +1,8 @@
 -- UE4SS adapter for finished modules. Work on the game thread only.
 -- Do not queue recipes, consume materials, clone inventories or edit source actors.
 local Protocol = require("build_sync")
+local Runtime = require("runtime_actor")
+local Saved = require("restore_ids")
 local M = {}
 local function valid(a) return a and a:IsValid() end
 local function addr(a) if valid(a) then return a:GetAddress() end end
@@ -113,6 +115,54 @@ function M.new(o)
     if side then return o.key(a)==key end
     return not o.key(a) and o.id(a)==id
   end
+  -- A hand movement may change a live body's native weld. Never guess the
+  -- identity from distance or class, and never affect a built-in boat part.
+  function b.transition(a,key,frame,mount)
+    local c,sub=o.core,o.subsystem()
+    if not c.connected or c.held==key or not live(a,o.world()) or o.static(a)
+       or not valid(sub) or addr(sub:GetWorld())~=addr(o.world()) or not sub:IsPersistentActor(a) then return end
+    if addr(c.movers[key])==addr(a) then
+      if not supported(o,a) or c.modTomb[key] or c.modEndQ[key] then return end
+      local mk=o.key(a)
+      if mk then
+        if mk~=key or not (c.build.confirmed[key] or c.build.attempted[key]) then return end
+      else
+        local id=o.id(a)
+        if not id or key~=id..":"..className(a) or not c.seen[id] or not c:trusted(id) then return end
+      end
+    elseif addr(c.items[key])==addr(a) then
+      if not o.kind(a).item or o.id(a)~=key or c.endQ[key] or c.tomb[c:net(key)] then return end
+      if not c.l2n[key] and not (c.seen[key] and c:trusted(key)) then return end
+    else return end
+    local root=a:K2_GetRootComponent()
+    if not valid(root) or addr(root:GetOwner())~=addr(a) then return end
+    if frame==nil and not mount and addr(c.items[key])==addr(a) then
+      -- The game welds some loose pier cargo to this exact world fixture.
+      -- Only a live hand grab may unfasten it. Never move the fixture.
+      local fixture,part=a:GetAttachParentActor(),root:GetAttachParent()
+      if not live(fixture,o.world()) or className(fixture)~="BP_StaticWorldActor_C"
+         or name(fixture)~="WorldStaticActor" or not valid(part) or name(part)~="Box"
+         or addr(part:GetOwner())~=addr(fixture) or not sub:IsActorDetachable(a) then return end
+      sub:DetachActor(a,false)
+      if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent()) then return end
+      o.log("cargo5 detached pier item "..className(a))
+      return true
+    end
+    if not frame then return end
+    local boat,mesh=vessel(o,frame,true)
+    if not boat then return end
+    if mount then
+      if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent())
+        or not root:IsSimulatingPhysics(FName("None")) then return end
+      if sub:AttachActor(a,mesh,false)~=true or not parentIs(a,boat,mesh) then return end
+    else
+      if not parentIs(a,boat,mesh) or not sub:IsActorDetachable(a) then return end
+      sub:DetachActor(a,false)
+      if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent()) then return end
+    end
+    o.log("cargo5 "..(mount and "attached " or "detached ")..className(a).." frame="..frame)
+    return true
+  end
   function b.prepare(key,r)
     if not valid(o.world()) or not valid(o.subsystem()) then return end
     if o.core.movers[key] then return nil,"conflict" end
@@ -122,10 +172,25 @@ function M.new(o)
       if not boat then return nil,mesh end
       ticket.boat,ticket.mesh=boat,mesh
     end
-    -- A host snapshot can arrive after its updated world was loaded as a new
-    -- guest save. Treat the native slot as a conflict, never adopt or erase it.
-    if r.source~="" and r.source and o.core.movers[r.source..":"..r.name] then
-      return nil,"conflict"
+    -- A strictly identified body already present in the loaded host save
+    -- can be mapped without spawning or deleting an actor. Never substitute
+    -- another module based on proximity or a local display name.
+    if r.source~="" and r.source then
+      local c=o.core
+      local old=r.source..":"..r.name
+      local a=c.movers[old]
+      if c.seen and c.seen[r.source] then
+        if not a then return end
+        if c.tag~="C" or not Saved.runtime(r.source) or not c:trusted(r.source)
+           or (key:sub(1,4)=="newH" and key~="newH"..old)
+           or not b.matches(a,old,r.name,nil,r.source) or o.path(a:GetClass())~=r.class
+           or not Runtime.registered(o.subsystem(),a,a:GetClass())
+           or d2(a,r)>180^2 or not o.restore then return nil,"conflict" end
+        if r.mount=="V" and not parentIs(a,ticket.boat,ticket.mesh) then return end
+        if r.mount~="V" and valid(a:GetAttachParentActor()) then return nil,"conflict" end
+        ticket.saved,ticket.old=a,old
+        return ticket
+      elseif a then return nil,"conflict" end
     end
     -- Existing, local simultaneous and remotely created modules all count.
     for _,a in pairs(o.core.movers) do
@@ -139,9 +204,19 @@ function M.new(o)
       if live(a,o.world()) and className(a)==r.name and d2(a,r)<35^2 then return nil,"conflict" end
     end
     ticket.cls=cls
+    ticket.runtime=Runtime.prepare(o.world(),cls,r,o.rotate)
+    if not ticket.runtime then return end
     return ticket
   end
   function b.create(key,r,ticket)
+    if ticket.saved then
+      local a=ticket.saved
+      if o.restore(a,ticket.old,key) then
+        o.log("build5 linked saved "..r.name)
+        return a
+      end
+      return
+    end
     local world,sub=o.world(),o.subsystem()
     if not valid(world) or not valid(sub) or not valid(ticket.cls) then return end
     if ticket.boat then
@@ -149,17 +224,17 @@ function M.new(o)
       if not boat or addr(boat)~=addr(ticket.boat) or addr(mesh)~=addr(ticket.mesh) then return end
     end
     -- No retry past this point. SpawnActor may have committed even on error.
-    local a=world:SpawnActor(ticket.cls,{X=r.x,Y=r.y,Z=r.z},o.rotate(r.p,r.w,r.r))
+    local a=Runtime.create(ticket.runtime)
     if not valid(a) or o.known(a) or addr(a:GetClass())~=addr(ticket.cls) then return end
     local created=addr(a)
     local ok,registered=pcall(function()
-      if not live(a,world) or not supported(o,a) or d2(a,r)>70^2 then return false end
+      if not live(a,world) or not supported(o,a) or d2(a,r)>70^2
+         or not Runtime.registered(sub,a,ticket.cls) then return false end
       o.mark(a,key)
       if r.mount=="V" then
         if not live(ticket.boat,world) or not valid(ticket.mesh)
            or addr(ticket.mesh:GetOwner())~=addr(ticket.boat) then return false end
-        if valid(a:GetAttachParentActor()) then return false end
-        if sub:AttachActor(a,ticket.mesh,false,true)~=true then return false end
+        if not valid(a:GetAttachParentActor()) and sub:AttachActor(a,ticket.mesh,false)~=true then return false end
         if not parentIs(a,ticket.boat,ticket.mesh) or d2(a,r)>70^2 then return false end
       end
       o.register(a,false)
@@ -167,6 +242,7 @@ function M.new(o)
     end)
     if ok and registered then return a end
     -- Roll back this exact new body only. Never use proximity to choose a victim.
+    if not ok then o.log("build5 registration error "..tostring(registered):sub(1,170)) end
     if valid(a) and addr(a)==created and addr(a:GetClass())==addr(ticket.cls) then
       o.block(a,key)
       if live(a,world) then sub:DestroyActor(a,0.0) end

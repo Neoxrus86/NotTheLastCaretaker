@@ -186,7 +186,10 @@ function S:receive(f, role)
   if role ~= "C" or #f ~= 4 or not seq or not (t or v) then return end
   if f[2] ~= "-" and not hour(tonumber(f[2])) then return end
   if f[1] ~= "-" and not t or f[3] ~= "-" and not v then return end
-  self.pending = { t = t, v = v, seq = seq, at = os.clock() }
+  local now = os.clock()
+  local prev = self.pending or self.last
+  if prev and now-prev.at<3.5 and seq<=prev.seq then return end
+  self.pending = { t = t, v = v, seq = seq, at = now }
 end
 local function setClimate(ws, v)
   local c, w = ws.CurrentClimate, guarded(function() return ws.CurrentWind end)
@@ -264,7 +267,7 @@ function S:tick(now, world, role, online, send)
   if self.role and (role ~= self.role or self.worldId ~= world:GetAddress()) then self:reset() end
   self.role, self.worldId = role, world:GetAddress()
   if now < self.nextPoll then return end
-  self.nextPoll = now + (role == "H" and 1 or .2)
+  self.nextPoll = now + (role == "H" and .26 or .15)
   local ok, err = pcall(self.timer.tick, self.timer, now, world, role, send)
   if not ok and now >= (self.nextClockError or 0) then
     self.nextClockError=now+15

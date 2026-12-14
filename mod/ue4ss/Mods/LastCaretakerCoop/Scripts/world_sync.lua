@@ -9,7 +9,7 @@ local Power = require("power")
 local mobs, boxes, boats, power, enemies
 local Enemy, SwarmView = require("enemy_sync"), require("swarm_view")
 local lamps, lampLog = 0, 0
-local W = {}
+local W = {runtime=require("runtime_actor")}
 local SPAWN_RADIUS, NEW_RADIUS, WARMUP, RF_WAS_LOADED = 8000, 900, 10, 0x80000
 local core, world, pawn, subsystem, since = nil, nil, nil, nil, nil
 local byAddr, class, queue, scanned, scanned2 = {}, {}, {}, false, false
@@ -141,6 +141,8 @@ local function boxKey(a)
 end
 W.fab4 = require("fab_visual").new(log, function(l) W.send(l) end, boxKey)
 W.peer4 = require("peer_presence").new(log)
+W.night5 = require("night_contact")
+W.watch5 = require("night_watch").new(log)
 local helms = {}
 local sockKey, held = {}, {}
 local cables, NAME_NONE = {}, nil
@@ -379,7 +381,19 @@ local function register(a, isNew)
     return true
   end
   if a:GetClass():GetFName():ToString() == "BP_Steering_C" then helms[addr] = { a = a } end
-  local key = stateKey(a)
+  -- On restored player boxes the native property is VoyagePersistentActor,
+  -- not PersistentComponent. Keep one identity for inventory AND movement.
+  local key = reg.box or stateKey(a)
+  if not key and k.module and not k.switch and not k.door and not k.npc
+     and a:ActorHasTag(FName("PersistentRuntimeSpawned")) then
+    local id=idOf(a)
+    if id and core.seen[id] and core:trusted(id) and not onBoard(a) then
+      local cls=a:GetClass()
+      if require("build_sync").allowed(path(cls),cls:GetFName():ToString()) then
+        key=id..":"..cls:GetFName():ToString()
+      end
+    end
+  end
   if not key then
     if k.npc then
       reg.loose = true
@@ -915,10 +929,19 @@ function api.pose(a)
     local up = a:GetAttachParentActor()
     local reg = ok(up) and byAddr[up:GetAddress()]
     local key = reg and reg.boat
+    if not ok(up) then r.binding="L"
+    elseif key then
+      local root,mesh=a:K2_GetRootComponent(),up:K2_GetRootComponent()
+      if ok(root) and ok(mesh) and mesh:GetFName():ToString()=="VehicleMesh" then
+        local parent=root:GetAttachParent()
+        if ok(parent) and parent:GetAddress()==mesh:GetAddress() then r.binding="V" end
+      end
+    end
     local t = boatPose(key or "BP_Boat_Barge_C")
     if t then
       local x, y, z, yaw = Boats.toDeck(t, tonumber(r.x), tonumber(r.y), tonumber(r.z), tonumber(r.w))
       if key or core.cargo.inBarge(x, y, z) then
+        if key and not core.cargo.inBarge(x,y,z) then r.binding=nil end
         r.x, r.y, r.z, r.w, r.f = string.format("%.2f", x), string.format("%.2f", y), string.format("%.2f", z), string.format("%.2f", yaw), key or "BP_Boat_Barge_C"
       end
     end
@@ -1782,18 +1805,32 @@ function ma.npcPose(a)
   return (try(function()
     if not ok(a) or dying(a) or not ok(pawn) then return end
     local l = a:K2_GetActorLocation()
-    if dist(l.X, l.Y, l.Z) > 8000 then return end
-    return { x = l.X, y = l.Y, z = l.Z, w = Rot.w(a:K2_GetActorRotation()) }
+    local now=os.clock()
+    local nearest=math.min(dist(l.X,l.Y,l.Z),W.peer4:interest(l,now))
+    -- An NPC following a diver can be out of range of the host's boat.
+    if nearest>22000 then return end
+    local label=try(W.peer4.target,W.peer4,a,pawn,avatar(),world,now) or "-"
+    return {x=l.X,y=l.Y,z=l.Z,w=Rot.w(a:K2_GetActorRotation()),target=label,
+      gap=nearest<3500 and .09 or nearest<9000 and .2 or .8}
   end))
 end
-function ma.npcMove(a, x, y, z, yaw)
+function ma.npcMove(a,x,y,z,yaw,tag)
   try(function()
-    if not ok(a) or dying(a) then return end
-    local l = a:K2_GetActorLocation()
-    local d = math.sqrt((l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2)
-    if d < 60 then return end
-    local k = d > 600 and 1 or 0.4
-    a:K2_TeleportTo({ X = l.X + (x - l.X) * k, Y = l.Y + (y - l.Y) * k, Z = l.Z + (z - l.Z) * k }, Rot.make(0, yaw, 0))
+    if Net.role~="C" or not ok(a) or not ok(pawn) or dying(a) or not a:IsAlive()
+        or not ok(world) or a:GetWorld():GetAddress()~=world:GetAddress() then return end
+    local now=os.clock()
+    local near=math.min(dist(x,y,z),W.peer4:interest({X=x,Y=y,Z=z},now))
+    if not(near<=23000) then return end
+    local l=a:K2_GetActorLocation()
+    local d=math.sqrt((l.X-x)^2+(l.Y-y)^2+(l.Z-z)^2)
+    local close=near<=4000
+    if d>(close and 22 or 60) then
+      local k=d>420 and 1 or close and .72 or .5
+      a:K2_TeleportTo({X=l.X+(x-l.X)*k,Y=l.Y+(y-l.Y)*k,Z=l.Z+(z-l.Z)*k},Rot.make(0,yaw,0))
+    end
+    if tag=="C" or tag=="H" then
+      try(W.peer4.follow,W.peer4,a,pawn,avatar(),world,now,tag)
+    end
   end)
 end
 function ma.npcKill(a)
@@ -1825,8 +1862,20 @@ function ma.canSpawnNpc(x, y, z) return (try(function() return ok(pawn) and ok(w
 local npcSpawnLog = 0
 function ma.npcSpawn(cls, x, y, z, yaw)
   return (try(function()
-    local c = asset(cls)
-    if not ok(c) then return end
+    if Net.role~="C" or not ma.canSpawnNpc(x,y,z) or type(cls)~="string" or #cls>300
+        or not cls:match("^/Game/[%w_/%-]+%.[%w_%-]+_C$") then return end
+    local base=StaticFindObject("/Script/Voyage.VoyageNPCBaseCharacter")
+    local c=StaticFindObject(cls)
+    if not ok(c) and cls:match("^/Game/Blueprints/AI/Characters/[%w_/]+%.BP_NPC_[%w_]+_C$") then
+      c=asset(cls)
+    end
+    if not ok(c) or not ok(base) or path(c)~=cls then return end
+    local ancestor=c
+    for _=1,20 do
+      if not ok(ancestor) or ancestor:GetAddress()==base:GetAddress() then break end
+      ancestor=ancestor:GetSuperStruct()
+    end
+    if not ok(ancestor) or ancestor:GetAddress()~=base:GetAddress() then return end
     local a = world:SpawnActor(c, { X = x, Y = y, Z = z }, Rot.make(0, yaw, 0))
     if not ok(a) then
       local gs = StaticFindObject(STATICS)
@@ -1849,7 +1898,13 @@ function ma.npcDestroy(a)
 end
 
 local skySync = require("weather_sync").new(log)
-function W.weatherReset() skySync:reset() end
+W.field5=require("weather_field").new(log)
+W.water5=require("wave_clock").new(log)
+function W.weatherReset()
+  try(W.field5.reset,W.field5)
+  try(W.water5.reset,W.water5)
+  skySync:reset()
+end
 
 local floaters, floatNext, floatScan, floatLog = {}, 0, 0, false
 local function scanFloaters()
@@ -1934,6 +1989,7 @@ local function knocks(now)
     local key, a = e[1], e[2]
     try(function()
       if not ok(a) or dying(a) or core.trail[key] or (rt[key] and now - rt[key] < 2) then return end
+      if ok(a:GetAttachParentActor()) or onBoard(a) then return end
       local sp = speedOf(a)
       if sp < 25 then return end
       local l = a:K2_GetActorLocation()
@@ -1956,6 +2012,8 @@ function W.extras(now)
   local host = Net.role == "H"
 
   try(skySync.tick, skySync, now, world, Net.role, core.connected, W.send)
+  try(W.water5.tick,W.water5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send)
+  try(W.field5.tick,W.field5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,skySync)
 
   if now >= floatScan then
     floatScan = now + 10
@@ -2014,7 +2072,11 @@ function W.fabEvent(a, fn)
     fabLog = fabLog + 1
     log("fabricator " .. fn .. ": " .. a:GetClass():GetFName():ToString())
   end
-  W.send("a\t" .. fabKey(a) .. "\t" .. fn)
+  -- Construction placement holograms are transient. A duplicate completion
+  -- event can create a second native job. Send only the finished body via u.
+  if a:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C" then
+    W.send("a\t" .. fabKey(a) .. "\t" .. fn)
+  end
 end
 
 function W.extraReceive(k, f)
@@ -2023,7 +2085,8 @@ function W.extraReceive(k, f)
     local key, fn = f[1], f[2]
     if not key or #key > 400 or not (fn == "OnFabricationStarted" or fn == "OnFabricationFinished" or fn == "OnFabricationCancelled" or fn == "OnFabricationPaused" or fn == "OnFabricationResumed") then return end
     for _, a in pairs(FindAllOf("VoyageFabricator") or {}) do
-      if ok(a) and not dying(a) and fabKey(a) == key then
+      if ok(a) and not dying(a) and a:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C"
+         and ok(a:GetWorld()) and a:GetWorld():GetAddress()==world:GetAddress() and fabKey(a) == key then
         fabEcho = true
         local good, err = pcall(function() a[fn](a) end)
         fabEcho = false
@@ -2035,6 +2098,7 @@ function W.extraReceive(k, f)
     return
   end
   if k == "h" then
+    if W.water5:receive(f,Net.role,os.clock()) or W.field5:receive(f,Net.role,os.clock()) then return end
     skySync:receive(f, Net.role)
   elseif k == "f" then
     if Net.role == "H" then return end
@@ -2049,7 +2113,13 @@ function W.extraReceive(k, f)
     local n = f[1]
     if not n or #n > 400 or not n:find("_UAID_", 1, true) or not n:match("^/Game/[%w_/%.%-:]+$") then return end
     local a = StaticFindObject(n)
-    if ok(a) and not dying(a) then
+    local dc=StaticFindObject("/Script/Voyage.VoyageDestructibleObjectComponent")
+    if ok(a) and ok(dc) and not dying(a) and path(a)==n and ok(a:GetWorld()) and a:GetWorld():GetAddress()==world:GetAddress()
+        and not onBoard(a) and ok(a:GetComponentByClass(dc)) then
+      local p=a:K2_GetActorLocation()
+      if dist(p.X,p.Y,p.Z)>SPAWN_RADIUS then return end
+      local k=kindOf(a)
+      if k.boat or k.npc or k.item or k.box or k.module then return end
       log("map piece removed by the friend: " .. a:GetClass():GetFName():ToString())
       a:K2_DestroyActor()
     end
@@ -2060,36 +2130,76 @@ function api.privateLoot(a)
   return mobs and mobs:isPrivateLoot(ma.pos(a)) or false
 end
 
+function api.privateDrop(a,rec,now)
+  local localDrop=enemies and enemies.drops and W.night5.personal(enemies,ma.pos(a),rec,now)
+  if localDrop and not enemies.loggedDrop then
+    log("enemy5 private Night loot retained locally")
+    enemies.loggedDrop=true
+  end
+  return localDrop
+end
 function api.canSpawn(r) return ok(pawn) and dist(r.x, r.y, r.z) < SPAWN_RADIUS end
+api.cargoAllowed=W.runtime.cargo
+function api.savedItem(a,pid,r)
+  return try(function()
+    if not ok(a) or dying(a) or not ok(world) or a:GetWorld():GetAddress()~=world:GetAddress()
+       or not ok(subsystem) or pidOf(a,true)~=pid or not kindOf(a).item then return false end
+    local l=a:K2_GetActorLocation()
+    if (l.X-r.x)^2+(l.Y-r.y)^2+(l.Z-r.z)^2>240^2 then return false end
+    local reg=byAddr[a:GetAddress()]
+    return reg and reg.pid==pid and W.runtime.registered(subsystem,a,a:GetClass())
+  end)
+end
 
 function api.spawn(r)
   return try(function()
-    local cls = asset(r.class)
-    if not cls then return nil, "assets-pending" end
-    local list = {}
-    for _, it in ipairs(r.items) do
-      local o = asset(it.path)
-      if o then list[#list + 1] = { o, it.n } end
+    if not W.runtime.cargo(r) or not ok(subsystem) or not api.canSpawn(r) then return end
+    local cls=asset(r.class)
+    local itemType=StaticFindObject("/Script/Voyage.VoyageItem")
+    if not ok(cls) or not ok(itemType) then return nil,"assets-pending" end
+    if path(cls)~=r.class then return end
+    local list={}
+    for _,it in ipairs(r.items) do
+      local o=asset(it.path)
+      if not ok(o) then return nil,"assets-pending" end
+      if not o:IsA(itemType) or path(o)~=it.path then return end
+      list[#list+1]={o,it.n}
     end
-    -- Retries are safe only BEFORE the first SpawnActor call.
-    if #list == 0 or #list ~= #r.items then return nil, "assets-pending" end
-    local a = world:SpawnActor(cls, { X = r.x, Y = r.y, Z = r.z }, Rot.make(r.p, r.w, r.r))
-    if not ok(a) then log("spawn failed"); return end
-    local inv = a.InternalInventory
-    for _, it in ipairs(list) do inv:AddItem(it[1], { ItemCount = it[2] }, true, true) end
-    a:UpdateMeshFromItems(false)
-    local pid = pidOf(a, true)
-    if not pid then log("item created without a persistent id"); return end
-    byAddr[a:GetAddress()] = { keys = {}, pid = pid }
-    return pid, a
+    local ticket=W.runtime.prepare(world,cls,r,Rot.make)
+    if not ticket then return nil,"assets-pending" end
+    local a=W.runtime.create(ticket)
+    if not ok(a) or byAddr[a:GetAddress()] then log("cargo5 native creation unconfirmed");return end
+    local addr=a:GetAddress()
+    local good,pid=pcall(function()
+      if not W.runtime.registered(subsystem,a,cls) or not kindOf(a).item then return end
+      local pid=pidOf(a,true)
+      if not pid or core.items[pid] or core.l2n[pid] then return end
+      local inv=a.InternalInventory
+      if not ok(inv) or inv:GetNumOccupiedSlots()~=0 then return end
+      for _,it in ipairs(list) do
+        if inv:AddItem(it[1],{ItemCount=it[2]},true,true)~=it[2] or inv:GetNumItems(it[1])~=it[2] then return end
+      end
+      a:UpdateMeshFromItems(false)
+      return pid
+    end)
+    if good and pid then
+      byAddr[addr]={keys={},pid=pid}
+      return pid,a
+    end
+    log("cargo5 new item rejected "..(good and "verification" or tostring(pid):sub(1,145)))
+    if ok(a) and a:GetAddress()==addr and not dying(a) and a:GetClass():GetAddress()==cls:GetAddress() then
+      byAddr[addr]={keys={}}
+      subsystem:DestroyActor(a,0.0)
+    end
   end)
 end
 
 function api.move(a, r)
   try(function()
-    if not ok(a) or dying(a) then return end
+    if not ok(a) or dying(a) or onBoard(a) then return end
     local addr = a:GetAddress()
     local h = held[addr]
+    if h and (not ok(h.a) or h.a:GetAddress()~=addr) then held[addr],h=nil,nil end
     if not h then
       local root = a:K2_GetRootComponent()
       h = { a = a, c = ok(root) and root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and root or nil }
@@ -2151,26 +2261,47 @@ local function moveHeld(now)
       try(function()
         local l, r, t = h.a:K2_GetActorLocation(), h.a:K2_GetActorRotation(), h.to
         local on = t.deck and boatPose(t.f)
+        if t.deck and not on then harden(h);return end
         if on then
           local x, y, z, yaw = Boats.toWorld(on, t.deck[1], t.deck[2], t.deck[3], t.deck[4])
-          t = { x = x, y = y, z = z, p = t.p, w = yaw, r = t.r, held = t.held, released = t.released }
+          t = { x = x, y = y, z = z, p = t.p, w = yaw, r = t.r, held = t.held, released = t.released, binding=t.binding, f=t.f }
         end
         local dx, dy, dz = t.x - l.X, t.y - l.Y, t.z - l.Z
         local d2 = dx * dx + dy * dy + dz * dz
         local up = h.a:GetAttachParentActor()
+        local key=reg and (reg.pid or reg.mover)
+        if not key or not core.connected then harden(h);return end
+        local yawError=math.abs((Rot.w(r)-t.w+180)%360-180)
         if ok(up) then
-          local boat = up:IsA(StaticFindObject("/Script/Voyage.VoyageBoatPawn"))
-          local far = boat and 30 or 100
-          if d2 < far * far then
-            harden(h)
-            return
-          end
-          h.a:K2_DetachFromActor(1, 1, 1)
-          if ok(h.a:GetAttachParentActor()) then return end
-          if h.c and ok(h.c) then h.c:SetSimulatePhysics(true) end
+          -- Do not use generic scene detachment on a persistent weld. An
+          -- automatic update (e.g. heave) must never break an existing weld.
+          harden(h)
+          if not t.binding or (not t.held and on and on.a:GetAddress()==up:GetAddress()
+              and d2<12^2 and yawError<9) or now<(h.switchAt or 0) then return end
+          local parent=byAddr[up:GetAddress()]
+          local frame=parent and parent.boat
+          if not frame and not (t.held and reg.pid and t.binding=="L") then return end
+          h.switchAt=now+.25
+          if not core.build.b.transition(h.a,key,frame,false) then return end
+          if not frame and ok(h.c) and not h.c:IsSimulatingPhysics(none()) then h.c:SetSimulatePhysics(true) end
+          h.rest=nil
         end
-
-        if t.held then h.rest = nil
+        -- A stale attachment reference must never move the vehicle.
+        if ok(h.a:GetAttachParentActor()) or (ok(h.c) and ok(h.c:GetAttachParent())) then return end
+        if t.binding=="V" and on and d2<7^2 and not t.held and t.released then
+          harden(h)
+          if now<(h.switchAt or 0) then return end
+          h.switchAt=now+.35
+          -- Recheck the actual location after restoring collision. A failed
+          -- teleport can leave this body on the wrong side of a bulkhead.
+          if not h.a:K2_TeleportTo({X=t.x,Y=t.y,Z=t.z},Rot.make(t.p,t.w,t.r)) then return end
+          local p=h.a:K2_GetActorLocation()
+          if (p.X-t.x)^2+(p.Y-t.y)^2+(p.Z-t.z)^2<7^2 then
+            h.rest=core.build.b.transition(h.a,key,t.f,true) or nil
+          end
+          return
+        end
+        if t.held or t.binding=="V" then h.rest = nil
         elseif d2 < 64 or (h.rest and d2 < (t.released and 144 or 1600)) then
           -- Restore collisions before the next physics step with the velocity
           -- of the moving deck, not the last correction towards it.
@@ -2189,10 +2320,10 @@ local function moveHeld(now)
           done = h.a:K2_TeleportTo({ X = t.x, Y = t.y, Z = t.z }, Rot.make(t.p, t.w, t.r))
           if done == false and now - (h.forced or 0) > 0.5 then
             h.forced = now
-            h.a:SetActorEnableCollision(false)
-            h.a:K2_TeleportTo({ X = t.x, Y = t.y, Z = t.z }, Rot.make(t.p, t.w, t.r))
-            h.a:SetActorEnableCollision(true)
-            done = true
+            local was=h.a:GetActorEnableCollision()
+            if was then h.a:SetActorEnableCollision(false) end
+            done=try(function()return h.a:K2_TeleportTo({ X = t.x, Y = t.y, Z = t.z }, Rot.make(t.p, t.w, t.r))end)==true
+            if was and ok(h.a) then h.a:SetActorEnableCollision(true) end
           end
         end
         if phys and not done then
@@ -2226,6 +2357,11 @@ function W.buildInit()
     key=function(a) return modKey[a:GetAddress()] end,
     known=function(a) return byAddr[a:GetAddress()]~=nil end,
     mark=function(a,k) modKey[a:GetAddress()]=k end,
+    restore=function(a,old,k)
+      local addr=a:GetAddress()
+      if held[addr] then return end
+      return require("restore_ids").module(core,byAddr[addr],a,old,k,W.chests,boxes,power,sockKey,modKey,addr)
+    end,
     block=function(a,k)
       local addr=a:GetAddress()
       modKey[addr]=k
@@ -2293,8 +2429,10 @@ end
 
 function W.reset() modKey = {}; known, still, unknownSock, capacity = {}, {}, {}, {}; inHand, cableClass, shapeLog = nil, nil, 0 end
 local function reset()
+  for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
   try(W.fab4.reset, W.fab4)
   try(W.peer4.reset, W.peer4)
+  try(W.watch5.reset,W.watch5)
   if core then log("world session closed") end
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
   sockKey, held, cables, allCables, moduleClass, sockClass = {}, {}, {}, {}, nil, nil
@@ -2335,14 +2473,23 @@ local function nativeDeath(ctx,_,param)
       if not ok(W.controller) then return false end
       local data=h:GetParticle(k)
       local source=data.Instigator:Get()
-      return ok(source) and (source:GetAddress()==W.controller:GetAddress() or
-             (ok(W.controller.Pawn) and source:GetAddress()==W.controller.Pawn:GetAddress()))
+      if not ok(source) then return false end
+      if source:GetAddress()==W.controller:GetAddress() or
+             (ok(W.controller.Pawn) and source:GetAddress()==W.controller.Pawn:GetAddress()) then return true end
+      local ps=W.controller.PlayerState
+      return ok(ps) and ps:GetAddress()==source:GetAddress()
     end)
     if okRead and byMe then who="player" end
     enemies:death(tostring(h:GetAddress()).."/"..tostring(k),who)
   end)
 end
 local function support()
+  if hooks.questStep==nil then
+    hooks.questStep=require("quests").hook(function()
+      if core and core.connected and Net.connected then return W.quests,W.controller end
+    end)
+    log("quests completion hook="..tostring(hooks.questStep))
+  end
   local function hook(key,fn)
     if hooks[key] then return end
     local full="/Script/Voyage.Voyage"..key
@@ -2374,6 +2521,12 @@ local function support()
   end
   hook("SwarmHandler:KillParticle",function(h,k)observeParticle(h,k,"call")end)
   hook("SwarmHandler:DamageParticle",function(h,k)observeParticle(h,k,"hit")end)
+  hook("BaseCharacter:OnTakeAnyDamageHandler",function(ctx,victim,amount,kind,controller,causer)
+    if not enemies or not core or not core.connected or Net.role~="C" then return end
+    try(function()
+      W.night5.hurt(W,enemies,ctx:get(),victim:get(),amount:get(),causer:get())
+    end)
+  end)
 end
 function W.start()
   do
@@ -2554,9 +2707,19 @@ function W.tick(p, w, onPeer, vehicle)
       end)
       log("enemy3 swarm API: "..table.concat(names,","))
     end)
-    enemies = Enemy.new({nightSpawn=true,lifetime=function()
+    enemies = Enemy.new({nightSpawn=true,
+      peer=function(t) return W.night5.peer(W,t) end,
+      target=function(t,p) return W.night5.target(W,t,p) end,
+      contact=W.night5.verify,
+      shared=function() return W.watch5.active end,
+      lifetime=function()
       return hooks.blueprint==true and hooks.spawn==true
-    end,now=ma.now,send=ma.send,log=log,loot=function(p) mobs:lootWindow(p) end},SwarmView.new(log))
+    end,now=ma.now,send=ma.send,log=log,
+    localLoot=function(p,t) W.night5.mark(enemies,p,t) end,
+    loot=function(p)
+      if p and p.kind=="DA_SwarmTemplate_Night" then W.night5.mark(enemies,p,ma.now())
+      else mobs:lootWindow(p) end
+    end},SwarmView.new(log))
     W.chests=require("chests").new(xa)
     W.quests=require("quests").new(log,W.send)
     boxes = Boxes.new(xa)
@@ -2591,7 +2754,10 @@ function W.tick(p, w, onPeer, vehicle)
   Net.syncStart(core, now, function()
     try(W.fab4.reset, W.fab4)
     try(W.peer4.reset, W.peer4)
+    try(W.watch5.reset,W.watch5)
     W.weatherReset()
+    for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
+    held={}
     core.build:reset()
     enemies:reset(mobs.host)
     W.chests:reset(mobs.host)
@@ -2676,8 +2842,11 @@ function W.tick(p, w, onPeer, vehicle)
       hooks.next,hooks.attempts=now+8,(hooks.attempts or 0)+1
       support()
     end
-    try(enemies.tick, enemies, now, world, pawn, handler, mobs)
+    -- Claims are timestamped inside receive() above. The frame start can
+    -- predate the newest report, making valid same-frame deaths look future.
+    try(enemies.tick, enemies, os.clock(), world, pawn, handler, mobs)
   end
+  try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C")
   try(W.extras, now)
   if not core.connected and next(helms) then
     for _, e in pairs(helms) do

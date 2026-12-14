@@ -319,7 +319,7 @@ function View:scan(world,pawn,primary,now)
   if report then self.nextLog = now+20 end
   local ok,s,why = pcall(collect,self,world,pawn,primary,report,now)
   self.births,self.gone,self.birthCount,self.unkeyed={},{},0,false
-  if ok and s then return s end
+  if ok and s then self.origin=s.origin;return s end
   self.history=nil
   if not ok then
     self.handlers,self.cacheWorld = nil,nil
@@ -336,7 +336,7 @@ end
 
 -- This method is called on the game thread only, after processing this
 -- frame's moves/removals. No references into a particle array survive SpawnParticle.
-local function spawn(self,target)
+local function spawn(self,target,permit)
   if target.kind~=NIGHT or self.birthCount~=0 or not self.wid or not self.pawnId then return nil,"context" end
   local gi=FindFirstOf("VoyageGameInstance")
   if not address(gi) or gi:GetCurrentState():ToString()~="Playing" then return nil,"state" end
@@ -347,7 +347,8 @@ local function spawn(self,target)
   local origin=position(pc.Pawn:K2_GetActorLocation())
   if not origin then return nil,"origin" end
   local function d(p) return (p.x-target.x)^2+(p.y-target.y)^2+(p.z-target.z)^2 end
-  if d(origin)<300^2 or d(origin)>3200^2 then return nil,"range" end
+  local tight=permit and permit.bound
+  if d(origin)<(tight and 135 or 300)^2 or d(origin)>3200^2 then return nil,"range" end
   local h,hid=nil,nil
   for _,candidate in pairs(FindAllOf("VoyageSwarmHandler") or {})do
     local id=safe(current,candidate,self.wid)
@@ -382,7 +383,12 @@ local function spawn(self,target)
     local p=sample(h,i)
     if not p or active[p.pk] then return nil,"incomplete" end
     active[p.pk]=true
-    if p.kind==NIGHT and d(p)<=190^2 then return nil,"nearby" end
+    if p.kind==NIGHT and d(p)<=190^2 then
+      local slot=tostring(hid).."/"..tostring(p.pk)
+      if not tight or not permit.bound[slot] or not self:sameLife(slot,permit.bound[slot]) then
+        return nil,"nearby"
+      end
+    end
   end
   if n~=count(h.ActiveParticles) or current(h,self.wid)~=hid then return nil,"changed" end
   -- From this point onward any failure is indeterminate. Never call again
@@ -400,8 +406,8 @@ local function spawn(self,target)
   end)
   return {slot=slot,tid=tid,initial=initial==true}
 end
-function View:spawnNight(target)
-  local ok,r,why=pcall(spawn,self,target)
+function View:spawnNight(target,permit)
+  local ok,r,why=pcall(spawn,self,target,permit)
   if not ok then return nil,"uncertain" end
   return r,why
 end
@@ -442,10 +448,30 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step)
   if not l then return false end
   local dx,dy,dz = x-l.x,y-l.y,z-l.z
   local dist = math.sqrt(dx*dx+dy*dy+dz*dz)
-  local gain = (stamp and step) and 1/math.max(.2,math.min(.33,step)) or 6
-  local scale = dist > MAX_SPEED/gain and MAX_SPEED/dist or gain
   local v = p.Velocity
   if not position(v) then return false end
+  -- Only a particle created by this guest for a verified host birth can
+  -- receive a small direct correction. During contact the game owns motion
+  -- and collision. Never jump an enemy into the local player's capsule.
+  local o=self.origin
+  -- Once the same stamped Night has diverged at a quay, an under-water
+  -- copy can remain below the ledge. Correct height as well as speed
+  -- in small steps only when both endpoints are well outside combat.
+  -- Keep the normal gain for ordinary motion. Applying a stronger gain to
+  -- small errors makes a fast-moving target oscillate near a ramp.
+  local far = stamp and dist>115 and o and (l.x-o.x)^2+(l.y-o.y)^2+(l.z-o.z)^2>650^2
+      and (x-o.x)^2+(y-o.y)^2+(z-o.z)^2>650^2
+  if stamp and kind==NIGHT and step and step>.02 and step<.4 and o
+     and dist>18 and ((dist<570 and math.abs(dz)<200) or (far and dist<710 and math.abs(dz)<620))
+     and (l.x-o.x)^2+(l.y-o.y)^2+(l.z-o.z)^2>255^2
+     and (x-o.x)^2+(y-o.y)^2+(z-o.z)^2>225^2 then
+    local f=math.min(far and .76 or .52,math.min(70,step*(far and 660 or 480))/dist)
+    local at=p.Location
+    at.X,at.Y,at.Z=l.x+dx*f,l.y+dy*f,l.z+dz*f
+    dx,dy,dz,dist=dx*(1-f),dy*(1-f),dz*(1-f),dist*(1-f)
+  end
+  local gain = (stamp and step) and 1/math.max(.14,math.min(.28,step)) or 6
+  local scale = dist > MAX_SPEED/gain and MAX_SPEED/dist or gain
   v.X,v.Y,v.Z = dx*scale,dy*scale,dz*scale
   return true
 end

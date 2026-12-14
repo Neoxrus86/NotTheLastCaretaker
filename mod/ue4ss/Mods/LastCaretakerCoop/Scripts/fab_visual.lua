@@ -24,8 +24,17 @@ end
 local function live(a,wid)
   if not valid(a) or a:GetClass():GetFName():ToString()~=CLASS then return false end
   local full=a:GetFullName()
-  return not full:find("Default__",1,true) and not full:find("_GEN_VARIABLE",1,true)
-    and not a:IsActorBeingDestroyed() and a:GetWorld():GetAddress()==wid
+  if full:find("Default__",1,true) or full:find("_GEN_VARIABLE",1,true)
+     or a:IsActorBeingDestroyed() then return false end
+  if a:GetWorld():GetAddress()==wid then return true end
+  -- The barge owns a streamed TestBoat level. Its actor can return that
+  -- level's outer world even while its registered component is ticking
+  -- in VoyageWorld2. Accept only that live, exact owner/component pair.
+  if not a:GetFName():ToString():match("^BP_Boat_[%w_]-LevelInstanceBP_Module_Fabricator_C_?%d*$") then return false end
+  local c=a.VoyageFabricator
+  return valid(c) and c:GetOwner():GetAddress()==a:GetAddress()
+     and c:GetClass():GetFName():ToString()=="VoyageFabricatorComponent"
+     and valid(c:GetWorld()) and c:GetWorld():GetAddress()==wid
 end
 local function goodKey(key)
   return type(key)=="string" and #key<=400 and key:match("^[%w_/%-%.:]+$")~=nil

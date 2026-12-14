@@ -2,8 +2,8 @@
 -- World synchronization core. No Unreal calls here: everything goes through `api`, so it can be tested outside the game.
 -- Messages (fields separated by TAB):
 --   D id label                       item destroyed / picked up
---   N id class x y z p y r items     item dropped (items = path=n;path=n)
---   M id x y z p y r frame held [release|snapshot]   item moved by hand or physics
+--   N id class x y z p y r items [host slot ID on replay]
+--   M id x y z p y r frame held [release|snapshot] [L|V]   item moved by hand or physics
 --   S key value                      state of a light / module / door / switch
 --   V door 0..1                      door position while it is dragged
 --   L lever value rest               lever position      O lever 0|1   the button really fired
@@ -13,6 +13,7 @@
 --   R socket                         cable removed       T socket x,y,z;...  cable shape
 --   Q                                ask for the current situation
 local Cargo = require("cargo")
+local Restore = require("restore_ids")
 local C = {}
 C.__index = C
 local BURST, DESTROY_DELAY, SPAWN_DELAY, QUIET, LEVER_SPEED = 25, 0.5, 0.4, 1.5, 3.0
@@ -125,8 +126,8 @@ function C:itemEnd(pid, reason, label)
   self.endQ[pid] = { t = self.api.now() + DESTROY_DELAY, label = label or "" }
 end
 
-function C:sendSpawn(n, r)
-  self:send("N", n, r.class, r.x, r.y, r.z, r.p, r.w, r.r, r.items)
+function C:sendSpawn(n, r, source)
+  self:send("N", n, r.class, r.x, r.y, r.z, r.p, r.w, r.r, r.items, source)
 end
 
 function C:flushItems(now)
@@ -157,7 +158,8 @@ function C:flushItems(now)
 
         if tries < 10 then self.newQ[pid] = now + SPAWN_DELAY else self.api.log("new item cannot be described " .. pid) end
       end
-      if rec then
+      if rec and not (self.api.privateDrop and self.held~=pid and not self.cargo.touched[pid]
+          and self.api.privateDrop(h,rec,now)) then
         local n = self.tag .. pid
         self.l2n[pid] = n
         self.n2l[n] = pid
@@ -188,6 +190,10 @@ function C:twin(n, r)
 end
 function C:trySpawn(n, r)
   if self.tomb[n] or self.n2l[n] or self.uncertainSpawn[n] then return true end
+  if r.source then
+    local handled=Restore.item(self,n,r)
+    if handled~=nil then return handled end
+  end
   if self:twin(n, r) then return true end
   if r.at and self.api.now() < r.at and next(self.newQ) then return false end
   if not self.cargo:prepare(self, n, r, self.api.now()) then return false end
@@ -221,9 +227,10 @@ function C:moves(now)
   for p, t in pairs(self.trail) do
     local it = self.items[p] or self.movers[p]
     if now > t or not it then
-      self.trail[p] = nil
+      self.trail[p], self.cargo.follow[p] = nil,nil
       self.cargo.sent[p], self.cargo.localUntil[p], self.cargo.anchor[p] = nil, nil, nil
-    elseif not self.newQ[p] and (self.l2n[p] or self:trusted(p)) then
+    elseif not self.newQ[p] and (self.l2n[p] or self:trusted(p))
+       and (not self.cargo.follow[p] or now>=self.cargo.follow[p].at) then
       local r = self.api.pose(it)
       if r then self.cargo:transmit(self, p, r, now) end
     end
@@ -633,7 +640,10 @@ function C:snapshot()
   for k in pairs(self.modOwn) do self:sendMod(k) end
   for n, pid in pairs(self.spawned) do
     local r = self.items[pid] and self.api.describe(self.items[pid])
-    if r then self:sendSpawn(n, r) end
+    if r then
+      local source=self.tag=="H" and Restore.runtime(pid) and pid or nil
+      self:sendSpawn(n, r, source)
+    end
   end
   self.cargo:snapshot(self)
 end
@@ -786,6 +796,21 @@ function C:receive(line)
     for p, n in (f[10] or ""):gmatch("([^=;]+)=(%d+)") do
       if path(p) and #r.items < 64 then r.items[#r.items + 1] = { path = p, n = math.min(math.tointeger(tonumber(n)) or 1, 9999) } end
     end
+    if self.api.cargoAllowed then
+      if #f==11 and Restore.source(self.tag,id,f[11]) then r.source=f[11]
+      elseif #f~=10 then return end
+      if #id>22 or not id:match("^[HC]%-?%d+$") or
+          (self.tag=="H" and id:sub(1,1)~="C") or not self.api.cargoAllowed(r) then return end
+      local parts={}
+      for i,v in ipairs(r.items) do parts[i]=v.path.."="..v.n end
+      if table.concat(parts,";")~=f[10] then return end
+      local pending=self.remoteQ[id]
+      if pending and (pending.class~=r.class or (pending.source and pending.source~=r.source)) then return end
+      if not pending then
+        local n=0
+        for _ in pairs(self.remoteQ) do n=n+1;if n>=384 then return end end
+      end
+    end
     if #r.items > 0 then
       r.at = self.api.now() + 0.6
       self.remoteQ[id] = r
@@ -818,9 +843,12 @@ function C:receive(line)
     end
   elseif t == "M" then
     local r = pose(f, 3)
-    if not r then return end
+    if not r or #f>12 or (f[10]~="0" and f[10]~="1") then return end
+    if math.max(math.abs(r.p),math.abs(r.r),math.abs(r.w))>360
+       or math.max(math.abs(r.x),math.abs(r.y))>1e8 or math.abs(r.z)>1e7 then return end
+    if f[11] and f[11]~="" and f[11]~="release" and f[11]~="snapshot" then return end
     if f[9] and f[9] ~= "" then r.f = f[9] end
-    r.held = f[10] ~= "0"
+    r.held, r.binding = f[10] == "1", f[12]
     self.cargo:receive(self, id, r, f[11])
   end
 end
@@ -845,9 +873,30 @@ function C:tick()
   self:tickMods(now)
   if now >= self.nextSpawnTry then
     self.nextSpawnTry = now + (next(self.newQ) and 0.2 or 1)
-    for n, r in pairs(self.remoteQ) do
-      if self:trySpawn(n, r) then self.remoteQ[n] = nil end
+    local nextDue=now+1
+    local work={}
+    for n,r in pairs(self.remoteQ) do
+      if (r.due or 0)<=now and (self.api.canSpawn(r) or self.cargo.waiting[n]) then
+        work[#work+1]={n=n,r=r}
+      elseif r.due and r.due>now then nextDue=math.min(nextDue,r.due) end
     end
+    if #work>12 then
+      table.sort(work,function(a,b)
+        local x,y=a.r.due or 0,b.r.due or 0
+        if x==y then return a.n<b.n end
+        return x<y
+      end)
+      nextDue=math.min(nextDue,now+.12)
+    end
+    for j=1,math.min(12,#work) do
+      local n,r=work[j].n,work[j].r
+      if self:trySpawn(n,r) then self.remoteQ[n]=nil
+      else
+        r.due=now+(next(self.newQ) and .2 or .6)
+        nextDue=math.min(nextDue,r.due)
+      end
+    end
+    self.nextSpawnTry=math.min(self.nextSpawnTry,nextDue)
   end
   self.cargo:retry(self, now)
 end
