@@ -77,18 +77,28 @@ function B:begin(key,a)
     if not c.connected or not a or self.guest[key] or count(self.guest)>=CAP then return end
     self.guest[key]={actor=a,room=arena(self.room()),current=self.room,expires=c.api.now()+LIFETIME}
   end
+  if c.connected and a and self.b.landing and keyParts(key)=="BP_Inventory_PlayerBox_Small_C"
+      and not c.modOwn[key] and not self.attempted[key] and not self.confirmed[key] and not self.sent[key] then
+    local born=c.api.now()
+    self.placing[key]={actor=a,expires=born+2,unseen=self.guest[key] and born+16}
+  end
   c:modNew(key)
   return true
 end
 local function stop(self,key)
   local p=self.guest[key]
+  self.placing[key]=nil
   if p then p.failed=true end
   self.guest[key],self.c.modNewQ[key],self.sent[key],self.describing[key]=nil,nil,nil,nil
 end
 local function ready(self,key,p,now)
   local c=self.c
   local room=arena(self.room())
-  if now>=p.expires or p.failed or c.movers[key]~=p.actor or c.modTomb[key] or c.modEndQ[key]
+  -- Build may run just before the next chest poll. Check the exact handle
+  -- that witnessed the initial empty read before touching or proposing it.
+  local stale=p.box and (not rawequal(p.box.creating,p) or not rawequal(p.box.h,p.handle)
+      or not rawequal(p.handle.a,p.actor) or not rawequal(p.handle.inv,p.inv))
+  if now>=p.expires or p.failed or stale or not rawequal(c.movers[key],p.actor) or c.modTomb[key] or c.modEndQ[key]
      or (c.transportRole and c.transportRole~="C") or p.room and room and p.room~=room then
     stop(self,key)
     self:note("guest proposal stopped "..key)
@@ -122,11 +132,32 @@ function B:publish(key,again)
     if not checked or not same then stop(self,key);return false end
   end
   if not a or not side or c.modTomb[key] or c.modEndQ[key] then return false end
+  local ticket=self.placing[key]
+  self.placing[key]=nil
+  if ticket and not rawequal(a,ticket.actor) then stop(self,key);return false end
+  if ticket and not again and c.connected and side==c.tag
+      and not self.sent[key] and not c.modOwn[key] and not self.attempted[key] and not self.confirmed[key]
+      and c.api.now()<ticket.expires then
+    ticket.unseen=nil
+    local ok,wait=pcall(self.b.landing,a,key,ticket,c.api.now())
+    if ok and wait then
+      self.placing[key]=ticket
+      c.modNewQ[key]=c.api.now()+.19
+      return false,true
+    end
+  end
+  -- An attachment can succeed even if the engine call raised an error.
+  -- Describe the observed parent after the attempt in every case.
   local r=c.api.modDescribe(a)
+  if ticket and (not rawequal(c.movers[key],a) or c.modTomb[key] or c.modEndQ[key]
+      or r and r.source and r.source~=id) then stop(self,key);return false end
   if not r then
     local n=(self.describing[key] or 0)+1
     self.describing[key]=n
-    if n<8 then c.modNewQ[key]=c.api.now()+0.4 end
+    if n<8 then
+      c.modNewQ[key]=c.api.now()+0.4
+      if ticket then self.placing[key]={actor=a,expires=0} end
+    end
     return false
   end
   if not B.allowed(r.class,name) or job and r.source~=id then
@@ -259,6 +290,7 @@ function B:tick(now)
   local c=self.c
   if not c.connected or now<(self.nextTick or 0) then return end
   self.nextTick=now+0.1
+  for k,t in pairs(self.placing) do if now>=t.expires and not c.modNewQ[k] then self.placing[k]=nil end end
   for key,p in pairs(self.guest) do
     if not c.modNewQ[key] and not self.sent[key] then stop(self,key)
     else ready(self,key,p,now) end
@@ -303,13 +335,23 @@ function B:tick(now)
 end
 function B:reset()
   self.inbox,self.nextTick={},0
+  -- Never carry a contact or retry an attachment across a connection.
+  -- If a guest was interrupted *before* its very first sample, allow a
+  -- new pair of measurements within the original absolute deadline.
+  for k,t in pairs(self.placing) do
+    local p=self.guest[k]
+    if self.c.modNewQ[k] then
+      t.contact=nil
+      t.expires=t.unseen and p and p.room and rawequal(p.actor,t.actor) and t.unseen or 0
+    else self.placing[k]=nil end
+  end
   -- Never assign an unknown original generation from a later connection.
   for key,p in pairs(self.guest) do if not p.room then stop(self,key) end end
   -- Preserve issued keys, tombstones and unacknowledged results for this world.
   for _,s in pairs(self.sent) do s.at=self.c.api.now()+1 end
 end
 function B.attach(c,b,room)
-  local self=setmetatable({c=c,b=b,room=room,guest={},inbox={},sent={},attempted={},confirmed={},describing={},
+  local self=setmetatable({c=c,b=b,room=room,placing={},guest={},inbox={},sent={},attempted={},confirmed={},describing={},
                             baseReceive=c.receive},B)
   c.sendMod=function(_,key) return self:publish(key,false) end
   c.build=self

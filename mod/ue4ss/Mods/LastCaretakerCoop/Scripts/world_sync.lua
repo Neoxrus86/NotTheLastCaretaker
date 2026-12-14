@@ -2047,6 +2047,57 @@ local function speedOf(a)
   end
   return math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
 end
+-- Read only a verified box on the active barge. Keep the local component
+-- only between this sample and the immediate same-thread velocity update.
+function W.deckBoxSample(key,a,cls,boat)
+  if not ok(a) or dying(a) or held[a:GetAddress()] or not ok(pawn)
+      or not core.build.b.matches(a,key,cls,true) then return end
+  local body=a:K2_GetRootComponent()
+  local reg=byAddr[a:GetAddress()]
+  local vessel=boatPose(boat)
+  local parent=a:GetAttachParentActor()
+  local fixed=ok(parent)
+  if not reg or reg.mover~=key or reg.box~=key or not vessel or not ok(body)
+      or body:GetOwner():GetAddress()~=a:GetAddress() then return end
+  local link=body:GetAttachParent()
+  if fixed then
+    if core.tag~="H" or parent:GetAddress()~=vessel.a:GetAddress() or not ok(link)
+        or link:GetAddress()~=vessel.a:K2_GetRootComponent():GetAddress()
+        or link:GetFName():ToString()~="VehicleMesh" then return end
+  elseif ok(link) then return end
+  local b=velOf(vessel.a)
+  -- A native weld can turn off simulation on the child component.
+  local v=fixed and b or velOf(a)
+  if not v or not b or (v.X-b.X)^2+(v.Y-b.Y)^2>55^2 or math.abs(v.Z-b.Z)>75 then return end
+  local loc,p=a:K2_GetActorLocation(),pawn:K2_GetActorLocation()
+  local d=(loc.X-p.X)^2+(loc.Y-p.Y)^2+(loc.Z-p.Z)^2
+  if d<125^2 or d>2200^2 then return end
+  local x,y,z,yaw=Boats.toDeck(vessel,loc.X,loc.Y,loc.Z,Rot.w(a:K2_GetActorRotation()))
+  return {x=x,y=y,z=z,yaw=(yaw+180)%360-180,fixed=fixed,angle=math.rad(vessel.w),body=body,vx=v.X-b.X,vy=v.Y-b.Y}
+end
+function W.deckBoxFollow(k,a,l,x,y,yaw)
+  if core.held==k or not Net.connected or Net.role~="C" or not ok(a) or not ok(l.body)
+      or ok(a:GetAttachParentActor()) or ok(l.body:GetAttachParent()) or not l.body:IsSimulatingPhysics(none())
+      or l.body:GetOwner():GetAddress()~=a:GetAddress() then return end
+  local u,v=math.cos(l.angle),math.sin(l.angle)
+  if x~=0 or y~=0 then
+    local dx,dy=x*u-y*v-l.vx,x*v+y*u-l.vy
+    local scale=math.min(1,34/math.max(1,math.sqrt(dx*dx+dy*dy)))
+    l.body:SetPhysicsLinearVelocity({X=dx*scale,Y=dy*scale,Z=0},true,none())
+  end
+  local active=x~=0 or y~=0
+  if yaw and yaw~=0 then
+    local success,turned=pcall(function()
+      local w=l.body:GetPhysicsAngularVelocityInDegrees(none())
+      if math.abs(w.Z)>=85 then return end
+      local delta=math.max(-44,math.min(44,yaw-w.Z))
+      l.body:SetPhysicsAngularVelocityInDegrees({X=0,Y=0,Z=delta},true,none())
+      return true
+    end)
+    active=active or success and turned
+  end
+  return active
+end
 local function knocks(now)
   if not core.connected then return end
   local host = Net.role == "H"
@@ -2078,10 +2129,12 @@ local function knocks(now)
   for _, e in ipairs(nearList) do
     local key, a = e[1], e[2]
     try(function()
+      -- The one-second proximity cache may outlive a streamed actor.
+      if not rawequal(core.items[key],a) and not rawequal(core.movers[key],a) then return end
       if not ok(a) or dying(a) or core.trail[key] or (rt[key] and now - rt[key] < 2) then return end
       if ok(a:GetAttachParentActor()) or onBoard(a) then return end
       local sp = speedOf(a)
-      if sp < 25 then return end
+      if sp < 25 or sp<68 and W.deckBoxes6:steering(key,now) then return end
       local l = a:K2_GetActorLocation()
       local mine = sp >= 40 and (l.X - p.X) ^ 2 + (l.Y - p.Y) ^ 2 + (l.Z - p.Z) ^ 2 < 600 * 600
 
@@ -2470,7 +2523,7 @@ end
 function W.buildInit()
   local b=require("build_view").new({
     world=function() return world end, subsystem=function() return subsystem end,
-    boat=W.boatPose, core=core, log=log, path=path, id=idOf, static=onBoard,
+    boat=W.boatPose, core=core, log=log, path=path, id=idOf, static=onBoard, deckSample=W.deckBoxSample,
     stacked=function(a,pid)return W.printer6 and W.printer6:canLiftStack(a,pid,os.clock())end,
     kind=kindOf, asset=asset, rotate=Rot.make, register=register,
     key=function(a) return modKey[a:GetAddress()] end,
@@ -2912,6 +2965,7 @@ function W.tick(p, w, onPeer, vehicle)
       else mobs:lootWindow(p) end
     end},W.origin6 and W.origin6.v or SwarmView.new(log))
     W.chests=require("chests").new(xa)
+    W.deckBoxes6=require("deck_boxes").new(core,W.chests,W.deckBoxSample,W.deckBoxFollow)
     W.inputs6=require("fabricator_inputs").new(W.chests,function(addr)
       local r=byAddr[addr]
       if r and not r.boat then return r.box end
@@ -2960,6 +3014,7 @@ function W.tick(p, w, onPeer, vehicle)
     core.build:reset()
     enemies:reset(mobs.host)
     W.chests:reset(mobs.host)
+    W.deckBoxes6:reset()
     W.profile6:link()
     W.quests:reset()
     if W.onPeerGone then try(W.onPeerGone) end
@@ -2969,6 +3024,7 @@ function W.tick(p, w, onPeer, vehicle)
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
     if l:sub(1,3)=="p6\t" then try(W.profile6.receive,W.profile6,l,Net.role,os.clock())
+    elseif l:sub(1,3)=="d6\t" then try(W.deckBoxes6.receive,W.deckBoxes6,l,os.clock())
     elseif l:sub(1,3)=="v6\t" then try(W.sharkHP.receive,W.sharkHP,l,os.clock())
     elseif l:sub(1,3)=="f6\t" then try(W.printer6.receive,W.printer6,l,now)
     elseif t == "P\t" or t == "E\t" then
@@ -3073,6 +3129,7 @@ function W.tick(p, w, onPeer, vehicle)
   if core.connected then
     try(W.inputs6.tick,W.inputs6,now,world,pawn,W.fab4.actors)
     try(W.chests.tick,W.chests,now)
+    if Net.connected then try(W.deckBoxes6.tick,W.deckBoxes6,os.clock()) end
     try(W.profile6.tick,W.profile6,os.clock(),Net.role,W.chests)
     try(W.quests.tick,W.quests,now,W.controller)
     try(boxes.tick, boxes, now)

@@ -122,7 +122,7 @@ function C:add(k,h,proposal)
   b.h,b.at,b.query,b.supply=h,self.api.now()+1,0,nil
   self.parked[k],self.boxes[k]=nil,b
   if proposal and not self.host and k:match("^newC%-?%d+:BP_Inventory_PlayerBox[%w_]*_C$") then
-    b.creating,proposal.waitEmpty,proposal.handle,proposal.inv=proposal,true,h,h.inv
+    b.creating,proposal.waitEmpty,proposal.handle,proposal.inv,proposal.box=proposal,true,h,h.inv,b
     if b.base or b.initial or b.pending or b.pair or b.blocked or b.reloaded~=nil then
       proposal.failed=true
     end

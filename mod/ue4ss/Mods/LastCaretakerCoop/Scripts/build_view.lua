@@ -1,5 +1,5 @@
 -- UE4SS adapter for finished modules. Work on the game thread only.
--- Do not queue recipes, consume materials, clone inventories or edit source actors.
+-- Do not queue recipes, consume materials or clone inventories.
 local Protocol = require("build_sync")
 local Runtime = require("runtime_actor")
 local Saved = require("restore_ids")
@@ -95,6 +95,62 @@ function M.new(o)
     end
     return false
   end
+  -- A just-built small box may weld itself a second after publication.
+  -- Observe its real landing twice before advertising a mount. Do not
+  -- change existing modules, hand releases or remote replicas.
+  function b.landing(a,key,ticket,now)
+    local c,frame=o.core,"BP_Boat_Barge_C"
+    if not o.deckSample or not live(a,o.world()) or o.static(a) or not supported(o,a)
+        or className(a)~="BP_Inventory_PlayerBox_Small_C" or o.key(a)~=key
+        or key~="new"..c.tag..o.id(a)..":"..className(a)
+        or c.held==key or c.cargo.touched[key] or c.cargo.localUntil[key]
+        or c.remoteT and c.remoteT[key] then return end
+    local p=o.deckSample(key,a,"BP_Inventory_PlayerBox_Small_C",frame)
+    if not p or p.fixed or not (math.abs(p.x)<650 and math.abs(p.y)<520
+        and math.abs(p.z-112.35)<.57 and p.vx^2+p.vy^2<30^2) then
+      -- The first 500 ms can still include the initial bounce. This
+      -- observation only defers the offer, it never counts as contact.
+      if ticket.contact or now+.42>=ticket.expires or (ticket.bounces or 0)>=3
+          or valid(a:GetAttachParentActor()) then return end
+      local r=c.api.pose(a)
+      if r and r.binding=="L" and r.f==frame and math.abs(tonumber(r.x))<650
+          and math.abs(tonumber(r.y))<520 and math.abs(tonumber(r.z)-112.35)<18 then
+        ticket.bounces=(ticket.bounces or 0)+1
+        return true
+      end
+      return
+    end
+    local boat,mesh=vessel(o,frame,true)
+    local sub,body=o.subsystem(),a:K2_GetRootComponent()
+    if not boat or not valid(body) or not valid(sub) or addr(sub:GetWorld())~=addr(o.world())
+        or not Runtime.registered(sub,a,a:GetClass()) or addr(body)~=addr(p.body)
+        or valid(a:GetAttachParentActor()) or valid(body:GetAttachParent())
+        or not body:IsSimulatingPhysics(FName("None")) or not a:GetActorEnableCollision() then return end
+    local parts=body.AttachChildren
+    if not parts or #parts>24 then return end
+    for i=1,#parts do
+      local part=convert(parts[i])
+      if not valid(part) or addr(part:GetOwner())~=addr(a) then return end
+    end
+    local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
+    if not valid(k) then return end
+    local r=k:InverseTransformRotation(mesh:K2_GetComponentToWorld(),a:K2_GetActorRotation())
+    if not (math.abs(r.Pitch)<2 and math.abs(r.Roll)<2) then return end
+    local prev=ticket.contact
+    if not prev then
+      ticket.contact={t=now,x=p.x,y=p.y,z=p.z,w=p.yaw,mesh=addr(mesh),body=addr(body)}
+      return true
+    end
+    local dt=now-prev.t
+    if not (dt>=.13 and dt<=.55 and prev.mesh==addr(mesh) and prev.body==addr(body)
+        and math.abs(p.z-prev.z)<.23 and math.abs((p.yaw-prev.w+180)%360-180)<8
+        and (p.x-prev.x)^2+(p.y-prev.y)^2<(28*dt)^2) then return end
+    local reported=sub:AttachActor(a,mesh,false)
+    if parentIs(a,boat,mesh) then
+      if not c.cargo.localUntil[key] and not c.cargo.touched[key] then c.trail[key]=nil end
+      o.log("deck6 first landing confirmed native="..tostring(reported==true))
+    end
+  end
   function b.describe(a)
     if not live(a,o.world()) or not supported(o,a) or o.static(a) then return end
     local r=o.core.api.pose(a)
@@ -106,7 +162,7 @@ function M.new(o)
       local boat,mesh=vessel(o,r.f,true)
       if not boat or not parentIs(a,boat,mesh) then return end
       r.mount="V"
-    elseif r.f and not vessel(o,r.f,false) then return end
+    elseif valid(a:K2_GetRootComponent():GetAttachParent()) or r.f and not vessel(o,r.f,false) then return end
     r.source=o.id(a)
     return r
   end
