@@ -804,10 +804,17 @@ function api.pose(a)
   return (try(function()
     if not ok(a) then return end
     local r = pose(a)
-    local t = deckKey and boatPose(deckKey)
+    -- A throw may arrive on a moving deck while the thrower is still on shore.
+    -- Prefer an actual attachment; for the barge use item-local coordinates.
+    local up = a:GetAttachParentActor()
+    local reg = ok(up) and byAddr[up:GetAddress()]
+    local key = reg and reg.boat
+    local t = boatPose(key or "BP_Boat_Barge_C")
     if t then
       local x, y, z, yaw = Boats.toDeck(t, tonumber(r.x), tonumber(r.y), tonumber(r.z), tonumber(r.w))
-      r.x, r.y, r.z, r.w, r.f = string.format("%.2f", x), string.format("%.2f", y), string.format("%.2f", z), string.format("%.2f", yaw), deckKey
+      if key or core.cargo.inBarge(x, y, z) then
+        r.x, r.y, r.z, r.w, r.f = string.format("%.2f", x), string.format("%.2f", y), string.format("%.2f", z), string.format("%.2f", yaw), key or "BP_Boat_Barge_C"
+      end
     end
     return r
   end))
@@ -1727,89 +1734,8 @@ function ma.npcDestroy(a)
   try(function() if ok(a) and not dying(a) then a:K2_DestroyActor() end end)
 end
 
-local weather, weatherTry, timeNext, timeLog = nil, 0, 0, 0
-local function weatherSys()
-  if ok(weather) then return weather end
-  local now = os.clock()
-  if now < weatherTry then return end
-  weatherTry = now + 5
-  weather = FindFirstOf("VoyageWeatherSubsystem")
-  if ok(weather) then return weather end
-  weather = nil
-end
-local function readTime()
-  local ws = weatherSys()
-  if not ws then return end
-  local t = ws.CurrentWorldState.Time
-  return t.TimeOfDay, t.Sunset
-end
-local CLIMATE = { "MaxTemp", "MinTemp", "Temperature", "Precipitation", "Thunder", "CloudCoverage", "FogDensity" }
-local WIND = { "Direction", "SpeedInKm" }
-local WAVES = { "NumWaves", "Seed", "Randomness", "MinWavelength", "MaxWavelength", "WavelengthFalloff", "MinAmplitude", "MaxAmplitude",
-  "AmplitudeFalloff", "DirectionAngularSpreadDeg", "SmallWaveSteepness", "LargeWaveSteepness", "SteepnessFalloff" }
-local weatherLog = 0
-local function readWeather()
-  local ws = weatherSys()
-  if not ws then return end
-  local st, out = ws.CurrentWorldState, {}
-  for _, n in ipairs(CLIMATE) do out[#out + 1] = string.format("%.4f", st.Climate[n]) end
-  for _, n in ipairs(WIND) do out[#out + 1] = string.format("%.3f", st.Wind[n]) end
-  for _, n in ipairs(WAVES) do out[#out + 1] = string.format("%.4f", st.Waves[n]) end
-  return table.concat(out, ",")
-end
-local function fillWeather(st, v)
-  local i = 0
-  for _, n in ipairs(CLIMATE) do i = i + 1; st.Climate[n] = v[i] end
-  for _, n in ipairs(WIND) do i = i + 1; st.Wind[n] = v[i] end
-  for _, n in ipairs(WAVES) do
-    i = i + 1
-    if n == "NumWaves" or n == "Seed" then st.Waves[n] = math.floor(v[i] + 0.5) else st.Waves[n] = v[i] end
-  end
-end
-local function writeWeather(v)
-  local ws = weatherSys()
-  if not ws then return end
-  local before = ws.CurrentWorldState.Climate.Precipitation
-  fillWeather(ws.CurrentWorldState, v)
-  pcall(function()
-    local c, w = ws.CurrentClimate, ws.CurrentWind
-    for i, n in ipairs(CLIMATE) do c[n] = v[i] end
-    for i, n in ipairs(WIND) do w[n] = v[#CLIMATE + i] end
-  end)
-  local ls = FindFirstOf("VoyageLevelScriptActor")
-  if ok(ls) then
-    local good, err = pcall(function()
-      local st = ls:GetWorldState()
-      fillWeather(st, v)
-      st.Time.TimeOfDay = ws.CurrentWorldState.Time.TimeOfDay
-      ls:SetWorldState(st, 1.0)
-    end)
-    if not good and weatherLog < 3 then log("weather: SetWorldState failed: " .. tostring(err)) end
-  end
-  if weatherLog < 8 then
-    weatherLog = weatherLog + 1
-    log(string.format("weather from the host: rain %.2f -> %.2f, thunder %.2f, clouds %.2f, waves %.0f-%.0f",
-      before, ws.CurrentWorldState.Climate.Precipitation, v[5], v[6], v[13], v[14]))
-  end
-end
-local function writeTime(v)
-  local ws = weatherSys()
-  if not ws then return end
-  local before = ws.CurrentWorldState.Time.TimeOfDay
-  ws.CurrentWorldState.Time.TimeOfDay = v
-  local ls = FindFirstOf("VoyageLevelScriptActor")
-  if ok(ls) then
-    local st = ls:GetWorldState()
-    if st and st.Time then
-      st.Time.TimeOfDay = v
-      ls:SetWorldState(st, 0.0)
-    end
-  end
-  if timeLog < 6 then
-    timeLog = timeLog + 1
-    log(string.format("time of day from the host: %.3f -> %.3f (now %.3f)", before, v, ws.CurrentWorldState.Time.TimeOfDay))
-  end
-end
+local skySync = require("weather_sync").new(log)
+function W.weatherReset() skySync:reset() end
 
 local floaters, floatNext, floatScan, floatLog = {}, 0, 0, false
 local function scanFloaters()
@@ -1915,11 +1841,7 @@ function W.extras(now)
   try(knocks, now)
   local host = Net.role == "H"
 
-  if host and core.connected and now >= timeNext then
-    timeNext = now + 2
-    local v, sunset = readTime()
-    if v then W.send("h\t" .. string.format("%.4f", v) .. "\t" .. string.format("%.3f", sunset or 0) .. "\t" .. (readWeather() or "")) end
-  end
+  try(skySync.tick, skySync, now, world, Net.role, core.connected, W.send)
 
   if now >= floatScan then
     floatScan = now + 10
@@ -1963,7 +1885,6 @@ function W.broken(a)
 end
 
 local fabEcho, fabLog = false, 0
-local weatherAt, weatherLast = nil, nil
 local function fabKey(a)
   local n = path(a)
   if n:find("_UAID_", 1, true) then return n end
@@ -1999,31 +1920,7 @@ function W.extraReceive(k, f)
     return
   end
   if k == "h" then
-    if Net.role == "H" then return end
-    local v, sunset = tonumber(f[1]), tonumber(f[2])
-    if not v or v ~= v or v < -1 or v > 100000 then return end
-    local mine = readTime()
-    if not mine then return end
-    local span = (sunset and sunset > 1.5) and 24 or 1
-    local d = math.abs(mine - v)
-    if d > span / 2 then d = span - d end
-    if d > span * 0.003 then writeTime(v) end
-    local wv = {}
-    for x in (f[3] or ""):gmatch("[^,]+") do
-      local n = tonumber(x)
-      if not n or n ~= n or math.abs(n) > 1e7 then return end
-      wv[#wv + 1] = n
-    end
-    if #wv == 22 then
-      local mineW = readWeather()
-      if mineW ~= f[3] then
-        local now = os.clock()
-        if not weatherAt or now - weatherAt > 4 or weatherLast ~= f[3] then
-          weatherAt, weatherLast = now, f[3]
-          writeWeather(wv)
-        end
-      end
-    end
+    skySync:receive(f, Net.role)
   elseif k == "f" then
     if Net.role == "H" then return end
     local fl = floatByKey[f[1] or ""]
@@ -2052,13 +1949,14 @@ function api.canSpawn(r) return ok(pawn) and dist(r.x, r.y, r.z) < SPAWN_RADIUS 
 function api.spawn(r)
   return try(function()
     local cls = asset(r.class)
-    if not cls then log("class not found " .. r.class); return end
+    if not cls then return nil, "assets-pending" end
     local list = {}
     for _, it in ipairs(r.items) do
       local o = asset(it.path)
       if o then list[#list + 1] = { o, it.n } end
     end
-    if #list == 0 then log("item data not found"); return end
+    -- Retries are safe only BEFORE the first SpawnActor call.
+    if #list == 0 or #list ~= #r.items then return nil, "assets-pending" end
     local a = world:SpawnActor(cls, { X = r.x, Y = r.y, Z = r.z }, Rot.make(r.p, r.w, r.r))
     if not ok(a) then log("spawn failed"); return end
     local inv = a.InternalInventory
@@ -2127,9 +2025,10 @@ local function harden(h)
 end
 local function moveHeld(now)
   for addr, h in pairs(held) do
+    local reg = byAddr[addr]
     if not ok(h.a) or dying(h.a) then
       held[addr] = nil
-    elseif now - h.t > 0.5 then
+    elseif now - h.t > 0.5 or (core.held and reg and (reg.pid == core.held or reg.mover == core.held)) then
       held[addr] = nil
       harden(h)
     else
@@ -2138,7 +2037,7 @@ local function moveHeld(now)
         local on = t.deck and boatPose(t.f)
         if on then
           local x, y, z, yaw = Boats.toWorld(on, t.deck[1], t.deck[2], t.deck[3], t.deck[4])
-          t = { x = x, y = y, z = z, p = t.p, w = yaw, r = t.r, held = t.held }
+          t = { x = x, y = y, z = z, p = t.p, w = yaw, r = t.r, held = t.held, released = t.released }
         end
         local dx, dy, dz = t.x - l.X, t.y - l.Y, t.z - l.Z
         local d2 = dx * dx + dy * dy + dz * dz
@@ -2156,7 +2055,13 @@ local function moveHeld(now)
         end
 
         if t.held then h.rest = nil
-        elseif d2 < 64 or (h.rest and d2 < 1600) then
+        elseif d2 < 64 or (h.rest and d2 < (t.released and 144 or 1600)) then
+          -- Restore collisions before the next physics step with the velocity
+          -- of the moving deck, not the last correction towards it.
+          if t.released and on and h.soft and h.c and ok(h.c) and h.c:IsSimulatingPhysics(none()) then
+            local bv = on.a:K2_GetRootComponent():GetPhysicsLinearVelocity(none())
+            h.c:SetPhysicsLinearVelocity({ X = bv.X, Y = bv.Y, Z = bv.Z }, false, none())
+          end
           h.rest = true
           harden(h)
           return
@@ -2177,12 +2082,12 @@ local function moveHeld(now)
         if phys and not done then
 
           local function v(d) return math.max(-1500, math.min(1500, d * 10)) end
-          local bx, by = 0, 0
+          local bx, by, bz = 0, 0, 0
           if on then
             local bv = on.a:K2_GetRootComponent():GetPhysicsLinearVelocity(none())
-            bx, by = bv.X, bv.Y
+            bx, by, bz = bv.X, bv.Y, bv.Z
           end
-          h.c:SetPhysicsLinearVelocity({ X = bx + v(dx), Y = by + v(dy), Z = v(dz) }, false, none())
+          h.c:SetPhysicsLinearVelocity({ X = bx + v(dx), Y = by + v(dy), Z = bz + v(dz) }, false, none())
           h.c:SetPhysicsAngularVelocityInDegrees(ZERO, false, none())
           h.a:K2_SetActorRotation(Rot.make(angle(Rot.p(r), t.p), angle(Rot.w(r), t.w), angle(Rot.r(r), t.r)), true)
         end
@@ -2222,18 +2127,59 @@ function api.modSpawn(key, r)
   end)
 end
 
+-- Only retry registration for an existing item that was independently
+-- recorded by the initial persistent ID scan. Never invent a new network ID
+-- or guess that two adjacent pieces of the same material are the same one.
+local function retryGrab(a, addr)
+  local k = kindOf(a)
+  if not k.item then return end
+  local pid = pidOf(a, true)
+  if not pid or not core.seen[pid] or not core:trusted(pid) or core.newQ[pid]
+    or core.endQ[pid] or core.tomb[core:net(pid)] or core.remoteQ[core:net(pid)] then return end
+  local prev = core.items[pid]
+  if ok(prev) and prev:GetAddress() ~= addr then return end
+  register(a, false)
+  return byAddr[addr]
+end
+local function skipped(a, reason)
+  local now = os.clock()
+  if core.connected and now >= (core.grabLogAt or 0) then
+    core.grabLogAt = now + 3
+    log("cargo: grab " .. reason .. " " .. a:GetClass():GetFName():ToString())
+  end
+end
 function api.grabbed()
   return try(function()
     local c = pawn:GetGrabbedObject()
     if not ok(c) then return end
     local a = c:GetOwner()
-    if not ok(a) then return end
-    local reg = byAddr[a:GetAddress()]
-    if reg and reg.pid then return reg.pid, a end
-
-    if reg and reg.mover and c:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and c:IsSimulatingPhysics(none()) then return reg.mover, a end
+    if not ok(a) or dying(a) then return end
+    local addr = a:GetAddress()
+    local reg = byAddr[addr]
+    if not reg and core.connected and os.clock() >= (core.grabRetryAt or 0) then
+      core.grabRetryAt = os.clock() + 0.3
+      reg = retryGrab(a, addr)
+    end
+    local pid = reg and (reg.pid or reg.mover)
+    if not pid then skipped(a, "unregistered"); return end
+    local tracked = reg.pid and core.items[pid] or core.movers[pid]
+    if not ok(tracked) or tracked:GetAddress() ~= addr then skipped(a, "conflicting ID"); return end
+    if reg.pid then
+      if not core.newQ[pid] and not core.l2n[pid] and not core:trusted(pid) then skipped(a, "unmapped ID") end
+      return pid, a
+    end
+    if c:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) then
+      if c:IsSimulatingPhysics(none()) then return pid, a end
+      -- Some loose storage modules suspend physics during an actual grab.
+      -- Keep mounted modules and unrelated non-physical structures excluded.
+      if a:GetClass():GetFName():ToString():match("^BP_SUModule_")
+        and not ok(a:GetAttachParentActor()) and not onBoard(a)
+        and not core.modTomb[pid] and not core.modEndQ[pid] then return pid, a end
+    end
+    skipped(a, "not movable")
   end)
 end
+
 
 function W.reset() modKey = {}; known, still, unknownSock, capacity = {}, {}, {}, {}; inHand, cableClass, shapeLog = nil, nil, 0 end
 local function reset()
@@ -2244,7 +2190,8 @@ local function reset()
   mobs, boxes, boats, power, handler, swarmLog = nil, nil, nil, nil, nil, false
   deckKey, baseCache, driving, helms = nil, {}, nil, {}
   lamps, lampLog = 0, 0
-  floaters, floatByKey, floatLog, weather, timeLog = {}, {}, false, nil, 0
+  floaters, floatByKey, floatLog = {}, {}, false
+  W.weatherReset()
   nearList, burstWatch, handlerCount = {}, nil, -1
   Tag.forget()
   Gear.drop()
@@ -2425,7 +2372,9 @@ function W.tick(p, w, onPeer, vehicle)
   for _, e in ipairs(queue) do keep[#keep + 1] = e end
   queue = keep
 
-  Net.receive(function(l)
+  -- A peer may already have sent Q while this world was loading.
+  Net.syncStart(core, now, W.weatherReset)
+  if Net.connected then Net.receive(function(l)
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
     if t == "P\t" or t == "E\t" then onPeer(k, l:sub(3))
@@ -2446,17 +2395,24 @@ function W.tick(p, w, onPeer, vehicle)
       table.insert(f, 1, k)
       try(mobs.receive, mobs, f)
     else
-      if t == "Q\t" then
-        Gear.forget()
-        boxes:snapshot()
-        boats:wake()
-        power:resend()
+      if t == "Q\t" or t == "q\t" then
+        Net.syncLine(core, l, function()
+          Gear.forget()
+          boats:wake()
+          power:resend()
+          -- Only the host may replay saved world state on reconnect.
+          -- Ordinary guest changes still travel via their normal events.
+          if core.tag == "H" then
+            boxes:snapshot()
+            core:snapshot()
+          end
+        end)
+        return
       end
       if W.onOther and W.onOther(l) then return end
       try(core.receive, core, l)
     end
-  end)
-  core:setConnected(Net.connected)
+  end) end
   core:tick()
   if core.held and core.movers[core.held] then
     local hr = byAddr[core.movers[core.held]:GetAddress()]

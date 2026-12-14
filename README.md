@@ -1,3 +1,11 @@
+> **Experimental fork · Архив тестовых сборок**
+
+> Two players, matching builds only. Use a backup of the world. Updates in the original launcher replace these scripts.
+
+> Инструкции прошлых выпусков в [архиве](docs/sync/archive) приведены для истории. Они относятся к старым ZIP-файлам. Сохраняйте копии игры и мода перед испытаниями.
+
+> The following introduction and videos describe [the original project](https://github.com/MrSkelee/NotTheLastCaretaker).
+
 # Not the Last Caretaker
 
 *You're not the last anymore.* Co-op mod for **The Last Caretaker**: play it with a friend. **Unofficial · 2 players · beta**
@@ -9,7 +17,7 @@
 ## Install (both players)
 
 1. Install **[UE4SS for The Last Caretaker](https://www.nexusmods.com/thelastcaretaker/mods/4)**.
-2. Download **[NotTheLastCaretaker.zip](../../releases/latest)**.
+2. Download **[NotTheLastCaretaker.zip](https://github.com/MrSkelee/NotTheLastCaretaker/releases/latest)**.
 3. Extract it into `<game folder>/Voyage/Binaries/Win64`.
 
 ## Play

@@ -3,7 +3,7 @@
 -- Messages (fields separated by TAB):
 --   D id label                       item destroyed / picked up
 --   N id class x y z p y r items     item dropped (items = path=n;path=n)
---   M id x y z p y r                 item moved by hand
+--   M id x y z p y r frame held [release|snapshot]   item moved by hand or physics
 --   S key value                      state of a light / module / door / switch
 --   V door 0..1                      door position while it is dragged
 --   L lever value rest               lever position      O lever 0|1   the button really fired
@@ -12,15 +12,16 @@
 --   i / b                            containers / boats: see boxes.lua and boats.lua
 --   R socket                         cable removed       T socket x,y,z;...  cable shape
 --   Q                                ask for the current situation
+local Cargo = require("cargo")
 local C = {}
 C.__index = C
 local BURST, DESTROY_DELAY, SPAWN_DELAY, QUIET, LEVER_SPEED = 25, 0.5, 0.4, 1.5, 3.0
 
 function C.new(api, tag)
   return setmetatable({
-    api = api, tag = tag, connected = false,
+    api = api, tag = tag, connected = false, cargo = Cargo.new(),
     items = {}, l2n = {}, n2l = {}, tomb = {}, spawned = {}, quietDestroy = {},
-    endQ = {}, newQ = {}, remoteQ = {}, states = {}, order = {}, idx = 0, shared = {},
+    endQ = {}, newQ = {}, remoteQ = {}, uncertainSpawn = {}, states = {}, order = {}, idx = 0, shared = {},
     nextSpawnTry = 0, lastMove = 0, trail = {},
     doors = {}, posShared = {}, posT = {}, plats = {}, platShared = {}, movers = {}, seen = {}, modNewQ = {}, modEndQ = {}, modOwn = {}, modTomb = {}, modRemote = {}, modQuiet = {}, recent = {}, deferred = {}, levers = {}, levShared = {}, active = {}, nextShape = 0, baseline = {}, hand = nil, remoteHand = nil, handTry = 0, hasCable = {}, newTries = {}, socks = {}, sockOrder = {}, sockIdx = 0, links = {}, linkTry = {}, nextLink = 0, applied = {}
   }, C)
@@ -115,6 +116,7 @@ function C:itemBegin(pid, h, isNew)
 end
 
 function C:itemEnd(pid, reason, label)
+  self.cargo:forget(self, pid)
   self.items[pid] = nil
   if reason ~= 0 then self.newQ[pid] = nil; return end
   if self.quietDestroy[pid] then self.quietDestroy[pid] = nil; return end
@@ -185,11 +187,23 @@ function C:twin(n, r)
   return false
 end
 function C:trySpawn(n, r)
+  if self.tomb[n] or self.n2l[n] or self.uncertainSpawn[n] then return true end
   if self:twin(n, r) then return true end
   if r.at and self.api.now() < r.at and next(self.newQ) then return false end
+  if not self.cargo:prepare(self, n, r, self.api.now()) then return false end
   if not self.api.canSpawn(r) then return false end
+  -- Once creation starts a nil result may mean the actor already exists.
+  -- Do not create a second copy on a later snapshot in the same world.
+  self.uncertainSpawn[n] = true
   local pid, h = self.api.spawn(r)
+  if not pid and h == "assets-pending" then
+    self.uncertainSpawn[n] = nil
+    r.tries = (r.tries or 0) + 1
+    if r.tries < 6 then return false end
+    self.api.log("cargo: missing assets for " .. n)
+  end
   if not pid then return true end
+  self.uncertainSpawn[n] = nil
   self.l2n[pid] = n
   self.n2l[n] = pid
   self.items[pid] = h
@@ -203,20 +217,21 @@ function C:moves(now)
   self.lastMove = now
   local pid, h = self.api.grabbed()
   self.held = pid
-  if pid and h then self.trail[pid] = now + (self.movers[pid] and 5 or 2) end
+  if pid and h then self.cargo:grab(self, pid, now) end
   for p, t in pairs(self.trail) do
     local it = self.items[p] or self.movers[p]
     if now > t or not it then
       self.trail[p] = nil
+      self.cargo.sent[p], self.cargo.localUntil[p], self.cargo.anchor[p] = nil, nil, nil
     elseif not self.newQ[p] and (self.l2n[p] or self:trusted(p)) then
       local r = self.api.pose(it)
-      if r then self:send("M", self:net(p), r.x, r.y, r.z, r.p, r.w, r.r, r.f or "", self.held == p and "1" or "0") end
+      if r then self.cargo:transmit(self, p, r, now) end
     end
   end
 end
 
 function C:moverAdd(key, h) self.movers[key] = h end
-function C:moverRemove(key) self.movers[key] = nil end
+function C:moverRemove(key) self.cargo:forget(self, key); self.movers[key] = nil end
 
 function C:modNew(key) self.modNewQ[key] = self.api.now() + 0.5 end
 function C:modEnd(key, reason)
@@ -601,10 +616,10 @@ function C:doLinks(now)
   end
 end
 
-function C:setConnected(on)
+function C:setConnected(on, token)
   if on == self.connected then return end
   self.connected = on
-  if on then self:send("Q", self.tag) end
+  if on then self:send("Q", self.tag, token) end
 end
 function C:snapshot()
   for n, l in pairs(self.tomb) do self:send("D", n, l == true and "" or l) end
@@ -620,6 +635,7 @@ function C:snapshot()
     local r = self.items[pid] and self.api.describe(self.items[pid])
     if r then self:sendSpawn(n, r) end
   end
+  self.cargo:snapshot(self)
 end
 
 local function split(l)
@@ -656,6 +672,8 @@ function C:receive(line)
       end
     end
     self.tomb[id] = label
+    self.cargo:forget(self, pid)
+    self.cargo:drop(id)
     self.spawned[id] = nil
     self.remoteQ[id] = nil
     self.newQ[pid] = nil
@@ -763,7 +781,7 @@ function C:receive(line)
     end
   elseif t == "N" then
     local r = pose(f, 4)
-    if not r or not path(f[3]) or self.n2l[id] or self.tomb[id] then return end
+    if not r or not path(f[3]) or self.n2l[id] or self.tomb[id] or self.uncertainSpawn[id] then return end
     r.class, r.items = f[3], {}
     for p, n in (f[10] or ""):gmatch("([^=;]+)=(%d+)") do
       if path(p) and #r.items < 64 then r.items[#r.items + 1] = { path = p, n = math.min(math.tointeger(tonumber(n)) or 1, 9999) } end
@@ -788,6 +806,7 @@ function C:receive(line)
   elseif t == "x" then
     if #id > 400 then return end
     self.modTomb[id] = true
+    self.cargo:forget(self, id)
     self.modRemote[id] = nil
     self.modNewQ[id] = nil
     self.modOwn[id] = nil
@@ -800,25 +819,9 @@ function C:receive(line)
   elseif t == "M" then
     local r = pose(f, 3)
     if not r then return end
-    if f[9] and f[9] ~= "" then
-      r.f = f[9]
-      r = self.api.world and self.api.world(r)
-      if not r then return end
-    end
+    if f[9] and f[9] ~= "" then r.f = f[9] end
     r.held = f[10] ~= "0"
-    local q = self.remoteQ[id]
-    if q then
-      q.x, q.y, q.z = r.x, r.y, r.z
-      return
-    end
-    local pid = self:loc(id)
-    local it = self.items[pid] or self.movers[pid]
-    if it and not (self.trail[pid] and self.held == pid) and (self.n2l[id] or self:trusted(id)) then
-      self.trail[pid] = nil
-      self.remoteT = self.remoteT or {}
-      self.remoteT[pid] = self.api.now()
-      self.api.move(it, r)
-    end
+    self.cargo:receive(self, id, r, f[11])
   end
 end
 
@@ -846,6 +849,7 @@ function C:tick()
       if self:trySpawn(n, r) then self.remoteQ[n] = nil end
     end
   end
+  self.cargo:retry(self, now)
 end
 
 return C

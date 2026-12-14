@@ -17,7 +17,7 @@ function M.update(now)
   local raw = slurp("coop_session.txt") or ""
   local id, role, st = raw:match("^(%d+) ([HC]) ([01])")
   if not id then return end
-  if id ~= sid then
+  if id ~= sid or not fin or not fout then
     if fout then fout:close() end
     if fin then fin:close() end
     sid, buf = id, ""
@@ -26,7 +26,7 @@ function M.update(now)
   end
   M.role = role
   M.peer = raw:match("^[^\r\n]*\r?\n([^\r\n]+)")
-  M.connected = st == "1"
+  M.connected = st == "1" and fin ~= nil and fout ~= nil
 end
 
 function M.discard()
@@ -52,5 +52,78 @@ function M.receive(cb)
   end
   buf = buf:sub(pos)
 end
+
+-- A freshly loaded game discards pre-world traffic. Its peer's first Q can
+-- therefore be gone even on a perfect TCP connection. Acknowledge the snapshot
+-- after serialising it, and repeat unanswered requests without replaying
+-- already accepted snapshots. Both clients use the same Lua fingerprint.
+local serial = 0
+local function request(c, now)
+  serial = serial + 1
+  local token = tostring(os.time()) .. "-" .. tostring(serial)
+  c.wantSnapshot, c.syncRetry = token, { at = now + 3, count = 0 }
+  if c.connected then c:send("Q", c.tag, token) else c:setConnected(true, token) end
+end
+function M.syncStart(c, now, onChange)
+  local changed = c.transportId ~= sid or c.transportRole ~= M.role
+  if changed or c.connected ~= M.connected then
+    if not M.connected then M.discard() end
+    c.transportId, c.transportRole = sid, M.role
+    c:setConnected(false)
+    c.remoteQ, c.modRemote = {}, {}
+    c.wantSnapshot, c.sentSnapshot, c.syncRetry = nil, nil, nil
+    if c.cargo then c.cargo:offline() end
+    if onChange then onChange() end
+    if M.connected then request(c, now) end
+  end
+  local r = c.syncRetry
+  if r and c.wantSnapshot and now >= r.at then
+    if r.count < 6 then
+      r.count, r.at = r.count + 1, now + math.min(12, 3 * (r.count + 2))
+      c:send("Q", c.tag, c.wantSnapshot)
+    else
+      c.syncRetry = nil
+      c.api.log("snapshot: no reply yet")
+    end
+  end
+end
+
+function M.syncLine(c, line, snapshot)
+  local kind = line:sub(1,2)
+  if kind ~= "Q\t" and kind ~= "q\t" then return false end
+  if not c.connected or #line > 64 then return true end
+  if kind == "q\t" then
+    local ack = line:sub(3)
+    if c.wantSnapshot and c.wantSnapshot == ack then
+      c.wantSnapshot, c.syncRetry = nil, nil
+      c.api.log("snapshot: peer responded")
+    end
+    return true
+  end
+  local role, token = line:match("^Q\t([HC])\t(%d+%-%d+)$")
+  if not role then role = line:match("^Q\t([HC])$") end
+  if not role or role == c.tag then return true end
+  if not token or c.sentSnapshot ~= token then
+    local previous = c.sentSnapshot
+    local good, err = pcall(snapshot)
+    if not good then
+      c.api.log("snapshot failed: " .. tostring(err))
+      return true
+    end
+    c.sentSnapshot = token
+    if c.tag == "H" then c.api.log("snapshot: sent to peer")
+    elseif token and not c.syncRetry and (previous or c.wantSnapshot) then
+      -- The host may finish loading after our bounded retries, or reload a
+      -- world without reconnecting the bridge. Request its current state.
+      if c.wantSnapshot then
+        c.syncRetry = { at = c.api.now() + 3, count = 0 }
+        c:send("Q", c.tag, c.wantSnapshot)
+      else request(c, c.api.now()) end
+    end
+  end
+  if token then c:send("q", token) end
+  return true
+end
+
 
 return M
