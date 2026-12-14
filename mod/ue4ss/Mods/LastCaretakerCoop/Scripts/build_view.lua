@@ -2,6 +2,7 @@
 -- Do not queue recipes, consume materials or clone inventories.
 local Protocol = require("build_sync")
 local Runtime = require("runtime_actor")
+local Rot = require("rot")
 local Saved = require("restore_ids")
 local M = {}
 local function valid(a) return a and a:IsValid() end
@@ -59,6 +60,17 @@ local function parentIs(a,boat,mesh)
   local root=a:K2_GetRootComponent()
   return valid(root) and addr(a:GetAttachParentActor())==addr(boat)
      and addr(root:GetAttachParent())==addr(mesh)
+end
+-- Boat heave, pitch and roll are local to each game. Neither subtracting
+-- headings nor copying world pitch/roll preserves a mounted box's tilt.
+local function deckAngles(a,mesh)
+  local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
+  if not valid(k) then return end
+  local v=k:InverseTransformRotation(mesh:K2_GetComponentToWorld(),a:K2_GetActorRotation())
+  local p,w,r=Rot.p(v),Rot.w(v),Rot.r(v)
+  if math.abs(p)<=360 and math.abs(w)<=360 and math.abs(r)<=360 then
+    return {p=string.format("%.2f",p),w=string.format("%.2f",w),r=string.format("%.2f",r)}
+  end
 end
 local function supported(o,a)
   local c=className(a)
@@ -162,6 +174,10 @@ function M.new(o)
       local boat,mesh=vessel(o,r.f,true)
       if not boat or not parentIs(a,boat,mesh) then return end
       r.mount="V"
+      if r.f=="BP_Boat_Barge_C" and className(a)=="BP_Inventory_PlayerBox_Small_C" then
+        local ok,q=pcall(deckAngles,a,mesh)
+        if ok then r.deckAngles=q end
+      end
     elseif valid(a:K2_GetRootComponent():GetAttachParent()) or r.f and not vessel(o,r.f,false) then return end
     r.source=o.id(a)
     return r
@@ -294,6 +310,13 @@ function M.new(o)
       if live(a,o.world()) and className(a)==r.name and d2(a,r)<35^2 then return nil,"conflict" end
     end
     ticket.cls=cls
+    if r.deckAngles then
+      local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
+      if not valid(k) or not valid(ticket.mesh) then return end
+      local q=r.deckAngles
+      local v=k:TransformRotation(ticket.mesh:K2_GetComponentToWorld(),Rot.make(q.p,q.w,q.r))
+      r.p,r.w,r.r=Rot.p(v),Rot.w(v),Rot.r(v)
+    end
     ticket.runtime=Runtime.prepare(o.world(),cls,r,o.rotate)
     if not ticket.runtime then return end
     return ticket

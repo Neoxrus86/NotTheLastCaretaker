@@ -1,5 +1,6 @@
 -- Sync Test 4. Synchronise finished module actors, never recipes, queues or costs.
 -- u key class x y z pitch yaw roll boat [mount] [host-native-id | w<host arena>]
+-- R is a direct V mount with all three angles in VehicleMesh space.
 -- x key            native destruction of a tracked module, never a stream-out
 -- g A key          registered under this exact key (idempotent)
 local B = {}
@@ -54,6 +55,11 @@ function B.parse(line,role)
   if not side or (role=="H" and side~="C") or not B.allowed(f[3],name) then return end
   local frame,mount,source=f[10],f[11] or "",f[12] or ""
   if frame~="" and (#frame>100 or not frame:match("^BP_Boat_[%w_]+_C$")) then return end
+  local relative=mount=="R"
+  if relative then
+    if name~="BP_Inventory_PlayerBox_Small_C" or frame~="BP_Boat_Barge_C" then return end
+    mount="V"
+  end
   if mount~="" and not (mount=="V" and frame~="") then return end
   local room
   if source~="" and role=="H" then
@@ -66,6 +72,7 @@ function B.parse(line,role)
     p=numeric(f[7],360), w=numeric(f[8],360), r=numeric(f[9],360),
     f=frame~="" and frame or nil, mount=mount, source=source, name=name,room=room}
   if not (r.x and r.y and r.z and r.p and r.w and r.r) then return end
+  if relative then r.deckAngles={p=r.p,w=r.w,r=r.r} end
   return f[2],r
 end
 -- Keep the exact native result. An unrelated world or a replacement actor
@@ -167,7 +174,9 @@ function B:publish(key,again)
   self.describing[key]=nil
   if not c.connected then return c.tag=="H" end
   if job and not ready(self,key,job,c.api.now()) then return false end
-  local msg=table.concat({"u",key,r.class,r.x,r.y,r.z,r.p,r.w,r.r,r.f or "",r.mount or "",
+  local q=r.deckAngles or r
+  local mount=r.deckAngles and "R" or r.mount or ""
+  local msg=table.concat({"u",key,r.class,r.x,r.y,r.z,q.p,q.w,q.r,r.f or "",mount,
                            c.tag=="H" and r.source or job and "w"..job.room or ""},"\t")
   if not B.parse(msg,c.tag=="H" and "C" or "H") then return false end
   local now=c.api.now()
@@ -177,7 +186,7 @@ function B:publish(key,again)
     self.sent[key]={at=now+math.min(n*1.5,8),n=n}
   end
   c:send(msg)
-  if n==1 then self:note("sent "..name.." frame="..(r.f or "world").." mount="..(r.mount or "")) end
+  if n==1 then self:note("sent "..name.." frame="..(r.f or "world").." mount="..mount) end
   return true
 end
 function B:ack(key,a)
@@ -270,6 +279,7 @@ function B:process(key,offer,now)
   if not c.api.canSpawn(world) then return end
   -- Resolve the current boat transform again every time a retry is considered.
   world.class,world.name,world.mount,world.source,world.f=r.class,r.name,r.mount,r.source,r.f
+  world.deckAngles=r.deckAngles
   local ready,reason=self.b.prepare(key,world)
   if not ready then
     if reason=="conflict" or reason=="unsupported" then
