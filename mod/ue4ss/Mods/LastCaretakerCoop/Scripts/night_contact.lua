@@ -56,8 +56,8 @@ function C.hurt(w,e,ctx,victim,amount,source)
  local now=e.a.now()
  local at=copy(a:K2_GetActorLocation())
  local list,location={},{}
- for remote,link in pairs(e.links) do
-  if link.stamp and link.stamp==e.stamped[remote] and link.slot:sub(1,#prefix)==prefix
+ local function consider(remote,link)
+  if link and link.stamp and (link.shadow or link.stamp==e.stamped[remote]) and link.slot:sub(1,#prefix)==prefix
     and now-link.at<.35 and close(at,link.prev,205) and e.v:sameLife(link.slot,link.stamp) then
    local k=tonumber(link.slot:sub(#prefix+1))
    if k and k>=0 and k<#source.Particles then
@@ -67,6 +67,12 @@ function C.hurt(w,e,ctx,victim,amount,source)
       if close(at,p,140) and attracted(a,k) then list[remote],location[remote]=link.stamp,p end
     end
    end
+  end
+ end
+ for remote,link in pairs(e.links) do consider(remote,link) end
+ if e.history then
+  for remote,r in pairs(e.history.ids) do
+   if not e.links[remote] then consider(remote,e.history:shadow(e,r,now)) end
   end
  end
  if next(list) then

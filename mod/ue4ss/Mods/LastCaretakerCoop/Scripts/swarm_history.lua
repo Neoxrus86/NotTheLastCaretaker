@@ -76,8 +76,19 @@ function J:observe(obs,now,online)
       remove(self,r)
     else
       r.at=now
+      if not self.host then r.prev={x=p.x,y=p.y,z=p.z,kind=p.kind} end
     end
   end
+end
+-- Read-only substitute while the host stream is late. Only an uninterrupted,
+-- previously mature pair can supply a contact ticket. This is never used to
+-- drive, remove, rebind, or synthesize a damage event.
+function J:shadow(e,r,now,afterCall)
+  if self.host or not self.peer or not r or r.epoch~=e.epoch or r.firm~=e.epoch
+      or not r.prev or not recent(now,r.at,.32) or not recent(now,r.live,4.2)
+      or e.links[r.id] or e.reserved[r.slot]~=r.life or self.ids[r.id]~=r
+      or not e.v:sameLife(r.slot,r.life,afterCall) then return end
+  return {slot=r.slot,stamp=r.life,life=r.life,prev=r.prev,at=r.at,shadow=true}
 end
 function J:offline(e,now,world,pawn,primary)
   if not self:observing(now) or now<self.nextOffline then return end
@@ -116,6 +127,7 @@ function J:resolve(e,obs,now,bind,retire)
     local live=wire and wire.p.kind==NIGHT and not wire.ended and recent(now,wire.t,.45)
     if link and link.stamp==r.life and live then
       r.live=now
+      if link.count and link.count>=4 then r.firm=r.epoch end
     elseif not link and p and p.life==r.life and e.reserved[slot]==r.life
         and e.v:sameLife(slot,r.life) and not e.dead[slot] and not e.removing[id] then
       if live then

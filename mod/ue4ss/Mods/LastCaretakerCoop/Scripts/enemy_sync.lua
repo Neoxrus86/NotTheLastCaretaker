@@ -84,6 +84,7 @@ function E:reset(host)
   self.calls=self.calls or {}
   self.contacts,self.mate,self.fastUntil,self.contactKills,self.origin={},nil,0,0,nil
   self.drops=nil
+  self.heldTouch={}
   self.motion,self.driven,self.lastMotionScan={},0,nil
   self.play,self.playAt,self.frameMoves,self.frameCount,self.frameCost=nil,nil,0,0,0
   self.readyAt,self.atB,self.postKill,self.confirmed=nil,nil,{},0
@@ -135,7 +136,7 @@ function E:death(slot,evidence)
     end
   end
   local now=self.a.now()
-  local id
+  local id,shadow
   if self.host then
     local a=self.localIds[slot]
     if a and a.life and evidence~="counter" and self.v.sameLife and not self.v:sameLife(slot,a.life,self.dead[slot]~=nil) then sound=false end
@@ -150,6 +151,11 @@ function E:death(slot,evidence)
       end
     end
   end
+  if not id and not self.host and self.history and evidence=="event" then
+    local r=self.history.slots[slot]
+    shadow=self.history:shadow(self,r,now,true)
+    if shadow then id=r.id end
+  end
   if self.v.lost then self.v:lost(slot) end
   if not self.host then
     for key,link in pairs(self.pending) do
@@ -158,18 +164,27 @@ function E:death(slot,evidence)
   end
   local impact
   if id and sound and evidence=="event" and not self.host and self.a.contact then
-    local hit,where=self.a.contact(self,id,self.links[id],now)
+    local hit,where=self.a.contact(self,id,shadow or self.links[id],now)
     if hit then
       evidence="touch"
       if pos(where) then impact=point(where);impact.kind=NIGHT end
     end
   end
+  if shadow and evidence~="touch" then return end
+  local trusted
+  if id and self.history and not self.host and sound and impact and evidence=="touch" then
+    local h=self.history.slots[slot]
+    local link=shadow or self.links[id]
+    if h and h.id==id and h.epoch==self.epoch and h.firm==self.epoch and link and h.life==link.stamp
+        and self.reserved[slot]==h.life and now>=h.at and now-h.at<.32 and now>=h.live and now-h.live<4.2
+        and self.v:sameLife(slot,h.life,true) and dist(impact,link.prev)<165^2 then trusted=h.birth end
+  end
   if id and sound and (not self.dead[slot] or evidence=="player" or evidence=="touch") then
     if self.a.localLoot and not self.dead[slot] then
-      local last=self.host and self.localIds[slot].p or self.links[id].prev
+      local last=self.host and self.localIds[slot].p or (shadow or self.links[id]).prev
       if last and last.kind==NIGHT then self.a.localLoot(last,now) end
     end
-    self.dead[slot]={id=id,at=now,impact=impact,evidence=evidence or "event",hit=self.damage[slot] and now-self.damage[slot]<0.6}
+    self.dead[slot]={id=id,at=now,impact=impact,proof=trusted,evidence=evidence or "event",hit=self.damage[slot] and now-self.damage[slot]<0.6}
   end
 end
 function E:emit(op,a,v)
@@ -808,6 +823,40 @@ function E:resolve(now,obs)
     end
   end)
 end
+-- A verified contact can occur while the TCP stream pauses or in the
+-- first three scans after it returns. Hold only the consumed native ticket.
+-- Two fresh frames, the same stationary guest and an absent, unrecycled
+-- local slot are required. T still goes through normal host adjudication.
+local function hold(self,k,d,now,obs)
+  if not d.proof or not d.impact or d.evidence~="touch" or self.heldTouch[d.id]
+      or not enabled(self) or self.spawnFault or not obs.clean or obs.groups~=1 or obs.unknown~=0
+      or obs.members[k] or not obs.origin or now<d.at or now-d.at>.32
+      or dist(obs.origin,d.impact)>=155^2 or size(self.heldTouch)>=12 then return end
+  self.heldTouch[d.id]={at=d.at,p=d.impact,from=point(obs.origin),slot=k,start=self.seq,birth=d.proof}
+  self.a.log("enemy6 holding verified contact id="..d.id)
+  return true
+end
+local function deliver(self,now,obs)
+  for id,d in pairs(self.heldTouch) do
+    local r=self.remote[id]
+    local cancel=not obs.clean or obs.groups~=1 or obs.unknown~=0 or not enabled(self)
+        or now<d.at or now-d.at>4.2 or self.spawnFault or not obs.origin or dist(d.from,obs.origin)>=95^2
+        or obs.members[d.slot] or self.links[id] or self.removing[id] or self.retired[id]
+        or r and (r.ended or r.p.kind~=NIGHT)
+    if not cancel and self.mate and dist(self.mate,obs.origin)>360^2 and dist(self.mate,d.p)>265^2
+        and self.stats and self.stats.groups==1 and self.stats.unknown==0
+        and r and r.previous and r.seq>d.start+1 and self.seq-r.seq<=1 and now>=r.t and now-r.t<.27
+        and dist(r.p,r.previous)<155^2 and dist(r.p,obs.origin)<185^2 and dist(r.p,d.p)<185^2 then
+      self.heldTouch[id]=nil
+      self:emit("T",{id=id,p=d.p})
+      self.a.send("j","R",self.epoch,self.seq,id,d.birth,"reported")
+      self.a.log("enemy6 submitted held contact id="..id)
+    elseif cancel then
+      self.heldTouch[id]=nil
+      self.a.log("enemy6 dropped held contact id="..id)
+    end
+  end
+end
 function E:follow(now,obs,rows)
   local budget
   if self.a.playback and obs.clean and self.v.frameOrigin and self.mate and flag(self.a.shared) then
@@ -875,15 +924,17 @@ function E:follow(now,obs,rows)
       end
       self.a.log("enemy3 guest native death id="..d.id.." type="..r.p.kind.." via="..d.evidence)
     end
+    local held=not reported and not (r and r.ended) and hold(self,k,d,now,obs)
     -- Even if a just retired slot is already reused by the same template,
     -- never forward an old host removal to the new occupant.
     if link and link.slot==k then
       self.links[d.id],self.pending[d.id]=nil,nil
-      if link.stamp then status(self,d.id,reported and "reported" or "lost","local death via="..d.evidence) end
+      if link.stamp and not held then status(self,d.id,reported and "reported" or "lost","local death via="..d.evidence) end
       if r then r.notified=true end
     end
   end
   self.dead={}
+  deliver(self,now,obs)
   local localMap,taken,choices,back,nextP={},{},{},{},{}
   for i=1,math.min(#rows,LIMIT+32) do local r=rows[i];localMap[r.slot]=r.p end
   for id,a in pairs(self.links) do
@@ -1108,7 +1159,7 @@ function E:tick(now,world,pawn,primary,mobs)
   self.lastMotionScan=now
   local obs,err=self.v:scan(world,pawn,primary,now,self.host and self.a.motion)
   if not obs or not pos(obs.origin) then
-    self.play,self.playAt=nil,nil
+    self.play,self.playAt,self.heldTouch=nil,nil,{}
     if self.history then self.history:observe(nil,now,true) end
     self.links,self.pending,self.localIds,self.dead,self.claims={},{},{},{},{}
     if self.waiting then
