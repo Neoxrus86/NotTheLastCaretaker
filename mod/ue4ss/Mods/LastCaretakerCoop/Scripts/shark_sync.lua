@@ -15,6 +15,7 @@ local function owner(a,key,wid)
   local id=c.PersistentUniqueIdRuntime
   return type(id)=="number" and id~=0 and string.format("%d:",id)..CLS==key
 end
+S.owner=owner
 local function root(a,key,wid,bone)
   if not owner(a,key,wid) or not a:IsAlive() then return end
   local r=a.RootComponent

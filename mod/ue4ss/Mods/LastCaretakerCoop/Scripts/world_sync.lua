@@ -1688,6 +1688,19 @@ local function damage(a, amount)
   local ctl = pawn:GetController()
   return gs:ApplyDamage(a, amount, ok(ctl) and ctl or nil, pawn, dt)
 end
+-- Use the existing guest avatar as the causer. Crediting the host's
+-- player controller here would change aggro and local progression.
+function ma.sharkDamage(a,amount)
+  local av=avatar()
+  if not av or not ok(world) or not ok(av:GetWorld()) or av:GetWorld():GetAddress()~=world:GetAddress()
+      or not ok(a) or dying(a) or not a:IsAlive() or a.bCanBeDamaged~=true then return end
+  local gs,dt=StaticFindObject(STATICS),StaticFindObject("/Script/Engine.DamageType")
+  if not ok(gs) or not ok(dt) then return end
+  gs:ApplyDamage(a,amount,nil,av,dt)
+  return true
+end
+W.sharkHP=require("shark_health").new(ma.send,log,ma.sharkDamage)
+ma.vital=W.sharkHP.applies
 function ma.eggHealth(a)
   return (try(function() if ok(a) then return a.EggSackInfo.Health end end))
 end
@@ -1835,6 +1848,7 @@ function ma.npcMove(a,x,y,z,yaw,tag,key,shark)
   try(function()
     if Net.role~="C" or not ok(a) or not ok(pawn) or dying(a) or not a:IsAlive()
         or not ok(world) or a:GetWorld():GetAddress()~=world:GetAddress() then return end
+    if ma.vital(key) and not W.shark6.owner(a,key,world:GetAddress()) then return end
     local now=os.clock()
     local near=math.min(dist(x,y,z),W.peer4:interest({X=x,Y=y,Z=z},now))
     if key and not shark then W.shark6:stop(key) end
@@ -2457,6 +2471,7 @@ local function reset()
   try(W.fab4.reset, W.fab4)
   try(W.peer4.reset, W.peer4)
   try(W.shark6.reset,W.shark6)
+  W.sharkHP:reset()
   try(W.watch5.reset,W.watch5)
   if core then log("world session closed") end
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
@@ -2550,6 +2565,9 @@ local function support()
     if not enemies or not core or not core.connected or Net.role~="C" then return end
     try(function()
       W.night5.hurt(W,enemies,ctx:get(),victim:get(),amount:get(),causer:get())
+      if Net.connected and next(W.sharkHP.index) then
+        W.sharkHP:hit(os.clock(),ctx:get(),victim:get(),controller:get(),causer:get(),amount,pawn)
+      end
     end)
   end)
 end
@@ -2790,6 +2808,7 @@ function W.tick(p, w, onPeer, vehicle)
     try(W.fab4.reset, W.fab4)
     try(W.peer4.reset, W.peer4)
     try(W.shark6.reset,W.shark6)
+    W.sharkHP:reset()
     try(W.watch5.reset,W.watch5)
     W.weatherReset()
     for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
@@ -2806,6 +2825,7 @@ function W.tick(p, w, onPeer, vehicle)
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
     if l:sub(1,3)=="p6\t" then try(W.profile6.receive,W.profile6,l,Net.role,os.clock())
+    elseif l:sub(1,3)=="v6\t" then try(W.sharkHP.receive,W.sharkHP,l,os.clock())
     elseif t == "P\t" or t == "E\t" then
       if k == "P" then try(W.peer4.pose, W.peer4, now, l:sub(3)) end
       onPeer(k, l:sub(3))
@@ -2873,6 +2893,9 @@ function W.tick(p, w, onPeer, vehicle)
       local so = core.socks[sk]
       if so and so.has then core:touch(sk) end
     end
+  end
+  if core.connected and Net.connected then
+    try(W.sharkHP.tick,W.sharkHP,os.clock(),mobs.host,enemies.epoch,world,mobs.npcs,W.peer4)
   end
   try(mobs.tick, mobs)
   if core.connected then

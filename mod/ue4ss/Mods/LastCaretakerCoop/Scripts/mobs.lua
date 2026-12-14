@@ -8,7 +8,7 @@
 --   X id                       monster died
 --   U npc x y z yaw [H|C|-]    NPC position and player target (host only)
 --      Optional for a saved shark: vx vy vz pitch roll heartbeat milliseconds
---   Y npc                      NPC died
+--   Y npc                      NPC died (persistent sharks use v6 instead)
 --   n id class x y z yaw [H|C|-] monster without a fixed id, controlled by the host (born from a sack or a spawner)
 --   o id                       that monster left the host's world (unloaded, not dead)
 -- Monsters are never created through Lua (the game struct has hidden fields): the egg really bursts on both PCs
@@ -299,8 +299,11 @@ function M:tickNpcs(now)
     if a == false and n.alive then
       n.alive = false
       self:lootWindow(self.api.pos(n.h))
-      self.api.send("Y", key)
-      if self.api.connected() then self.api.log("enemy3 local NPC death "..key) end
+      -- The host is the sole source of terminal events for managed NPCs.
+      if not (self.api.vital and self.api.vital(key)) then
+        self.api.send("Y", key)
+        if self.api.connected() then self.api.log("enemy3 local NPC death "..key) end
+      end
     elseif a == true then
       n.alive = true
       if self.host then
@@ -407,6 +410,7 @@ function M:receive(f)
       self.api.npcMove(n.h,x,y,z,w,tag,id,shark)
     end
   elseif t == "Y" then
+    if #f~=2 or (self.api.vital and self.api.vital(id)) then return end
     local n = self.npcs[id]
     if n and n.alive then
       self.api.log("enemy3 peer NPC death "..id)
