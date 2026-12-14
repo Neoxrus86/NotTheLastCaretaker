@@ -2,6 +2,7 @@
 
 Run with Python, Lupa (Lua 5.4) and Windows PowerShell. No launcher, sockets or game.
 """
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -26,8 +27,17 @@ $hash = [CoopSave]::Hash($data)
 while ($name = [Console]::ReadLine()) {
     if ($name -notmatch '^case[0-9]+$') { throw 'Invalid fixture' }
     $homeDir = [IO.Path]::GetFullPath($name)
-    $dir = Join-Path (Join-Path $homeDir 'saves') ('1' * 17)
-    $backup = Join-Path $homeDir 'coop_backups'
+    $saves = 'saves'
+    $game = $homeDir
+    if (Test-Path (Join-Path $homeDir 'Мои миры')) {
+        $saves = 'Мои миры'
+        $game = Join-Path $homeDir 'Игра'
+    }
+    if (Test-Path (Join-Path $homeDir 'emoji')) {
+        $saves = [char]::ConvertFromUtf32(0x1F4C1) + ' saves'
+    }
+    $dir = Join-Path (Join-Path $homeDir $saves) ('1' * 17)
+    $backup = Join-Path $game 'coop_backups'
     $memo = Join-Path $homeDir 'coop_native_slot.txt'
     $pending = Join-Path $homeDir 'coop_import.txt'
     try {
@@ -151,7 +161,7 @@ class GuestSlotTests(unittest.TestCase):
         else:
             self.assertEqual(self.file(digit).read_bytes(), previous)
             backup = Path(r["backup"]).resolve()
-            self.assertEqual(backup.parent, self.base / "coop_backups")
+            self.assertEqual(backup.parent, getattr(self, "game", self.base) / "coop_backups")
             self.assertEqual(backup.read_bytes(), previous)
         self.record = r
 
@@ -161,7 +171,9 @@ class GuestSlotTests(unittest.TestCase):
         old = self.receipt.read_bytes() if self.receipt.exists() else None
         r = self.record
         pending = None if default else self.pending.as_posix()
-        ok, value = self.lua.execute(PUBLISH, r["root"], r["slot"], r["source"],
+        # Only the mock native codec receives this local path. The actual
+        # importer still has to resolve its own path from the bridge record.
+        ok, value = self.lua.execute(PUBLISH, r["root"].encode("mbcs"), r["slot"], r["source"],
                                      pending, WIRE, data, error == "read-back")
         if error:
             self.assertFalse(ok)
@@ -200,6 +212,39 @@ class GuestSlotTests(unittest.TestCase):
         self.stage(2)
         self.publish()
         self.assertEqual(self.file(1).read_bytes(), b"GVAS new imagE")
+        for n in (0, 4):
+            self.assertEqual(self.file(n).read_bytes(), PERSONAL)
+
+    def test_unicode_path_unrepresentable_without_loss(self):
+        (self.base / "emoji").touch()
+        self.saves = self.base / "\U0001f4c1 saves"
+        (self.saves / ID).mkdir(parents=True)
+        self.stage(0)
+        self.assertNotIn("rootansi", self.record)
+
+    def test_cyrillic_import_and_slot_reuse(self):
+        codepage = ctypes.windll.kernel32.GetACP()
+        if codepage not in (1251, 65001):
+            self.skipTest("Cyrillic paths require CP1251 or UTF-8 for the native file fixture")
+        self.saves = self.base / "Мои миры"
+        self.game = self.base / "Игра"
+        (self.saves / ID).mkdir(parents=True)
+        self.file(4).write_bytes(PERSONAL)
+        self.stage(0)
+        if codepage == 1251:
+            self.assertEqual(self.record["rootansi"], self.record["root"].encode("cp1251").hex())
+        else:
+            self.assertNotIn("rootansi", self.record)
+        self.publish()
+        self.stage(0)
+        if codepage == 1251:
+            self.assertEqual(self.record["backupansi"], self.record["backup"].encode("cp1251").hex())
+        else:
+            self.assertNotIn("backupansi", self.record)
+        self.publish(b"GVAS second transfer")
+        self.stage(0)
+        self.file(0).write_bytes(PERSONAL)
+        self.publish(error="target slot changed")
         for n in (0, 4):
             self.assertEqual(self.file(n).read_bytes(), PERSONAL)
 

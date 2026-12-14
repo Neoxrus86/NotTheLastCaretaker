@@ -161,6 +161,25 @@ public static class CoopSave {
       if (!File.Exists(Path.Combine(dir, id + "_" + i + ".sav"))) return i.ToString();
     throw new IOException("all 10 save slots are in use: no verified guest slot available");
   }
+  // Narrow Lua file I/O can use the Windows ANSI code page. Keep UTF-8
+  // and offer an optional, lossless single-byte spelling in the local record.
+  static string AnsiPath(string key, string path) {
+    if (path.Length < 4 || !Encoding.Default.IsSingleByte ||
+        path.IndexOfAny(Path.GetInvalidPathChars()) >= 0 ||
+        path.Substring(3).IndexOfAny(new char[] { ':', '\\', '*', '?' }) >= 0) return "";
+    var enc = Encoding.GetEncoding(Encoding.Default.CodePage,
+        EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+    try {
+      byte[] bytes = enc.GetBytes(path);
+      if (bytes.Length != path.Length || enc.GetString(bytes) != path) return "";
+      bool changed = false;
+      for (int i = 0; i < path.Length; i++) {
+        if (path[i] < 128 ? bytes[i] != path[i] : bytes[i] < 128) return "";
+        changed |= bytes[i] >= 128;
+      }
+      return changed ? key + "=" + BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant() + "\n" : "";
+    } catch (ArgumentException) { return ""; }
+  }
   public static string Store(byte[] data, string hash, string dir, string backups, string memo, string pending) {
     if (!Regex.IsMatch(hash, "^[0-9A-F]{64}$") || Hash(data) != hash) throw new IOException("the received save is damaged");
     Validate(data);
@@ -183,8 +202,11 @@ public static class CoopSave {
     }
     DurableWrite(stage, data);
     string tmp = pending + "." + transfer + ".tmp";
-    string record = "version=1\nreceipt=1\nsource=" + source + "\nslot=" + target + "\nroot=" + Path.GetDirectoryName(dir).Replace('\\', '/') +
-      "\ntransfer=" + transfer + "\nbackup=" + backup.Replace('\\', '/') + "\n";
+    string root = Path.GetDirectoryName(dir).Replace('\\', '/');
+    backup = backup.Replace('\\', '/');
+    string record = "version=1\nreceipt=1\nsource=" + source + "\nslot=" + target + "\nroot=" + root +
+      "\ntransfer=" + transfer + "\nbackup=" + backup + "\n" +
+      AnsiPath("rootansi", root) + AnsiPath("backupansi", backup);
     try {
       DurableWrite(tmp, new UTF8Encoding(false).GetBytes(record));
       if (File.Exists(pending)) File.Replace(tmp, pending, pending + ".previous");

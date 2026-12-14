@@ -24,6 +24,37 @@ local function fields(raw)
     return out
 end
 
+-- Select by the unique staged file, never by an empty destination or a
+-- directory name. Only non-ASCII characters may have another byte spelling.
+local function selectPath(path, hex, suffix)
+    local rest = path:match('^[A-Za-z]:/(.+)$')
+    assert(rest and not rest:find('[%z\1-\31:*?"<>|\\]') and not rest:find('..', 1, true)
+        and not rest:find('//', 1, true) and not ('/'..rest..'/'):find('[. ]/'), 'invalid local path')
+    local alt
+    if hex then
+        assert(#hex <= 65534 and #hex % 2 == 0 and hex:match('^[0-9a-f]+$'), 'invalid ANSI path')
+        alt = hex:gsub('..', function(pair) return string.char(tonumber(pair, 16)) end)
+        local n = 0
+        for _, c in utf8.codes(path) do
+            n = n + 1
+            local b = alt:byte(n)
+            assert(b and (c < 128 and b == c or c >= 128 and b >= 128), 'inconsistent ANSI path')
+        end
+        assert(n == #alt and alt ~= path, 'invalid ANSI path length')
+    end
+    local function probe(name)
+        local f = io.open(name..suffix, 'rb')
+        if not f then return false end
+        local byte = f:read(1)
+        f:close()
+        assert(byte and #byte > 0, 'unreadable local file')
+        return true
+    end
+    local primary, secondary = probe(path), alt and probe(alt) or false
+    assert(primary ~= secondary, 'missing or ambiguous local file')
+    return primary and path or alt, alt and (primary and 'utf8' or 'ansi')
+end
+
 -- Compare against the native file at the next join, even when someone
 -- later uses the same slot for a personal world. A stale or missing
 -- receipt only costs a free slot. It must never grant permission by name.
@@ -59,7 +90,18 @@ function M.complete(slot, gs, pendingFile, identify)
         assert(p.source == id .. '/coop_incoming_' .. p.transfer, 'invalid import source')
         assert(p.root and p.root:match('^%a:/') and not p.root:find('..', 1, true), 'invalid save root')
         assert(p.backup ~= nil, 'missing backup field')
-        local root = p.root:gsub('/+$', '') .. '/'
+        local root, mode = selectPath(p.root:gsub('/+$', ''), p.rootansi, '/'..p.source..'.sav')
+        root = root .. '/'
+        if p.rootansi or p.backupansi then
+            assert(p.receipt == '1' and (p.backup ~= '' or not p.backupansi), 'invalid path metadata')
+            if p.backup ~= '' then
+                local tail = '/coop_backups/'..p.transfer..'_slot'..digit..'.sav'
+                assert(p.backup:sub(-#tail) == tail, 'backup belongs to another transfer')
+                local backup, other = selectPath(p.backup, p.backupansi, '')
+                assert(not mode or not other or mode == other, 'inconsistent path encodings')
+                p.backup = backup
+            end
+        end
         local sourceFile = root .. p.source .. '.sav'
         local targetFile = root .. slot .. '.sav'
         local temporary = id .. '/coop_native_' .. p.transfer
