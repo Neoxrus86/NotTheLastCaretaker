@@ -1,4 +1,5 @@
 -- Game-thread adapter. Only plain values leave scan. Slot names are local to this game.
+local Motion = require("swarm_motion")
 local View = {}
 View.__index = View
 local LIMIT, MAX_SPEED = 2000, 600 -- active particles per scan, cm/s
@@ -65,7 +66,7 @@ local function identify(p)
   if type(name) ~= "string" or #name > 96 or not name:match("^[%w_%-]+$") then return nil, "name" end
   return name
 end
-local function sample(h,i)
+local function sample(h,i,velocity)
   local k = keyAt(h.ActiveParticles,i)
   if not k then return nil,"key" end
   local p = particle(h,k)
@@ -75,6 +76,7 @@ local function sample(h,i)
   local pos = position(p.Location)
   if not pos then return nil,"location" end
   pos.kind,pos.pk = kind,k
+  if velocity and kind==NIGHT then pos.velocity=safe(position,p.Velocity) end
   return pos,nil,safe(address,p.SwarmTemplate)
 end
 local function summary(hist)
@@ -278,7 +280,7 @@ local function collect(self,world,pawn,primary,report,now)
     history[id]=g
     states[#states+1]=state
     for i=1,n do
-      local ok,m,why,tid = pcall(sample,h,i)
+      local ok,m,why,tid = pcall(sample,h,i,self.velocity)
       if ok and m then
         local slot = prefix..tostring(m.pk)
         if refs[slot] then return nil,"duplicate key" end
@@ -313,7 +315,8 @@ end
 function View.new(log)
   return setmetatable({log=log,refs={},nextLog=0,birthCount=0,births={},gone={}},View)
 end
-function View:scan(world,pawn,primary,now)
+function View:scan(world,pawn,primary,now,velocity)
+  self.velocity=velocity==true
   self.refs,self.wid = {},nil
   local report = now >= self.nextLog
   if report then self.nextLog = now+20 end
@@ -416,7 +419,7 @@ function View:birthMatches(candidate,member)
   return member and member.born and member.kind==NIGHT and r and not r.lost and r.tid==candidate.tid
     and self:sameLife(candidate.slot,member.life)
 end
-local function checked(self,slot,kind,remove,x,y,z,stamp,step)
+local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin)
   local r = self.refs[slot]
   if not r or r.kind ~= kind or current(r.h,self.wid) ~= r.id then return false end
   if stamp and not self:sameLife(slot,stamp) then return false end
@@ -450,6 +453,17 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step)
   local dist = math.sqrt(dx*dx+dy*dy+dz*dz)
   local v = p.Velocity
   if not position(v) then return false end
+  if velocity then
+    if not stamp or kind~=NIGHT then return false end
+    local at,speed=Motion.step(l,{x=x,y=y,z=z},step,velocity,origin or self.origin,mate,origin~=nil)
+    if not at then return false end
+    local loc=p.Location
+    loc.X,loc.Y,loc.Z=at.x,at.y,at.z
+    v.X,v.Y,v.Z=speed.x,speed.y,speed.z
+    -- One-frame movement gate. The native Night update clears this itself.
+    if origin then p.bSleeping=true end
+    return true
+  end
   -- Only a particle created by this guest for a verified host birth can
   -- receive a small direct correction. During contact the game owns motion
   -- and collision. Never jump an enemy into the local player's capsule.
@@ -477,6 +491,15 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step)
 end
 function View:move(slot,kind,x,y,z,stamp,step)
   return safe(checked,self,slot,kind,false,x,y,z,stamp,step) == true
+end
+function View:frameOrigin(world,pawn)
+  if self.wid and address(world)==self.wid and address(pawn) and address(pawn:GetWorld())==self.wid then
+    return position(pawn:K2_GetActorLocation())
+  end
+end
+function View:drive(slot,stamp,p,step,velocity,mate,origin)
+  if not stamp or not velocity then return false end
+  return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,step,velocity,mate,origin)==true
 end
 function View:remove(slot,kind,stamp)
   return safe(checked,self,slot,kind,true,nil,nil,nil,stamp) == true

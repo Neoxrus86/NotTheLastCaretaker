@@ -2637,6 +2637,9 @@ function W.frame()
   if not core or not ok(pawn) then return end
   local now = os.clock()
   try(core.tickPlats, core, now, true)
+  if enemies and Net.role=="C" and enemies.play and core.connected and Net.connected then
+    try(enemies.frame,enemies,now,world,pawn)
+  end
   local a = W.avatar and W.avatar()
   local ctl = W.controller
   if ok(ctl) and ok(world) then try(Tag.update, ok(a) and not dying(a) and a or nil, world, Net.connected and (Net.peer or "Player") or nil, ctl, now) end
@@ -2721,7 +2724,7 @@ function W.tick(p, w, onPeer, vehicle)
       end)
       log("enemy3 swarm API: "..table.concat(names,","))
     end)
-    enemies = Enemy.new({nightSpawn=true,
+    enemies = Enemy.new({nightSpawn=true,motion=true,playback=true,
       peer=function(t) return W.night5.peer(W,t) end,
       target=function(t,p) return W.night5.target(W,t,p) end,
       contact=W.night5.verify,

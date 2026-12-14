@@ -1,4 +1,4 @@
--- Sync Test 5: ambient swarms. "j" messages use per-session serials, never
+-- Ambient swarms. "j" messages use per-session serials, never
 -- engine addresses. No implicit kill on timeout, missing slot or missing peer.
 -- B = host telemetry, S = host sample, D = explicit native death, A = diagnostics.
 -- G = independent guest observation. K = guest's attributed Night death.
@@ -8,6 +8,8 @@
 -- birth only. R epoch seq id birthSeq status: bounded guest readback.
 -- M = host has confirmed a sustained close encounter on a late join.
 -- T = linked guest particle died in an independently observed contact.
+-- Optional Y/Z echo and four extra S fields on bound Night paths only.
+local Motion = require("swarm_motion")
 local E = {}
 E.__index = E
 local RADIUS, LIMIT = 8000, 192
@@ -81,6 +83,8 @@ function E:reset(host)
   self.calls=self.calls or {}
   self.contacts,self.mate,self.fastUntil,self.contactKills,self.origin={},nil,0,0,nil
   self.drops=nil
+  self.motion,self.driven,self.lastMotionScan={},0,nil
+  self.play,self.playAt,self.frameMoves,self.frameCount,self.frameCost=nil,nil,0,0,0
   self.readyAt,self.atB,self.postKill,self.confirmed=nil,nil,{},0
   self.residual,self.closeError,self.farError=newError(),newError(),newError()
   if self.waiting then self.spawnFault=true end
@@ -158,8 +162,16 @@ function E:death(slot,evidence)
     self.dead[slot]={id=id,at=now,impact=impact,evidence=evidence or "event",hit=self.damage[slot] and now-self.damage[slot]<0.6}
   end
 end
-function E:emit(op,a)
+function E:emit(op,a,v)
   local p=a.p
+  if v and op=="S" and p.kind==NIGHT and a.reply=="bound" then
+    local ms,x,y,z=Motion.encode(self.motion,a.t,v)
+    if ms then
+      self.a.send("j",op,self.epoch,self.seq,a.id,p.kind,string.format("%.0f",p.x),
+        string.format("%.0f",p.y),string.format("%.0f",p.z),ms,x,y,z)
+      return
+    end
+  end
   self.a.send("j",op,self.epoch,self.seq,a.id,p.kind,string.format("%.0f",p.x),
     string.format("%.0f",p.y),string.format("%.0f",p.z))
 end
@@ -247,6 +259,7 @@ function E:publish(now,obs,rows,types)
   local count=math.min(#rows,LIMIT)
   if now>=self.beat then
     self.beat=now+2
+    if self.a.motion then Motion.beat(self.motion,self.seq,now) end
     self.a.send("j","B",self.epoch,self.seq,obs.groups,obs.active,count,obs.unknown,obs.unloaded,obs.free)
   end
   for i=1,count do
@@ -301,7 +314,7 @@ function E:publish(now,obs,rows,types)
     local announce=a.birth and self.seq-a.birth<8 and not a.reply
     if not self.a.peer or not a.wire or near or announce or now-a.wire>=.33
        or r.d<1400^2 or self.mate and dist(self.mate,r.p)<3200^2 then
-      self:emit("S",a)
+      self:emit("S",a,self.a.motion and near and obs.clean and a.life and r.p.velocity)
       trackFrame(self,a,obs,now)
       a.wire=now
     else
@@ -339,6 +352,16 @@ function E:receive(f)
   local op,epoch,seq=f[2],f[3],uint(f[4],2147483647)
   if not seq or seq<1 or type(epoch)~="string" or #epoch>24 or not epoch:match("^%d+%-%d+$") then return false end
   local now=self.a.now()
+  if self.a.motion and epoch==self.epoch then
+    if self.host and op=="Y" and #f==4 then
+      local ms=Motion.echo(self.motion,seq,now)
+      if not ms then return false end
+      self.a.send("j","Z",epoch,seq,ms)
+      return true
+    elseif not self.host and op=="Z" and #f==5 then
+      return Motion.reply(self.motion,seq,now,uint(f[5],460))
+    end
+  end
   if self.host then
     if op=="R" then
       local id,birth=uint(f[5],2147483647),uint(f[6],2147483647)
@@ -426,6 +449,10 @@ function E:receive(f)
     elseif seq<=self.lastB or seq<self.seq then return false end
     self.epochs[epoch]=seq
     self.lastB,self.seq,self.atB=seq,seq,now
+    if self.a.motion then
+      Motion.beat(self.motion,seq,now)
+      self.a.send("j","Y",epoch,seq)
+    end
     self.stats={groups=tonumber(f[5]),active=tonumber(f[6]),near=tonumber(f[7]),unknown=tonumber(f[8]),unloaded=tonumber(f[9])}
     return true
   end
@@ -450,7 +477,14 @@ function E:receive(f)
     if self.a.peer then self.nextScan=math.min(self.nextScan,now);self.fastUntil=now+2.5 end
     return true
   end
-  if epoch~=self.epoch or seq<self.seq or seq-self.lastB>64 or #f~=9 or (op~="S" and op~="D") then return false end
+  if epoch~=self.epoch or seq<self.seq or seq-self.lastB>64 or (op~="S" and op~="D") then return false end
+  local motion
+  if #f~=9 then
+    if #f~=13 or op~="S" or f[6]~=NIGHT or not self.a.motion then return false end
+    motion=Motion.decode(self.motion,now,uint(f[10],2900),
+        {x=coord(f[11]),y=coord(f[12]),z=coord(f[13])})
+    if not motion then return false end
+  end
   local id=uint(f[5],2147483647)
   local p={kind=f[6],x=coord(f[7]),y=coord(f[8]),z=coord(f[9])}
   if not id or id==0 or not name(p.kind) or not pos(p) or self.retired[id] then return false end
@@ -467,7 +501,11 @@ function E:receive(f)
   if not before and size(self.remote)>=2*LIMIT then self:prune(now);if size(self.remote)>=2*LIMIT then return false end end
   if self.spent[epoch.."/"..id] then self.closed[id]=true end
   self.seq=seq
-  self.remote[id]={p=p,t=now,seq=seq,notified=before and before.notified,
+  if motion and self.stamped[id] and self.links[id] and self.lastMotionScan then
+    local period=self.stats and self.stats.active>115 and .115 or .078
+    self.nextScan=math.min(self.nextScan,math.max(now,self.lastMotionScan+period))
+  end
+  self.remote[id]={p=p,t=now,seq=seq,motion=motion,notified=before and before.notified,
     first=before and before.first or seq,seen=before and (before.seen or 0)+1 or 1,
     previous=before and seq==before.seq+1 and now-before.t<.4 and now-before.t>.05 and before.p or nil}
   self.received=self.received+1
@@ -682,7 +720,45 @@ local function finishYoung(self,id,a,p,r,now,obs)
   self.nextScan=math.min(self.nextScan,now+.052)
   return "waiting"
 end
+-- Refresh only the nearest few verified tracks between full scans. Keep
+-- no UE particle pointer across frames. All array accesses are checked again
+-- by the adapter, including changes made by native spawn and death hooks.
+function E:frame(now,world,pawn)
+  local play=self.play
+  local dt=now-(self.playAt or now-.016)
+  self.playAt=now
+  if not play or self.host or dt<.001 or dt>.085 or self.spawnFault or not enabled(self)
+      or not flag(self.a.shared) or not self.readyAt or now-self.readyAt>.19 or now<self.readyAt
+      or not self.atB or now-self.atB>3.15 or not self.stats or self.stats.unknown~=0 then return end
+  local origin=self.v:frameOrigin(world,pawn)
+  if not pos(origin) or not self.origin or dist(origin,self.origin)>145^2 then return end
+  local mate=self.mate
+  if not mate then return end
+  for id,a in pairs(play) do
+    local r=self.remote[id]
+    if self.links[id]==a and r and not r.ended and r.seq==a.seq and r.motion and a.frameStep
+        and self.stamped[id]==a.stamp and self.reserved[a.slot]==a.stamp
+        and not self.dead[a.slot] and not self.damage[a.slot] and verified(self,a.slot,a.stamp) then
+      local dest,velocity=Motion.target(self.motion,now,a.frameStep,a.prev,r,origin,mate)
+      if dest and self.v:drive(a.slot,a.stamp,dest,dt,velocity,mate,origin) then
+        self.frameMoves=self.frameMoves+1
+      end
+    end
+  end
+  self.frameCount=self.frameCount+1
+  self.frameCost=self.frameCost+math.max(0,self.a.now()-now)
+end
+
 function E:follow(now,obs,rows)
+  local budget
+  if self.a.playback and obs.clean and self.v.frameOrigin and self.mate and flag(self.a.shared) then
+    budget={}
+    for i=1,math.min(#rows,16) do
+      if rows[i].d>1350^2 then break end
+      budget[rows[i].slot]=true
+    end
+  end
+  self.play=nil
   self:prune(now)
   self:checkBirth(now,obs)
   -- KillParticle can return void. Only confirm after a fresh, clean scan
@@ -804,6 +880,11 @@ function E:follow(now,obs,rows)
                or self.mate and (dist(p,self.mate)<1000^2 or dist(r.p,self.mate)<1000^2)
           sampleError(close and self.closeError or self.farError,d)
         end
+        local dest,velocity
+        if exact and r.motion and r.seq==a.seq+1 and not self.spawnFault and self.v.drive
+            and self.stats and self.stats.groups==1 and self.stats.unknown==0 and flag(self.a.shared) then
+          dest,velocity=Motion.target(self.motion,now,step,p,r,obs.origin,self.mate)
+        end
         a.at,a.prev,a.count,a.seq=now,point(p),a.count+1,r.seq
         local x,y,z=r.p.x,r.p.y,r.p.z
         if a.stamp and r.previous and step<.4 and dist(r.previous,r.p)<145^2 then
@@ -811,7 +892,14 @@ function E:follow(now,obs,rows)
           x,y,z=x+.65*(x-r.previous.x),y+.65*(y-r.previous.y),z+.65*(z-r.previous.z)
         end
         local gap=dist(p,r.p)
-        if exact and gap>720^2 then
+        a.frameStep=nil
+        if dest and budget and budget[a.slot] and not self.damage[a.slot] then
+          a.frameStep=step
+        elseif dest then
+          if self.v:drive(a.slot,a.stamp,dest,step,velocity,self.mate) then
+            self.moved,self.driven=self.moved+1,self.driven+1
+          end
+        elseif exact and gap>720^2 then
           if not a.drift then
             a.drift=now
             self.a.log("enemy5 large drift id="..id)
@@ -828,6 +916,15 @@ function E:follow(now,obs,rows)
         end
       end
     end
+  end
+  if budget then
+    for id,a in pairs(self.links) do
+      if budget[a.slot] and a.frameStep and a.stamp and now-a.at<.18 then
+        self.play=self.play or {}
+        self.play[id]=a
+      end
+    end
+    if not self.play then self.playAt=nil end
   end
   -- Require a mutual nearest neighbour of the same template, unambiguous on
   -- both sides and stable over two distinct host frames. No slot sharing.
@@ -942,8 +1039,10 @@ end
 function E:tick(now,world,pawn,primary,mobs)
   if now<self.nextScan then return end
   self.nextScan=now+0.2
-  local obs,err=self.v:scan(world,pawn,primary,now)
+  self.lastMotionScan=now
+  local obs,err=self.v:scan(world,pawn,primary,now,self.host and self.a.motion)
   if not obs or not pos(obs.origin) then
+    self.play,self.playAt=nil,nil
     self.links,self.pending,self.localIds,self.dead,self.claims={},{},{},{},{}
     if self.waiting then
       self.spawnFault=true
@@ -994,6 +1093,11 @@ function E:tick(now,world,pawn,primary,mobs)
   if now>=self.nextLog then
     self.nextLog=now+10
     for id,r in pairs(self.receipts) do if now-r.at>600 or r.done then self.receipts[id]=nil end end
+    if not self.host and self.a.motion and self.motion.ready then
+      self.a.log(("enemy6 host trajectory drives=%d lead=%.0fms frameMoves=%d frames=%d avg=%.3fms"):format(
+          self.driven,1000*self.motion.lead,self.frameMoves,self.frameCount,1000*self.frameCost/math.max(1,self.frameCount)))
+      self.driven,self.frameMoves,self.frameCount,self.frameCost=0,0,0,0
+    end
     local b=self.residual
     if not self.host and b.n>0 then
       self.a.log(("enemy5 guest pre-correction samples=%d mean=%.1fcm within50=%d max=%.1fcm"):format(b.n,b.total/b.n,b.near,b.max))
