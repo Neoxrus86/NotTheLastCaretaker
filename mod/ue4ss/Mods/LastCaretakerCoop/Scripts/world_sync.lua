@@ -2970,7 +2970,7 @@ function W.tick(p, w, onPeer, vehicle)
       local r=byAddr[addr]
       if r and not r.boat then return r.box end
     end)
-    W.quests=require("quests").new(log,W.send)
+    W.quests=require("quests").new(log,W.send,function()return W.chests and W.chests.session end)
     boxes = Boxes.new(xa)
     boats = Boats.new(ba)
     power = Power.new(pa)

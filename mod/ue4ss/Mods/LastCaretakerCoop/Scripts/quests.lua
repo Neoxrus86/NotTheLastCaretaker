@@ -25,28 +25,40 @@ local function catalog(self)
   self.log("quests catalog="..#order)
   return true
 end
-function Q.new(log,send)
-  local q=setmetatable({log=log,send=send},Q)
+function Q.new(log,send,session)
+  local q=setmetatable({log=log,send=send,issued={},session=session,paired={}},Q)
   q:reset()
   return q
 end
 function Q:reset()
+  self.ask={}
   self.q,self.assets,self.list,self.pending,self.sent,self.active,self.seen=nil,{},{},{},{},{},{}
   self.todo,self.tasks,self.observedAt,self.marks={},{},{},{}
   self.applying=false
   self.due,self.catalogDue,self.n,self.wait,self.idx=0,0,0,0,1
 end
 function Q:snapshot()self.sent={} end
+local function owner(s)
+  if type(s)=="string" and #s<=52 then return s:match("^(%d+%-%d+%-%d+)%.%d+$") end
+end
 function Q:receive(line,now)
-  if #line>160 then return false end
+  if #line>240 then return false end
   local op,k,is=line:match("^z\t([ATF])\t([%w_]+)\t(%d+)$")
+  local from,to
+  if not op and self.session then
+    op,k,from,to=line:match("^z\t([RK])\t([%w_]+)\t([%d%.%-]+)\t([%d%.%-]+)$")
+    if not owner(from) or (op=="R" and to~="-") or
+       (op=="K" and (not owner(to) or to~=self.session() or not self.ask[k])) then return false end
+    is="0"
+  end
   if not op or not eligible(k) or #is>3 then return false end
   local i=tonumber(is)
   if i>254 or (op~="T" and i~=0) or (self.q and not self.assets[k]) then return false end
   local key=k..":"..op..":"..i
   if self.pending[key] then return true end
   if self.n>=128 then return false end
-  self.pending[key]={key=key,op=op,k=k,i=i,untilAt=now+40,due=now}
+  local ttl=op=="R" and 6 or op=="K" and 3 or 40
+  self.pending[key]={key=key,op=op,k=k,i=i,untilAt=now+ttl,due=now,from=from,to=to}
   self.todo[#self.todo+1]=key
   self.n=self.n+1
   return true
@@ -67,6 +79,56 @@ local function addr(x)
     if type(n)=="number" and n>0 then return n end
   end
 end
+-- Optional reconnect exchange, separate from ordinary A/T/F. Both worlds
+-- must have observed the same free, unfinished, automatic single step.
+-- R advertises an active object, K answers a fresh R with that exact step.
+-- Missing properties or UE access errors disable recovery for this quest.
+local function free(x)
+  if #x.TasksArray~=1 or x.TasksArray[1].bConsumeSource~=false or x.bAutoCompleteWhenDone~=true
+    or x.RewardExp~=0 or x.RewardEnhancerPoints~=0 or #x.RewardLocations~=0
+    or #x.QuestLogics~=0 or #x.OnStartCustomLogic~=0 or #x.OnEndCustomLogic~=0 then return false end
+  local empty=true
+  x.Rewards:ForEach(function()empty=false end)
+  return empty
+end
+local function open(a)
+  return addr(a) and a:IsValidTaskIndex(0) and a:IsTaskCompleted(0)==false
+end
+local function ask(self,k,x,a,now)
+  local token=self.session()
+  if not owner(token) or not free(x) or not open(a) then return end
+  self.ask[k]={token=token,at=now,object=addr(a)}
+  self.send("z\tR\t"..k.."\t"..token.."\t-")
+end
+local function matches(self,p,pc,x)
+  return p and p.pc==addr(pc) and p.q==addr(self.q) and p.x==addr(x)
+end
+local function resume(self,pc,x,s,e,now)
+  local me=self.session()
+  if not owner(me) or owner(me)==owner(e.from) or not free(x) then return end
+  local p=self.paired[e.k]
+  if e.op=="R" and s==4 then
+    local a=self.q:GetQuestObject(pc,x)
+    if open(a) and addr(pc) and addr(x) and addr(self.q) then
+      self.paired[e.k]={pc=addr(pc),q=addr(self.q),x=addr(x),object=addr(a),at=now,me=me,peer=e.from}
+    end
+    return
+  end
+  if not matches(self,p,pc,x) or owner(me)~=owner(p.me) or owner(e.from)~=owner(p.peer)
+    or me==p.me or e.from==p.peer or now<p.at or now-p.at>120 then return end
+  if e.op=="R" then
+    if s==6 and p.done and now>=p.done and now-p.done<=90 and (not p.reply or now-p.reply>=3) then
+      p.reply=now
+      self.send("z\tK\t"..e.k.."\t"..me.."\t"..e.from)
+      self.log("quests offered verified free step "..e.k)
+    end
+    return
+  end
+  local ask=self.ask[e.k]
+  if s~=4 or p.done or not ask or ask.token~=me or e.to~=me or now<ask.at or now-ask.at>3 then return end
+  local a=self.q:GetQuestObject(pc,x)
+  return open(a) and addr(a)==ask.object and addr(a)==p.object
+end
 local function capture(current,ctx,owner,quest,index)
   local self,pc=current()
   if not self or self.applying or not valid(pc) or not valid(self.q) or #self.marks>=64 then return end
@@ -79,7 +141,7 @@ local function capture(current,ctx,owner,quest,index)
   if q:GetQuestStatus(pc,x)~=4 then return end
   local o=q:GetQuestObject(pc,x)
   if not valid(o) or not o:IsValidTaskIndex(i) or o:IsTaskCompleted(i) then return end
-  return {scope=self.marks,controller=a,id=id,asset=b,k=k,i=i,at=os.clock()}
+  return {scope=self.marks,controller=a,id=id,asset=b,k=k,i=i,at=os.clock(),object=safe(addr,o)}
 end
 local function record(current,entry,ctx,result)
   local self,pc=current()
@@ -118,6 +180,8 @@ local function confirm(self,pc,m,now)
   self.seen[k],self.active[k],self.observedAt[k]=4,true,now
   self.tasks[k]=self.tasks[k] or {}
   self.tasks[k][i]=true
+  local pair=self.paired[k]
+  if pair and i==0 and pair.object==m.object and pair.at<=m.at then pair.verified=m.at end
   self.log("quests verified native task "..k.." index="..i.." status="..s)
 end
 local function observe(self,pc,k,now)
@@ -126,12 +190,21 @@ local function observe(self,pc,k,now)
   local s=q:GetQuestStatus(pc,x)
   local before,prevAt=self.seen[k],self.observedAt[k]
   self.seen[k],self.observedAt[k]=s,now
+  local pair=self.paired[k]
+  if pair and (s~=4 and s~=5 and s~=6 or s==4 and pair.done or now<pair.at or now-pair.at>120) then
+    pair=nil;self.paired[k]=nil
+  end
   if s==4 or s==5 then
     if before==6 then self.tasks[k]=nil end
     if not self.active[k] then self.log("quests active "..k.." state="..s) end
     self.active[k]=true
     emit(self,"A",k,0,now)
     local a=q:GetQuestObject(pc,x)
+    if pair and safe(addr,a)~=pair.object then self.paired[k]=nil end
+    if s==4 and self.session and valid(a) and (self.sent[k..":R:0"] or 0)<=now then
+      self.sent[k..":R:0"]=now+18
+      safe(ask,self,k,x,a,now)
+    end
     if valid(a) then
       for i=0,math.min(254,#x.TasksArray-1) do
         if a:IsValidTaskIndex(i) and a:IsTaskCompleted(i) then
@@ -161,6 +234,10 @@ local function observe(self,pc,k,now)
           end
         end
       end)
+      if pair and pair.verified and self.tasks[k] and self.tasks[k][0] and now-pair.at<=30
+        and safe(matches,self,pair,pc,x) and pair.me==self.session() and safe(free,x) then
+        pair.done=now
+      end
     end
     if type(self.active[k])=="number" and now>self.active[k] then
       self.active[k],self.tasks[k]=nil,nil
@@ -171,12 +248,32 @@ local function observe(self,pc,k,now)
     emit(self,"F",k,0,now)
   else self.active[k],self.tasks[k]=nil,nil end
 end
+-- Native effects can precede the Lua result or the next status read. Retry
+-- preconditions only. Keep this fence on reconnect, discard on world reload.
+local function issue(self,key,fn)
+  if self.issued[key] then return false end
+  self.issued[key]=true
+  local ok,result=pcall(fn)
+  if not ok or result~=true then
+    self.log("quests unconfirmed "..key..", check in game")
+    return false
+  end
+  return true
+end
 local function apply(self,pc,e,now)
   local q,x=self.q,self.assets[e.k]
   if not valid(x) then return false end
   local s=q:GetQuestStatus(pc,x)
+  local op,key=e.op,e.key
+  if e.from then
+    -- A may have succeeded several seconds before status 4 or the quest
+    -- object is visible. R retries only readiness reads on this connection.
+    if op=="R" and (s==1 or s==2 or s==3 or s==4 and not valid(q:GetQuestObject(pc,x))) then return false end
+    if not resume(self,pc,x,s,e,now) then return true end
+    op,key="T",e.k..":T:0"
+  end
   if s==6 or s==7 or s==8 then return true end
-  if e.op=="A" then
+  if op=="A" then
     if s==4 or s==5 then
       if not self.active[e.k] then safe(observe,self,pc,e.k,now) end
       return true
@@ -184,8 +281,8 @@ local function apply(self,pc,e,now)
     if s==3 then return true end
     if s~=1 or not q:CanAcceptQuest(pc,x,true) then return false end
     -- Never force-start unavailable or aborted quests or ask for their rewards.
-    if not q:BeginQuest(pc,x) then return false end
-  elseif e.op=="T" then
+    if not issue(self,key,function()return q:BeginQuest(pc,x)end) then return true end
+  elseif op=="T" then
     if s~=4 then return s==5 end
     local a=q:GetQuestObject(pc,x)
     if not valid(a) or e.i>=#x.TasksArray or not a:IsValidTaskIndex(e.i) then return false end
@@ -193,15 +290,16 @@ local function apply(self,pc,e,now)
     local task=x.TasksArray[e.i+1]
     if not task or task.bConsumeSource~=false then return false end
     if not q:CanCompleteTask(pc,x,e.i) or not a:CanCompleteTasks(e.i) then return false end
-    if not q:CompleteTask(pc,x,e.i) then return false end
+    if not issue(self,key,function()return q:CompleteTask(pc,x,e.i)end) then return true end
   else
     if s~=5 then return false end
     local a=q:GetQuestObject(pc,x)
-    if not valid(a) or not a:IsAllQuestTaskCompleted() or not q:CompleteQuest(pc,x,false) then return false end
+    if not valid(a) or not a:IsAllQuestTaskCompleted() then return false end
+    if not issue(self,key,function()return q:CompleteQuest(pc,x,false)end) then return true end
   end
-  self.sent[e.key]=now+18
-  if e.op=="A" then safe(observe,self,pc,e.k,now) end
-  self.log("quests applied "..e.key)
+  self.sent[key]=now+18
+  if op=="A" then safe(observe,self,pc,e.k,now) end
+  self.log("quests applied "..key..(e.from and " on reconnect" or ""))
   return true
 end
 function Q:tick(now,pc)
