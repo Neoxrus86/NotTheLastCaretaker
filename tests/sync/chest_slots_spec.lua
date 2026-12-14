@@ -278,3 +278,79 @@ end)
 print(("ST4 simulated chest adapter: %d passed / %d, %d failed"):format(tests-#failed,tests,#failed))
 for _,msg in ipairs(failed)do print("FAIL "..msg) end
 assert(#failed==0)
+
+-- Guard the two-inventory transfer against an intervening native change.
+local oldTests=tests
+test("pair refuses alias handles",function()
+  local xa,h=fixture(slot(4))
+  h.inv.GetAddress=function()return 12 end
+  h.a.GetAddress=function()return 13 end
+  local y={inv={GetAddress=function()return 12 end},a={GetAddress=function()return 14 end}}
+  assert(not xa.distinct(h,y))
+  y.inv.GetAddress=function()return 15 end
+  assert(xa.distinct(h,y))
+  y.a=h.a
+  assert(not xa.distinct(h,y))
+end)
+test("pair cannot write with stale initial snapshot",function()
+  local xa,h=fixture(slot(4))
+  assert(not xa.write(h,slot(2),B.format(slot(3))))
+  assert(not xa.write(h,{[2]=item(2)},B.format(slot(4))))
+  h.personal=true
+  assert(not xa.write(h,slot(2),B.format(slot(4))))
+  assert(h.inv.remove==0 and h.inv.add==0)
+  check(h.inv.slots,slot(4))
+end)
+test("pair restores an empty slot on native rejection",function()
+  local xa,h=fixture(slot(4))
+  h.inv.failAdd=function(n)return n==1 end
+  assert(not xa.write(h,slot(2),B.format(slot(4))))
+  check(h.inv.slots,slot(4))
+  assert(h.inv.remove==1 and h.inv.add==2)
+end)
+test("pair preserves external edits between RemoveSlot and AddToSlot",function()
+  local xa,h=fixture(slot(4))
+  local remove=h.inv.RemoveSlot
+  h.inv.RemoveSlot=function(self,...)
+    assert(self.remove==0 and remove(self,...))
+    self.slots=slot(5,"B");return true
+  end
+  assert(not xa.write(h,slot(2),B.format(slot(4))))
+  check(h.inv.slots,slot(5,"B"))
+  assert(h.inv.remove==1 and h.inv.add==0)
+end)
+test("pair preserves replaced slot on failed AddToSlot",function()
+  local xa,h=fixture(slot(4))
+  h.inv.failAdd=function()h.inv.slots=slot(6,"C");return true end
+  assert(not xa.write(h,slot(2),B.format(slot(4))))
+  check(h.inv.slots,slot(6,"C"))
+  assert(h.inv.remove==1 and h.inv.add==1)
+end)
+for _,mode in ipairs({"steady","restore","changed","unreadable"})do
+  test("pair over production adapter "..mode,function()
+    local xa,h=fixture(slot(4))
+    local d={a={},inv=inventory(slot(3))}
+    for i,o in ipairs({h.a,h.inv,d.a,d.inv})do o.GetAddress=function()return i end end
+    local host=C.new(xa)
+    host:reset(true)
+    host:add("A",h);host:add("B",d)
+    local reply
+    xa.send=function(...)reply={...}end
+    local peer="123-456-1.1"
+    for _,k in ipairs({"A","B"})do assert(host:receive({"c","Q",k,peer,"0"}))end
+    if mode=="restore" then d.inv.failAdd=function(n)return n==1 end
+    elseif mode=="changed" then d.inv.failAdd=function()d.inv.slots=slot(7,"B");return true end
+    elseif mode=="unreadable" then d.inv.failRead=function()return d.inv.add>0 end end
+    local req={"c","T","A","B","10","1,1,0,0,2",host.instance,peer}
+    assert(host:receive(req))
+    local expected=mode=="steady" and "ok" or mode=="restore" and "deny" or "fault"
+    assert(reply[6]==expected,tostring(reply[6]))
+    check(h.inv.slots,slot(mode=="restore" and 4 or 2))
+    check(d.inv.slots,mode=="restore" and slot(3) or mode=="changed" and slot(7,"B") or slot(5))
+    local writes=h.inv.add+d.inv.add
+    assert(not host:receive(req) and reply[6]==expected and h.inv.add+d.inv.add==writes)
+  end)
+end
+for _,msg in ipairs(failed)do print("FAIL "..msg) end
+print(("Pair adapter %d/%d"):format(tests-oldTests-#failed,tests-oldTests))
+assert(#failed==0)

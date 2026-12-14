@@ -102,7 +102,7 @@ function C:remove(k)
   if self.host then
     self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,
       history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners}
-  elseif b.pending or b.blocked or b.unsent or b.primeCheck then
+  elseif b.pending or b.pair or b.blocked or b.unsent or b.primeCheck then
     b.h=nil;self.parked[k]=b
   end
   self.boxes[k]=nil
@@ -146,8 +146,173 @@ end
 local function transmit(self,k,b,p)
   self.api.send("c","E",k,p.seq,p.revision,p.cur,b.authority,self.session)
 end
+local function remember(b,owner,r)
+  if not b.receipts then b.receipts,b.owners={},{} end
+  if not b.receipts[owner] then
+    b.owners[#b.owners+1]=owner
+    if #b.owners>8 then b.receipts[table.remove(b.owners,1)]=nil end
+  end
+  b.receipts[owner]=r
+end
+-- Pair exactly one withdrawal with one matching deposit. No ambiguous
+-- identities, repacks, multi-slot recipes or private inventory inference.
+local function single(prev,cur)
+  if prev==cur then return end
+  local a,b=canon(prev),canon(cur)
+  local slot
+  for k,v in pairs(a)do
+    if not equal(v,b[k]) then
+      if slot or not like(v,b[k]) then return end
+      slot=k
+    end
+  end
+  for k in pairs(b)do if not a[k] then if slot then return end;slot=k end end
+  if slot then return {slot=slot,n=count(b[slot])-count(a[slot]),e=a[slot] or b[slot]} end
+end
+local function paired(self,t,now)
+  local a,b=self.boxes[t.src],self.boxes[t.dst]
+  if not a or not b or a.blocked or b.blocked or a.pair~=t or b.pair~=t then return end
+  if t.link==self.session and now<t.due then return end
+  if t.link or a.resume or b.resume then query(self,t.src,a);query(self,t.dst,b)end
+  t.link,t.due=self.session,now+1.25
+  self.api.send("c","T",t.src,t.dst,t.seq,t.spec,t.host,self.session)
+end
+local function pairStart(self,k,b,prev,cur,now)
+  local function watched(o)
+    -- Replies to two Qs arrive one at a time. The peer chest can still be
+    -- waiting for its S after a receipt or reconnect. Its acknowledged base
+    -- remains usable: the host compares both original revisions together.
+    return o.base and o.authority==b.authority and not o.blocked
+      and (not o.resume or o.initial==o.base and o.reloaded==nil and not o.unsent)
+      and not o.pair and not o.primeCheck and (o.craftUntil or 0)<now
+  end
+  if not watched(b) or b.resume or b.pending or b.base~=prev or not b.authority then return end
+  local d=single(prev,cur)
+  if not d then return end
+  local key,other,x,otherCur
+  for name,o in pairs(self.boxes)do
+    if o~=b and watched(o) then
+      -- Include a delta already sent by this poll as a possible ambiguity.
+      -- The traversal order must not resolve two indistinguishable deposits.
+      local state=o.pending and o.pending.cur or data(self,o.h)
+      local delta=state and single(o.base,state)
+      if delta and like(d.e,delta.e) and math.abs(d.n)==math.abs(delta.n) then
+        if o.pending or other or d.n==delta.n then return end
+        key,other,x,otherCur=name,o,delta,state
+      end
+    end
+  end
+  if not other then return end
+  if d.n>0 then k,key,b,other,d,x,cur,otherCur=key,k,other,b,x,d,otherCur,cur end
+  self.serial=self.serial+1
+  local t={src=k,dst=key,seq=self.serial,host=b.authority,left=cur,right=otherCur,
+    spec=table.concat({b.rev,other.rev,d.slot,x.slot,-d.n},",")}
+  b.pair,other.pair=t,t
+  paired(self,t,now)
+  return true
+end
+local function readPair(self,b)
+  for _=1,2 do
+    local ok,d=pcall(data,self,b.h)
+    if ok and d then return d end
+  end
+end
+-- A guarded two-inventory commit. Never retry a native write. Compensate
+-- only the exact local post-image. Missing or foreign data stops writes.
+local function commit(self,a,b,x,y,u,v)
+  local function put(o,before,after)
+    if readPair(self,o)~=before then return nil end
+    local ok,done=pcall(self.api.write,o.h,canon(after),before)
+    return ok and done==true
+  end
+  local function restore(o,after,before)
+    return put(o,after,before) and readPair(self,o)==before
+  end
+  if self.api.distinct and not self.api.distinct(a.h,b.h) then return "fault" end
+  if readPair(self,b)~=y then return "deny" end
+  local debit=put(a,x,u)
+  if debit==nil then return "deny" end
+  local l,r=readPair(self,a),readPair(self,b)
+  if debit and l==u and r==y then
+    local credit=put(b,y,v)
+    l,r=readPair(self,a),readPair(self,b)
+    if credit then return l==u and r==v and "ok" or "fault" end
+    if credit~=nil and r~=y then return "fault" end
+  end
+  if l==x or (l==u and restore(a,u,x)) then return "deny" end
+  return "fault"
+end
+local function stopPair(self,k,l,a,b,why)
+  fail(self,k,a,why);fail(self,l,b,why)
+  return false
+end
+local function receivePair(self,f,now)
+  local k,l,seq=f[3],f[4],unsigned(f[5])
+  local a,b=self.boxes[k],self.boxes[l]
+  if not a or not b or a==b or a.h==b.h or #k>400 or #l>400 or not seq or seq==0 then return false end
+  if self.host then
+    local owner=sessionOwner(f[8])
+    if f[2]~="T" or #f~=8 or not owner or f[7]~=self.instance then return false end
+    local live=a.viewer==f[8] and b.viewer==f[8]
+    local function reply(r) self.api.send("c","R",k,l,seq,r.result,r.revs,self.instance,f[8]) end
+    local ra,rb=a.receipts and a.receipts[owner],b.receipts and b.receipts[owner]
+    if (ra and seq<=ra.seq) or (rb and seq<=rb.seq) then
+      if ra and ra==rb and ra.seq==seq and ra.src==k and ra.dst==l and ra.spec==f[6]
+        and (live or ra.result=="fault") then reply(ra) end
+      return false
+    end
+    if not live or a.blocked or b.blocked or #f[6]>56 then return false end
+    local i,j,s,d,n=f[6]:match("^(%d+),(%d+),(%d+),(%d+),(%d+)$")
+    i,j,s,d,n=unsigned(i),unsigned(j),unsigned(s),unsigned(d),unsigned(n)
+    if not i or not j or not s or not d or not n or i==0 or j==0 or s>100000 or d>100000 or n<1 or n>1000000 then return false end
+    local x,y=readPair(self,a),readPair(self,b)
+    if not x or not y then return false end
+    current(self,k,a,x);current(self,l,b,y)
+    local result="deny"
+    if i==a.rev and j==b.rev and s<self.api.cap(a.h) and d<self.api.cap(b.h) then
+      local u,v=canon(x),canon(y)
+      local e=u[s]
+      if e and e.n>=n and like(e,v[d]) and count(v[d])+n<=1000000 then
+        v[d]={path=e.path,hex=e.hex,flags=e.flags,n=count(v[d])+n}
+        e.n=e.n-n;if e.n==0 then u[s]=nil end
+        u,v=format(u),format(v)
+        if u and v then
+          result=commit(self,a,b,x,y,u,v)
+          if result=="ok" then current(self,k,a,u);current(self,l,b,v)end
+        end
+      end
+    end
+    local r={src=k,dst=l,seq=seq,spec=f[6],result=result,revs=a.rev..","..b.rev}
+    remember(a,owner,r);remember(b,owner,r)
+    if result=="fault" then stopPair(self,k,l,a,b,"uncertain transfer readback") end
+    self.api.log("chest pair "..result.." seq="..seq)
+    reply(r)
+    return true
+  end
+  local t=a.pair
+  if f[2]~="R" or #f~=9 or not t or b.pair~=t or t.seq~=seq or k~=t.src or l~=t.dst
+    or f[8]~=t.host or f[9]~=self.session or a.blocked or b.blocked then return false end
+  local i,j=f[7]:match("^(%d+),(%d+)$")
+  i,j=unsigned(i),unsigned(j)
+  if not i or not j or i<a.rev or j<b.rev or (f[6]~="fault" and f[6]~="ok" and f[6]~="deny") then return false end
+  if f[6]=="ok" and (i~=a.rev+1 or j~=b.rev+1) then return false end
+  if f[6]=="fault" or readPair(self,a)~=t.left or readPair(self,b)~=t.right then
+    return stopPair(self,k,l,a,b,"transfer unsettled")
+  elseif f[6]=="ok" then
+    a.base,b.base,a.rev,b.rev=t.left,t.right,i,j
+  else
+    if commit(self,b,a,t.right,t.left,b.base,a.base)~="ok" then
+      return stopPair(self,k,l,a,b,"transfer reversal failed")
+    end
+  end
+  for _,o in ipairs({a,b}) do
+    o.pair,o.initial,o.bag,o.resume,o.query,o.at,o.supply=nil,o.base,nil,true,0,now,now+4
+  end
+  return true
+end
 local function sendEdit(self,k,b,prev,cur,now,proof)
   if b.pending then return end
+  if pairStart(self,k,b,prev,cur,now) then return end
   -- A recipe can debit the same item that the backpack just received
   -- from another source. Matching counts alone cannot prove a transfer.
   if b.primeCheck or (b.craftUntil and now<=b.craftUntil) then proof=nil end
@@ -158,6 +323,7 @@ local function sendEdit(self,k,b,prev,cur,now,proof)
   transmit(self,k,b,p)
 end
 local function client(self,k,b,d,now)
+  if b.pair then paired(self,b.pair,now);return end
   local p=b.pending
   if p and b.reloaded==nil then p.followup=(d~=p.cur and d or nil) end
   if b.resume then
@@ -242,7 +408,7 @@ function C:tick(now)
   for k,b in pairs(self.boxes)do
     if now>=b.at and not b.blocked then
       local near=(self.api.distance(b.h) or 1e9)<1600
-      local open=near or b.pending or b.resume or b.unsent or b.primeCheck or b.watch>now or (b.supply and b.supply>now)
+      local open=near or b.pair or b.pending or b.resume or b.unsent or b.primeCheck or b.watch>now or (b.supply and b.supply>now)
       b.at=now+(open and .15 or 1)
       if open then
         local d=data(self,b.h)
@@ -265,7 +431,7 @@ end
 function C:quiet()
   for _,list in ipairs({self.boxes,self.parked})do
     for _,b in pairs(list)do
-      if b.pending or b.blocked or b.resume or b.unsent or b.primeCheck then return false end
+      if b.pending or b.pair or b.blocked or b.resume or b.unsent or b.primeCheck then return false end
     end
   end
   return true
@@ -279,6 +445,7 @@ function C:snapshot()
 end
 function C:receive(f)
   local k,op=f[3],f[2]
+  if op=="T" or op=="R" then return receivePair(self,f,self.api.now()) end
   local b=k and self.boxes[k]
   if not b or b.blocked or #k>400 then return false end
   local now=self.api.now()
@@ -292,7 +459,7 @@ function C:receive(f)
       if not owner or not want then return false end
       b.viewer,b.watch,b.at=f[4],now+14,now
       local receipt=b.receipts and b.receipts[owner]
-      if receipt and want>0 and receipt.seq==want then
+      if receipt and not receipt.src and want>0 and receipt.seq==want then
         send(self,k,b,want,receipt.result)
       else send(self,k,b) end
       return true
@@ -315,17 +482,20 @@ function C:receive(f)
     local status="deny"
     if combined and save(self,b.h,combined) then current(self,k,b,combined);status="ok"
     elseif data(self,b.h)~=d then return fail(self,k,b,"write verification") end
-    if not b.receipts then b.receipts,b.owners={},{} end
-    if not receipt then
-      b.owners[#b.owners+1]=owner
-      if #b.owners>8 then b.receipts[table.remove(b.owners,1)]=nil end
-    end
-    b.receipts[owner]={seq=seq,rev=rev,result=status,body=f[6]}
+    remember(b,owner,{seq=seq,rev=rev,result=status,body=f[6]})
     b.lastSeq,b.lastResult=seq,status
     self.api.log("chest4 "..status.." seq="..seq.." rev="..b.rev)
     send(self,k,b,seq,status);return true
   end
   if op~="S" or #f~=9 or f[9]~=self.session or not validId(f[8]) then return false end
+  if b.pair then
+    local p=b.pair
+    if p.host~=f[8] then
+      return stopPair(self,p.src,p.dst,self.boxes[p.src] or self.parked[p.src],
+        self.boxes[p.dst] or self.parked[p.dst],"different transfer host")
+    end
+    return false
+  end
   local rev,ack,status,d=unsigned(f[4]),unsigned(f[5]),f[6],f[7]
   if not rev or rev<1 or not ack or not canon(d) then return false end
   local p=b.pending
