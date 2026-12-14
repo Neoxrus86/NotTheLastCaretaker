@@ -1,10 +1,10 @@
-# Night movement after a new spawn
+# Night movement after a new guest binding
 
 Two separate game processes on the same machine recorded a host and a guest. The two final groups contained 41 and 37 Night particles. These measurements cover the newly replicated groups. They do not establish how enemies already in the save behave during loading, or how tracking performs over the internet.
 
 ## What the mod verified
 
-Each group had one distinct guest binding per host identity. All 41 and all 37 had a corresponding host death message and a subsequent guest removal acknowledgement for the same binding. The first empty guest samples followed the first empty host samples by 340 and 327 ms. Accounting for sampling intervals, the transitions could have been 172–433 and 160–504 ms apart.
+Each group had one distinct guest binding per host identity. The guest created replicas after late offers (`j M`). The offers alone do not establish when the host particles first spawned. A reused local slot can identify an entirely different particle later in the same run. All 41 and all 37 had a corresponding host death message and a subsequent guest removal acknowledgement for the same binding. The first empty guest samples followed the first empty host samples by 340 and 327 ms. Accounting for sampling intervals, the transitions could have been 172–433 and 160–504 ms apart.
 
 For an established link, the mod measures the distance from the local particle before correction to its latest received host position. That position may be old. This is the only distance statistic here backed directly by the mod's identity checks. It includes the period when the group was still growing. The means below weight each reporting interval by its sample count and inherit rounding to 0.1 cm.
 

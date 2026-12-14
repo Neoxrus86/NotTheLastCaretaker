@@ -59,13 +59,18 @@ def main():
                 arg = "." if path.name in ("chest_slots_spec.lua", "legacy_slots_spec.lua") else "candidate"
                 lua = runtime("candidate")
                 body = path.read_text(encoding="utf8")
-                if path.name == "printer_lift_spec.lua":
+                if path.name in ("printer_lift_spec.lua", "deck_finish_spec.lua"):
                     fixture = (HERE / "printer_mount_spec.lua").read_text("utf8")
                     fixture = fixture[:fixture.index("for _,part in ipairs")]
                     movement = source[source.index("function api.move(a, r)"):source.index("function api.modDescribe(a)")]
                     marker = "-- Insert the exact movement adapter here."
                     assert body.count(marker) == 1
                     body = fixture + body.replace(marker, movement)
+                    if path.name == "deck_finish_spec.lua":
+                        pose = source[source.index("function api.world(r)"):source.index("function api.describe(a)")]
+                        marker = "-- Insert the exact pose adapter here."
+                        assert body.count(marker) == 1
+                        body = body.replace(marker, pose)
                 lua.execute(body, arg, name="@tests/" + path.name, mode="t")
                 del lua
             finally:

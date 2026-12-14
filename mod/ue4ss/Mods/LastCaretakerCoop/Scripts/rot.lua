@@ -16,4 +16,19 @@ R.p, R.w, R.r = field("Pitch"), field("Yaw"), field("Roll")
 function R.make(p, w, r)
   return { Pitch = p, Yaw = w, Roll = r, pitch = p, yaw = w, roll = r, PITCH = p, YAW = w, ROLL = r }
 end
+-- Near a vertical beam a small physical tilt can change yaw and roll
+-- by almost 180 degrees. Compare orientations, including the q/-q pair.
+local function orientation(v)
+  local k=math.pi/360
+  local p,y,r=v.p*k,v.w*k,v.r*k
+  local sp,sy,sr=math.sin(p),math.sin(y),math.sin(r)
+  local cp,cy,cr=math.cos(p),math.cos(y),math.cos(r)
+  return cr*sp*sy-sr*cp*cy, -cr*sp*cy-sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy
+end
+local limit=math.cos(math.pi/360)
+function R.same(a,b)
+  local x,y,z,w=orientation(a)
+  local i,j,k,t=orientation(b)
+  return math.abs(x*i+y*j+z*k+w*t)>limit
+end
 return R

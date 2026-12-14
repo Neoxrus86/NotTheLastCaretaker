@@ -811,7 +811,13 @@ function xa.bag()
     return xa.read({inv=inv,a=a,personal=true})
   end)
 end
-function xa.write(h,want)
+function xa.distinct(a,b)
+  return try(function()
+    if not ok(a.inv) or not ok(b.inv) or not ok(a.a) or not ok(b.a) then return false end
+    return a.inv:GetAddress()~=b.inv:GetAddress() and a.a:GetAddress()~=b.a:GetAddress()
+  end)==true
+end
+function xa.write(h,want,expected)
   local function run()
     local inv=h.inv
     if not ok(inv) or not ok(h.a) or dying(h.a) then return false end
@@ -823,6 +829,7 @@ function xa.write(h,want)
     local changed,items={},{}
     local codec=Boxes.format
     local target,initial=codec(want),codec(have)
+    if expected and (initial~=expected or h.personal) then return false end
     if target==initial then return true end
     local cls=StaticFindObject("/Script/Voyage.VoyageItem")
     if not ok(cls) then return false end
@@ -850,10 +857,22 @@ function xa.write(h,want)
         changed[s]=true
       end
     end
+    -- A paired move changes exactly one public slot. After RemoveSlot,
+    -- never refill over someone else's change, even during compensation.
+    local empty
+    if expected then
+      local s=next(changed)
+      if not s or next(changed,s) then return false end
+      local rest={}
+      for k,v in pairs(have)do if k~=s then rest[k]=v end end
+      empty=codec(rest)
+    end
+    local removed=false
     local function replace(from,to,only)
       for s in pairs(only or changed) do
         if from[s] and not eq(from[s],to[s]) then
           if inv:RemoveSlot(s,from[s].n,true)==false then return false end
+          removed=true
         end
       end
       for s in pairs(only or changed)do
@@ -864,6 +883,10 @@ function xa.write(h,want)
             local bytes={}
             for i=1,#a.hex,2 do bytes[#bytes+1]=tonumber(a.hex:sub(i,i+1),16) end
             d.ItemData=bytes
+          end
+          if expected then
+            local actual=xa.read(h)
+            if not actual or codec(actual)~=empty then return false end
           end
           if inv:AddToSlot(items[a.path],s,d,true)~=a.n then return false end
         end
@@ -883,6 +906,7 @@ function xa.write(h,want)
       after=after or xa.read(h)
       if after then
         if codec(after)==initial then break end
+        if expected and (not removed or codec(after)~=empty) then break end
         for s in pairs(changed) do
           if not eq(after[s],have[s]) then
             pcall(replace,after,have,{[s]=true})
@@ -959,7 +983,14 @@ function api.pose(a)
       local root,mesh=a:K2_GetRootComponent(),up:K2_GetRootComponent()
       if ok(root) and ok(mesh) and mesh:GetFName():ToString()=="VehicleMesh" then
         local parent=root:GetAttachParent()
-        if ok(parent) and parent:GetAddress()==mesh:GetAddress() then r.binding="V" end
+        if ok(parent) and parent:GetAddress()==mesh:GetAddress() then
+          r.binding="V"
+          local cargo=byAddr[a:GetAddress()]
+          if key=="BP_Boat_Barge_C" and cargo and cargo.pid and core.items[cargo.pid] then
+            local v=root.RelativeRotation
+            r.weld={p=Rot.p(v),w=Rot.w(v),r=Rot.r(v)}
+          end
+        end
       end
     end
     local t = boatPose(key or "BP_Boat_Barge_C")
@@ -2280,6 +2311,7 @@ function api.move(a, r)
     elseif not r.handRelease or not r.binding then
       h.lift,h.liftAt=nil,nil
     end
+    require("deck_finish").observe(h,r,now)
     h.to, h.t = r,now
   end)
 end
@@ -2339,7 +2371,8 @@ local function moveHeld(now)
         if t.deck and not on then harden(h);return end
         if on then
           local x, y, z, yaw = Boats.toWorld(on, t.deck[1], t.deck[2], t.deck[3], t.deck[4])
-          t = { x = x, y = y, z = z, p = t.p, w = yaw, r = t.r, held = t.held, released = t.released, binding=t.binding, f=t.f }
+          t = require("deck_finish").point(t,on) or
+            { x = x, y = y, z = z, p = t.p, w = yaw, r = t.r, held = t.held, released = t.released, binding=t.binding, f=t.f }
         end
         local dx, dy, dz = t.x - l.X, t.y - l.Y, t.z - l.Z
         local d2 = dx * dx + dy * dy + dz * dz
@@ -2352,7 +2385,7 @@ local function moveHeld(now)
           -- automatic update (e.g. heave) must never break an existing weld.
           harden(h)
           if not t.binding or (not t.held and on and on.a:GetAddress()==up:GetAddress()
-              and d2<12^2 and yawError<9) or now<(h.switchAt or 0) then return end
+              and d2<12^2 and (t.binding=="V" or yawError<9)) or now<(h.switchAt or 0) then return end
           local parent=byAddr[up:GetAddress()]
           local frame=parent and parent.boat
           local hand=t.held and t.binding=="L" or h.to.handRelease and h.lift==key
@@ -2367,9 +2400,16 @@ local function moveHeld(now)
         -- A stale attachment reference must never move the vehicle.
         if ok(h.a:GetAttachParentActor()) or (ok(h.c) and ok(h.c:GetAttachParent())) then return end
         if t.binding=="V" and on and d2<7^2 and not t.held and t.released then
+          -- Wait for corroboration before rounding a real deck rotation
+          -- back to a heading. The generic path still supports old senders.
+          if h.to.grip and h.to.weld and not t.localPos then return end
           harden(h)
           if now<(h.switchAt or 0) then return end
           h.switchAt=now+.35
+          if t.localPos and reg.pid and core.items[key] then
+            h.rest=core.build.b.finish(h.a,key,t.f,t) or nil
+            return
+          end
           -- Recheck the actual location after restoring collision. A failed
           -- teleport can leave this body on the wrong side of a bulkhead.
           if not h.a:K2_TeleportTo({X=t.x,Y=t.y,Z=t.z},Rot.make(t.p,t.w,t.r)) then return end

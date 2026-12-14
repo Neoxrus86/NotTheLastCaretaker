@@ -37,7 +37,10 @@ local function send(c, id, r, held, kind)
   -- Attachment is meaningful only during a deliberate hand-off. Drift and
   -- bobbing can never be mistaken for permission to detach a mounted object.
   local binding = (held or kind) and r.binding
-  if binding and (not held or binding=="L") then
+  if not held and binding=="V" and kind=="release" and r.f=="BP_Boat_Barge_C" and r.weld then
+    local function deg(n)return string.format("%.2f",n)end
+    c:send("M",id,r.x,r.y,r.z,r.p,r.w,r.r,r.f,"0",kind,binding,deg(r.weld.p),deg(r.weld.w),deg(r.weld.r))
+  elseif binding and (not held or binding=="L") then
     c:send("M", id, r.x, r.y, r.z, r.p, r.w, r.r, r.f or "", held and "1" or "0", kind or "", binding)
   else
     c:send("M", id, r.x, r.y, r.z, r.p, r.w, r.r, r.f or "", held and "1" or "0", kind)
@@ -53,17 +56,23 @@ end
 -- must have seen a live loose grab and its explicit release before a new
 -- fabricator adjustment can apply. A stale snapshot cannot finish a grip.
 local function grip(self,c,pid,who,held,release,binding,now)
-  if who~="H" and who~="C" or not c.l2n or not c.l2n[pid] then return end
+  if who~="H" and who~="C" or not c.l2n or not (c.l2n[pid] or c.seen and c.seen[pid] and c:trusted(pid)) then return end
   local t=self.grips[pid]
   if held then
-    if not t or t.done or t.who~=who then
+    if not t or t.done or t.expired or t.who~=who then
       local seq=t and t.seq+1 or 1
       t={seq=seq,who=who,mark=who..seq}
       self.grips[pid]=t
     end
-    if binding=="L" then t.loose=true end
+    if binding=="L" then t.loose,t.last=true,now end
   elseif release and t and t.who==who and t.loose then
-    t.done=now
+    if now<t.last or now-t.last>.72 then
+      -- A delayed release cannot reopen a completed hand-off.
+      t.loose,t.done,t.expired=nil,nil,true
+      return
+    end
+    t.done,t.last=now,now
+    return t
   end
 end
 
@@ -183,11 +192,15 @@ local function apply(self, c, id, r, now)
   if not target then return false end
   target.held, target.released, target.binding = r.held, r.released, r.binding
   target.handRelease=r.handRelease
+  if r.held or r.handRelease then
+    local token=grip(self,c,pid,c.tag=="C" and "H" or "C",r.held,r.handRelease,r.binding,now)
+    if r.weld then
+      if not token then return true end
+      target.grip,target.weld=token,r.weld
+    end
+  end
   self.follow[pid]=nil
   if r.held or r.released then self.touched[pid] = true end
-  if r.held or r.handRelease then
-    grip(self,c,pid,c.tag=="C" and "H" or "C",r.held,r.handRelease,r.binding,now)
-  end
   self.localUntil[pid], self.sent[pid], c.trail[pid], self.anchor[pid] = nil, nil, nil, nil
   c.remoteT = c.remoteT or {}
   c.remoteT[pid] = now

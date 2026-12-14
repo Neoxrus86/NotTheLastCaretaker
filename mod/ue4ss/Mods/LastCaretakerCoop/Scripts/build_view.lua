@@ -165,6 +165,35 @@ function M.new(o)
     o.log("cargo5 "..(mount and "attached " or "detached ")..className(a).." frame="..frame)
     return true
   end
+  -- Only an already loose, positively identified cargo item may finish a
+  -- live hand-off. A saved pose, automatic motion or stale grip cannot.
+  function b.finish(a,key,frame,t)
+    local c,sub=o.core,o.subsystem()
+    local g=c.cargo.grips[key]
+    if not g or t.grip~=g or not g.done or not g.loose or g.expired or g.who==c.tag
+       or not c.connected or c.held==key or c.trail[key] or c.newQ[key]
+       or not live(a,o.world()) or o.static(a) or not o.kind(a).item
+       or addr(c.items[key])~=addr(a) or o.id(a)~=key or c.endQ[key]
+       or not valid(sub) or addr(sub:GetWorld())~=addr(o.world())
+       or not sub:IsPersistentActor(a) or frame~="BP_Boat_Barge_C" then return end
+    local n=c:net(key)
+    if c.tomb[n] or c.remoteQ[n] or c.uncertainSpawn[n] then return end
+    if c.l2n[key] then
+      if c.n2l[n]~=key or c.spawned[n]~=key then return end
+    elseif not (c.seen[key] and c:trusted(key)) then return end
+    local v=className(a)
+    if v~="BP_DynamicMeshActor_C" and v~="BP_PartsBox_C" then return end
+    local boat,mesh=vessel(o,frame,true)
+    if not boat then return end
+    local root=a:K2_GetRootComponent()
+    if not valid(root) then return end
+    local done,retry=require("deck_finish").finish(a,root,sub,boat,mesh,t)
+    if not g.logged or done and not g.mounted then
+      o.log("cargo6 deck weld verified="..tostring(done==true).." retry="..tostring(retry==true))
+      g.logged,g.mounted=true,done
+    end
+    return done
+  end
   function b.prepare(key,r)
     if not valid(o.world()) or not valid(o.subsystem()) then return end
     if o.core.movers[key] then return nil,"conflict" end

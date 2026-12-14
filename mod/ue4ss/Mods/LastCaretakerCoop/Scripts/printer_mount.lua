@@ -55,22 +55,7 @@ local function allowed(v)
 end
 local function distance(a,b)return (a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2 end
 local function d2(a,b)return (a.X-b.X)^2+(a.Y-b.Y)^2+(a.Z-b.Z)^2 end
--- Near a vertical beam a small physical tilt can change yaw and roll
--- by almost 180 degrees. Compare orientations, including the q/-q pair.
-local function orientation(v)
-  local k=math.pi/360
-  local p,y,r=v.p*k,v.w*k,v.r*k
-  local sp,sy,sr=math.sin(p),math.sin(y),math.sin(r)
-  local cp,cy,cr=math.cos(p),math.cos(y),math.cos(r)
-  return cr*sp*sy-sr*cp*cy, -cr*sp*cy-sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy
-end
-local limit=math.cos(math.pi/360)
-local function close(a,b)
-  if distance(a,b)>2^2 then return false end
-  local x,y,z,w=orientation(a)
-  local i,j,k,t=orientation(b)
-  return math.abs(x*i+y*j+z*k+w*t)>limit
-end
+local function close(a,b)return distance(a,b)<=2^2 and Rot.same(a,b)end
 local function pose(root)
   local t,r=root.RelativeLocation,root.RelativeRotation
   return {x=t.X,y=t.Y,z=t.Z,p=Rot.p(r),w=Rot.w(r),r=Rot.r(r)}

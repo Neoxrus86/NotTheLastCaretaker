@@ -854,7 +854,13 @@ function C:receive(line)
     end
   elseif t == "M" then
     local r = pose(f, 3)
-    if not r or #f>12 or (f[10]~="0" and f[10]~="1") then return end
+    if not r or (f[10]~="0" and f[10]~="1") then return end
+    if #f>12 then
+      if #f~=15 or f[9]~="BP_Boat_Barge_C" or f[10]~="0" or f[11]~="release" or f[12]~="V" then return end
+      local p,w,roll=num(f[13]),num(f[14]),num(f[15])
+      if not p or not w or not roll or math.max(math.abs(p),math.abs(w),math.abs(roll))>360 then return end
+      r.weld={p=p,w=w,r=roll}
+    end
     if math.max(math.abs(r.p),math.abs(r.r),math.abs(r.w))>360
        or math.max(math.abs(r.x),math.abs(r.y))>1e8 or math.abs(r.z)>1e7 then return end
     if f[11] and f[11]~="" and f[11]~="release" and f[11]~="snapshot" then return end
