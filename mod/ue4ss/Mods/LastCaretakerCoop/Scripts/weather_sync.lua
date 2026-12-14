@@ -2,6 +2,7 @@
 -- h  hours|-  sunset|-  climate[,wind]|-  sequence
 -- h  ack  sequence  levelHours|-  subsystemHours|-  localClimate,wind|-
 -- The ack is a new measurement BEFORE the next correction, not an echo.
+local PersistentClock = require("world_clock")
 local S = {}
 S.__index = S
 local CLIMATE = { "MaxTemp", "MinTemp", "Temperature", "Precipitation", "Thunder", "CloudCoverage", "FogDensity" }
@@ -99,6 +100,7 @@ function S.new(log)
   return self
 end
 function S:reset()
+  self.timer = PersistentClock.new(self.log, eligible)
   self.level, self.ws, self.worldId, self.role = nil, nil, nil, nil
   self.levelTry, self.weatherTry, self.nextPoll = 0, 0, 0
   self.nextLog, self.nextAck, self.seq, self.nextTime = 0, 0, 0, 0
@@ -149,6 +151,8 @@ function S:host(now, data, send)
     elseif backup and not observedDefault(backup) then v[8], v[9] = backup[8], backup[9] end
   end
   if v and observedDefault(v) then v = nil end
+  -- The persistent timeline is sent separately in its native units.
+  if self.timer.primary then t, sunset = nil, nil end
   -- Independent climate updates remain possible if neither clock is live.
   if t or v then
     self.seq = self.seq + 1
@@ -164,6 +168,7 @@ local function sequence(s)
   if type(s) == "string" and #s <= 10 and s:match("^[1-9]%d*$") then return tonumber(s) end
 end
 function S:receive(f, role)
+  if self.timer:receive(f, role) then return end
   if role == "H" then
     if f[1] == "ack" and #f == 5 then
       local seq = sequence(f[2])
@@ -218,7 +223,7 @@ function S:guest(now, data, send)
     local action = "skip"
     -- Never copy local weather, wave seeds, or a frozen template to the level.
     -- A correction is allowed only for the guest clock observed to advance.
-    if p.t and now >= self.nextTime then
+    if not self.timer.primary and p.t and now >= self.nextTime then
       if levelLive and diff(p.t, data.l) > 1/60 then
         self.nextTime, self.tracks.l, self.tracks.s = now + 3, nil, nil
         local ok, err = pcall(function()
@@ -260,6 +265,11 @@ function S:tick(now, world, role, online, send)
   self.role, self.worldId = role, world:GetAddress()
   if now < self.nextPoll then return end
   self.nextPoll = now + (role == "H" and 1 or .2)
+  local ok, err = pcall(self.timer.tick, self.timer, now, world, role, send)
+  if not ok and now >= (self.nextClockError or 0) then
+    self.nextClockError=now+15
+    self.log("clock tick failed: "..tostring(err))
+  end
   self:objects(now, world)
   local data = sample(self)
   if role == "H" then self:host(now, data, send) else self:guest(now, data, send) end
