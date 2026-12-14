@@ -57,11 +57,11 @@ function P:apply(key)
 end
 function P:receive(f)
   local key = f[2]
-  if not key or key == "" or #key > 400 or self.host then return end
+  if #f<4 or #f>24 or #f%2~=0 or not key or key == "" or #key > 400 or self.host then return end
   local want, any = {}, false
   for i = 3, math.min(#f, 40), 2 do
     local t, n = math.tointeger(tonumber(f[i])), tonumber(f[i + 1] or "")
-    if not t or not TYPES[t] or not n or n ~= n or n < 0 or n > 1e8 then return end
+    if not t or not TYPES[t] or want[t]~=nil or not n or n ~= n or n < 0 or n > 1e8 then return end
     want[t], any = n, true
   end
   if not any then return end

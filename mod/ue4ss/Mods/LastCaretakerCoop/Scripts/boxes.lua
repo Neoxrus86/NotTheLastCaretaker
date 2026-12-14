@@ -18,10 +18,11 @@ function B.parse(data)
   local out, n = {}, 0
   if data == "-" then return out end
   if type(data) ~= "string" or #data > MAXLINE then return end
+  if data:sub(1,1)==";" or data:sub(-1)==";" or data:find(";;",1,true) then return end
   for e in data:gmatch("[^;]+") do
     local slot, p, c, f, hex = e:match("^(%d+),([^,]+),(%d+),(%d+),(%x*)$")
     slot, c, f = math.tointeger(tonumber(slot)), math.tointeger(tonumber(c)), math.tointeger(tonumber(f))
-    if not slot or slot > 100000 or not path(p) or not c or c < 1 or c > 1000000 or not f or f > 255 or #hex % 2 ~= 0 or out[slot] then return end
+    if not slot or slot > 100000 or not path(p) or not c or c < 1 or c > 1000000 or not f or f > 255 or #hex>8192 or p:find("..",1,true) or #hex % 2 ~= 0 or out[slot] then return end
     n = n + 1
     if n > 2000 then return end
     out[slot] = { path = p, n = c, flags = f, hex = hex }
@@ -46,7 +47,7 @@ end
 function B:write(box, data)
   local want = B.parse(data)
   if not want then return end
-  self.api.write(box.h, want)
+  if self.api.write(box.h, want)==false then box.last=nil;return false end
   box.last, box.sig = read(self, box), self.api.quick(box.h)
 end
 function B:post(key) self.api.send("i", key, tostring(self.rev[key]), self.shared[key]) end
@@ -90,7 +91,7 @@ function B:tick(now)
 end
 function B:receive(f)
   local key, rev, data = f[2], math.tointeger(tonumber(f[3] or "")), f[4]
-  if not key or key == "" or #key > 400 or not rev or rev < 1 or not B.parse(data) then return end
+  if #f~=4 or not key or key == "" or #key > 400 or not rev or rev < 1 or rev>1000000000 or not B.parse(data) then return end
   local mine = self.rev[key] or 0
   if data == self.shared[key] then
     self.rev[key] = math.max(mine, rev)
@@ -101,10 +102,10 @@ function B:receive(f)
     if self.host then self:post(key) end
     return
   end
+  local box = self.boxes[key]
+  if box and self:write(box,data)==false then return end
   self.rev[key] = rev
   self.shared[key] = data
-  local box = self.boxes[key]
-  if box then self:write(box, data) end
 end
 function B:snapshot()
   for key in pairs(self.shared) do self:post(key) end

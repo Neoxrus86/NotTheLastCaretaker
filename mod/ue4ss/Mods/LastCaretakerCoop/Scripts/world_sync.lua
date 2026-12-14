@@ -139,6 +139,8 @@ local function boxKey(a)
   local n = path(a)
   if n:find("_UAID_", 1, true) then return n end
 end
+W.fab4 = require("fab_visual").new(log, function(l) W.send(l) end, boxKey)
+W.peer4 = require("peer_presence").new(log)
 local helms = {}
 local sockKey, held = {}, {}
 local cables, NAME_NONE = {}, nil
@@ -335,10 +337,16 @@ local function register(a, isNew)
     local id = idOf(a)
     local root = a:K2_GetRootComponent()
     local l = a:K2_GetActorLocation()
-    if id and (not core:trusted(id) or not core.seen[id]) and scanned2 and ok(root) and root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and root:IsSimulatingPhysics(none())
-      and dist(l.X, l.Y, l.Z) < NEW_RADIUS then
-      modKey[addr] = "new" .. core.tag .. id .. ":" .. a:GetClass():GetFName():ToString()
-      core:modNew(modKey[addr])
+    if scanned2 and core.build and dist(l.X,l.Y,l.Z)<NEW_RADIUS then
+      -- Queue processing will retry this actor for at most two seconds.
+      if not id or not ok(root) then return false end
+      if not core.seen[id] and try(core.build.b.eligible,a,root,
+          root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and root:IsSimulatingPhysics(none())) then
+        local key="new"..core.tag..id..":"..a:GetClass():GetFName():ToString()
+        if core.movers[key] or core.modTomb[key] then return true end
+        modKey[addr]=key
+        core:modNew(key)
+      end
     end
   end
   if k.box then
@@ -350,7 +358,7 @@ local function register(a, isNew)
         reg.mover = bk
         core:moverAdd(bk, a)
       end
-      boxes:add(bk, { a = a, inv = a:GetComponentByClass(StaticFindObject("/Script/Voyage.VoyageBaseInventoryComponent")) })
+      W.chests:add(bk, { a = a, inv = a:GetComponentByClass(StaticFindObject("/Script/Voyage.VoyageBaseInventoryComponent")) })
     end
     if not k.module then return true end
   end
@@ -736,7 +744,8 @@ function xa.read(h)
           local p = itemPath[name]
           if not p then miss = true end
           local hex, size = "", #d.ItemData
-          if size > 0 and size <= 4096 then
+          if size>4096 or size<0 then error("inventory slot data unsupported") end
+          if size > 0 then
             local b = {}
             for i = 1, size do b[i] = string.format("%02x", d.ItemData[i] & 255) end
             hex = table.concat(b)
@@ -751,46 +760,142 @@ function xa.read(h)
       pass()
     end
     if miss then return end
+    local n=try(function()return inv:GetNumOccupiedSlots()end)
+    if type(n)=="number" and n>=0 then
+      local count=0;for _ in pairs(out)do count=count+1 end
+      if count~=n then return end
+    end
     return out
   end))
 end
-local boxLog = 0
-function xa.write(h, want)
-  try(function()
-    local inv = h.inv
-    local have = xa.read(h)
-    if not have then return end
-    if h.a.InitialLootSpawned == false then h.a.InitialLootSpawned = true end
-    local function same(a, b) return a and b and a.path == b.path and a.n == b.n and a.hex == b.hex end
-    local removed, added, failed = 0, 0, 0
-    for slot, e in pairs(have) do
-      if not same(e, want[slot]) then
-        inv:RemoveSlot(slot, e.n, true)
-        removed = removed + 1
+-- Stage every changed asset and validate its destination before removing a slot.
+-- On an engine refusal, restore local data. Never pass the inventory itself to a peer.
+function xa.cap(h)
+  return try(function()return math.max(0,math.min(100001,h.inv:GetTotalNumSlots()))end) or 0
+end
+function xa.bag()
+  return try(function()
+    local a=W.controller
+    if not ok(a) then return end
+    local inv=a:GetInventoryComponent(1)
+    if not ok(inv) or inv.Type~=1 then return end
+    return xa.read({inv=inv,a=a,personal=true})
+  end)
+end
+function xa.write(h,want)
+  local function run()
+    local inv=h.inv
+    if not ok(inv) or not ok(h.a) or dying(h.a) then return false end
+    local have=xa.read(h)
+    if not have or not want then return false end
+    local function eq(a,b)
+      return a==b or a and b and a.path==b.path and a.n==b.n and a.flags==b.flags and a.hex==b.hex
+    end
+    local changed,items={},{}
+    local codec=Boxes.format
+    local target,initial=codec(want),codec(have)
+    if target==initial then return true end
+    local cls=StaticFindObject("/Script/Voyage.VoyageItem")
+    if not ok(cls) then return false end
+    local function prepare(a,s)
+      if not a then return true end
+      if not a.path:match("^/Game/[%w_/.%-]+$") or a.path:find("..",1,true) or #a.hex>8192 or a.n<=0 then return false end
+      if not items[a.path] then
+        local item=asset(a.path)
+        if not ok(item) or not item:IsA(cls) then return false end
+        items[a.path]=item
+      end
+      local i=items[a.path]
+      return ok(i) and inv:IsValidSlotIndex(s) and (inv.bIgnoreMaxStackSize or
+        not i.MaxStackCount or i.MaxStackCount<=0 or a.n<=i.MaxStackCount)
+    end
+    for s,a in pairs(have)do
+      if not eq(a,want[s]) then
+        if not prepare(a,s) then return false end
+        changed[s]=true
       end
     end
-    for slot, e in pairs(want) do
-      if not same(e, have[slot]) then
-        local item = asset(e.path)
-        if item and inv:AddToSlot(item, slot, { ItemCount = e.n, Flags = e.flags }, true) == e.n then
-          added = added + 1
-          if #e.hex > 0 then
-            inv.Items:ForEach(function(k, v)
-              if k:get() ~= slot then return end
-              local d = v:get().Data.ItemData
-              for i = 1, #e.hex // 2 do d[i] = tonumber(e.hex:sub(i * 2 - 1, i * 2), 16) end
-            end)
-          end
-        else
-          failed = failed + 1
+    for s,a in pairs(want)do
+      if not eq(a,have[s]) then
+        if not prepare(a,s) then return false end
+        changed[s]=true
+      end
+    end
+    local function replace(from,to,only)
+      for s in pairs(only or changed) do
+        if from[s] and not eq(from[s],to[s]) then
+          if inv:RemoveSlot(s,from[s].n,true)==false then return false end
         end
       end
+      for s in pairs(only or changed)do
+        local a=to[s]
+        if a and not eq(from[s],a) then
+          local d={ItemCount=a.n,Flags=a.flags}
+          if #a.hex>0 then
+            local bytes={}
+            for i=1,#a.hex,2 do bytes[#bytes+1]=tonumber(a.hex:sub(i,i+1),16) end
+            d.ItemData=bytes
+          end
+          if inv:AddToSlot(items[a.path],s,d,true)~=a.n then return false end
+        end
+      end
+      return true
     end
-    if boxLog < 20 or failed > 0 then
-      boxLog = boxLog + 1
-      log(string.format("container updated by the other player: %s, removed %d, added %d, failed %d", h.a:GetFName():ToString(), removed, added, failed))
+    local fresh=xa.read(h)
+    if not fresh or codec(fresh)~=initial then return false end
+    local pass,result=pcall(replace,fresh,want)
+    local after=xa.read(h) or xa.read(h)
+    if after and codec(after)==target then
+      if not h.personal and h.a.InitialLootSpawned==false then h.a.InitialLootSpawned=true end
+      return true
     end
-  end)
+    -- Failure in one slot must not prevent independent recoveries.
+    for attempt=1,3 do
+      after=after or xa.read(h)
+      if after then
+        if codec(after)==initial then break end
+        for s in pairs(changed) do
+          if not eq(after[s],have[s]) then
+            pcall(replace,after,have,{[s]=true})
+          end
+        end
+      end
+      after=xa.read(h)
+    end
+    local last=xa.read(h)
+    log("inventory4 write refused, restored="..tostring(last~=nil and codec(last)==initial).." engine="..tostring(pass and result))
+    return false
+  end
+  return try(run)==true
+end
+function xa.undo(proof,old,new)
+  local now=xa.bag()
+  if not proof or not now or not old or not new then return false end
+  local total,delta={},{}
+  local function key(e) return e.path.."|"..e.hex.."|"..e.flags end
+  local function add(t,sign)
+    for _,e in pairs(t) do
+      local k=key(e)
+      total[k]=(total[k] or 0)+sign*e.n
+    end
+  end
+  add(old,1);add(new,-1)
+  for k,n in pairs(total)do if n~=0 then delta[k]=n end end
+  add(proof,1);add(now,-1)
+  for _,n in pairs(total)do if n~=0 then return false end end
+  -- Reject unrelated slot changes, repacking and ambiguous swaps.
+  local function compatible(from,to,sign)
+    for k,v in pairs(from)do
+      local other=to[k]
+      if other and key(other)~=key(v) then return false end
+      local n=v.n-(other and other.n or 0)
+      if n>0 and (delta[key(v)] or 0)*sign<=0 then return false end
+    end
+    return true
+  end
+  if not compatible(proof,now,-1) or not compatible(now,proof,1) then return false end
+  local a=W.controller
+  return xa.write({inv=a:GetInventoryComponent(1),a=a,personal=true},proof)
 end
 
 function api.world(r)
@@ -1902,6 +2007,7 @@ local function fabKey(a)
 end
 function W.fabEvent(a, fn)
   if fabEcho or not core or not core.connected or not ok(a) or not ok(pawn) then return end
+  if fn == "OnFabricationFinished" and W.buildNotice then try(W.buildNotice, a) end
   local l = a:K2_GetActorLocation()
   if dist(l.X, l.Y, l.Z) > 3000 then return end
   if fabLog < 30 then
@@ -1935,6 +2041,7 @@ function W.extraReceive(k, f)
     local fl = floatByKey[f[1] or ""]
     local x, y, z, pp, w, r = tonumber(f[2]), tonumber(f[3]), tonumber(f[4]), tonumber(f[5]), tonumber(f[6]), tonumber(f[7])
     if not fl or not (x and y and z and pp and w and r) or not ok(fl.a) or dying(fl.a) then return end
+    if not (math.max(math.abs(x),math.abs(y),math.abs(z))<1e8 and math.max(math.abs(pp),math.abs(w),math.abs(r))<=3600) then return end
     local l = fl.a:K2_GetActorLocation()
     if (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2 < 9 then return end
     fl.a:K2_TeleportTo({ X = x, Y = y, Z = z }, Rot.make(pp, w, r))
@@ -2106,34 +2213,28 @@ local function moveHeld(now)
 end
 
 function api.modDescribe(a)
-  return (try(function()
-    if not ok(a) or dying(a) then return end
-    local r = api.pose(a)
-    r.class = path(a:GetClass())
-    return r
-  end))
+  if core and core.build then return try(core.build.b.describe,a) end
 end
-function api.modSpawn(key, r)
-  try(function()
-    if not r.class:find("^/Game/Blueprints/") then return end
-    local cls = asset(r.class)
-    if not cls then log("class not found " .. r.class); return end
-
-    for k2, h2 in pairs(core.movers) do
-      if ok(h2) and not dying(h2) and not k2:find("^new") and path(h2:GetClass()) == r.class then
-        local l2 = h2:K2_GetActorLocation()
-        if (l2.X - r.x) ^ 2 + (l2.Y - r.y) ^ 2 + (l2.Z - r.z) ^ 2 < 900 then
-          log("module already here: " .. r.class)
-          return
-        end
-      end
+function W.buildNotice(a)
+  if core and core.build then try(core.build.b.notice,a) end
+end
+function W.buildInit()
+  local b=require("build_view").new({
+    world=function() return world end, subsystem=function() return subsystem end,
+    boat=W.boatPose, core=core, log=log, path=path, id=idOf, static=onBoard,
+    kind=kindOf, asset=asset, rotate=Rot.make, register=register,
+    key=function(a) return modKey[a:GetAddress()] end,
+    known=function(a) return byAddr[a:GetAddress()]~=nil end,
+    mark=function(a,k) modKey[a:GetAddress()]=k end,
+    block=function(a,k)
+      local addr=a:GetAddress()
+      modKey[addr]=k
+      byAddr[addr]=byAddr[addr] or {keys={}}
+      core.modQuiet[k]=true
+      if core.movers[k]==a then core:moverRemove(k) end
     end
-    local a = world:SpawnActor(cls, { X = r.x, Y = r.y, Z = r.z }, Rot.make(r.p, r.w, r.r))
-    if not ok(a) then log("spawn failed"); return end
-    modKey[a:GetAddress()] = key
-    log("put down by the other player: " .. a:GetFName():ToString())
-    if not byAddr[a:GetAddress()] then register(a, false) end
-  end)
+  })
+  require("build_sync").attach(core,b)
 end
 
 -- Only retry registration for an existing item that was independently
@@ -2192,11 +2293,13 @@ end
 
 function W.reset() modKey = {}; known, still, unknownSock, capacity = {}, {}, {}, {}; inHand, cableClass, shapeLog = nil, nil, 0 end
 local function reset()
+  try(W.fab4.reset, W.fab4)
+  try(W.peer4.reset, W.peer4)
   if core then log("world session closed") end
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
   sockKey, held, cables, allCables, moduleClass, sockClass = {}, {}, {}, {}, nil, nil
   W.reset()
-  enemies = nil
+  enemies,W.quests,W.chests = nil,nil,nil
   mobs, boxes, boats, power, handler, swarmLog = nil, nil, nil, nil, nil, false
   deckKey, baseCache, driving, helms = nil, {}, nil, {}
   lamps, lampLog = 0, 0
@@ -2254,10 +2357,36 @@ local function support()
     hooks.blueprint=done and ((type(pre)=="number" and pre>0) or (type(post)=="number" and post>0))
     log("enemy3 BP death registered="..tostring(hooks.blueprint)..(done and "" or " "..tostring(pre):sub(1,130)))
   end
+  if not hooks.spawn then
+    local success,pre,post=pcall(RegisterHook,"/Script/Voyage.VoyageSwarmHandler:SpawnParticle",function()end,
+      function(ctx,result)
+        if not enemies or not core or not core.connected then return end
+        local slot=try(function()
+          local h,k=ctx:get(),result:get()
+          if ok(h) and type(k)=="number" and k>=0 and k<=1000000 and k%1==0 then
+            return tostring(h:GetAddress()).."/"..tostring(k)
+          end
+        end)
+        if slot then enemies:spawnEvent(slot) end
+      end)
+    hooks.spawn=success and type(post)=="number" and post>0
+    log("enemy4 spawn hook="..tostring(hooks.spawn))
+  end
   hook("SwarmHandler:KillParticle",function(h,k)observeParticle(h,k,"call")end)
   hook("SwarmHandler:DamageParticle",function(h,k)observeParticle(h,k,"hit")end)
 end
 function W.start()
+  do
+    local ready,h=pcall(RegisterHook,"/Script/Voyage.VoyageFabricator:OnActorSpawned",function(ctx,param)
+      if not core or not core.build or not core.connected then return end
+      try(function()
+        local maker=ctx:get()
+        if not ok(maker) or maker:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C" then return end
+        core.build.b.result(param:get())
+      end)
+    end)
+    log("build4 result hook="..tostring(ready and h~=nil and h~=-1))
+  end
   support()
   RegisterBeginPlayPostHook(function(ctx)
     if core and #queue < 20000 then queue[#queue + 1] = { ctx:get(), os.clock() } end
@@ -2285,7 +2414,7 @@ function W.start()
     for _, k in ipairs(reg.keys) do core:stateRemove(k) end
     if reg.egg then mobs:eggRemove(reg.egg, why) end
     if reg.npc then mobs:npcRemove(reg.npc) end
-    if reg.box then boxes:remove(reg.box) end
+    if reg.box then W.chests:remove(reg.box);boxes:remove(reg.box) end
     for _, mk in ipairs(reg.machine or {}) do boxes:remove(mk) end
     if reg.boat then
       boats:remove(reg.boat)
@@ -2313,8 +2442,16 @@ function W.start()
     if not good then log("hook " .. fn .. " not available: " .. tostring(err)) end
   end
   for _, fn in ipairs({ "QueueItem", "SetPaused", "CancelCurrentItem", "NotifyBuildCompleted" }) do
-    pcall(RegisterHook, "/Script/Voyage.VoyageFabricatorComponent:" .. fn, function(ctx)
+    pcall(RegisterHook, "/Script/Voyage.VoyageFabricatorComponent:" .. fn, function(ctx, instigator, item)
       try(function()
+        if fn == "NotifyBuildCompleted" then
+          -- Static function on the class default object. It has no actor owner.
+          if W.buildNotice and not fabEcho and core and core.connected then
+            local completed = try(function() return item:get() end)
+            try(W.buildNotice, nil, completed)
+          end
+          return
+        end
         if fabLog2 >= 30 then return end
         fabLog2 = fabLog2 + 1
         local c = ctx:get()
@@ -2388,6 +2525,7 @@ local function scan()
   log("elevators and platforms: " .. pn)
   local bn = 0
   for _ in pairs(boxes.boxes) do bn = bn + 1 end
+  for _ in pairs(W.chests.boxes) do bn=bn+1 end
   log("containers: " .. bn)
   log("lights on board: " .. lamps)
   log(string.format("scan: %d items, %d states, %d sockets, %d egg sacks, %d enemies", items, st, #core.sockOrder, eg, np))
@@ -2404,6 +2542,7 @@ function W.tick(p, w, onPeer, vehicle)
   if now - since < WARMUP then return end
   if not core then
     core = Core.new(api, Net.role)
+    W.buildInit()
     mobs = Mobs.new(ma)
     support()
     try(function()
@@ -2415,7 +2554,11 @@ function W.tick(p, w, onPeer, vehicle)
       end)
       log("enemy3 swarm API: "..table.concat(names,","))
     end)
-    enemies = Enemy.new({now=ma.now,send=ma.send,log=log,loot=function(p) mobs:lootWindow(p) end},SwarmView.new(log))
+    enemies = Enemy.new({nightSpawn=true,lifetime=function()
+      return hooks.blueprint==true and hooks.spawn==true
+    end,now=ma.now,send=ma.send,log=log,loot=function(p) mobs:lootWindow(p) end},SwarmView.new(log))
+    W.chests=require("chests").new(xa)
+    W.quests=require("quests").new(log,W.send)
     boxes = Boxes.new(xa)
     boats = Boats.new(ba)
     power = Power.new(pa)
@@ -2446,13 +2589,23 @@ function W.tick(p, w, onPeer, vehicle)
 
   -- A peer may already have sent Q while this world was loading.
   Net.syncStart(core, now, function()
+    try(W.fab4.reset, W.fab4)
+    try(W.peer4.reset, W.peer4)
     W.weatherReset()
+    core.build:reset()
     enemies:reset(mobs.host)
+    W.chests:reset(mobs.host)
+    W.quests:reset()
+    if W.onPeerGone then try(W.onPeerGone) end
   end)
   if Net.connected then Net.receive(function(l)
+    if #l>65536 then return end
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
-    if t == "P\t" or t == "E\t" then onPeer(k, l:sub(3))
+    if t == "P\t" or t == "E\t" then
+      if k == "P" then try(W.peer4.pose, W.peer4, now, l:sub(3)) end
+      onPeer(k, l:sub(3))
+    elseif t == "v\t" then try(W.fab4.receive, W.fab4, l, now)
     elseif t == "A\t" or t == "J\t" or t == "B\t" then Gear.receive(k, l:sub(3))
     elseif t == "I\t" then try(Gear.play, avatar(), l:sub(3))
     elseif t == "i\t" or t == "b\t" or t == "r\t" then
@@ -2464,12 +2617,22 @@ function W.tick(p, w, onPeer, vehicle)
       local f = {}
       for v in (l:sub(3) .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
       try(W.extraReceive, k, f)
+    elseif t=="z\t" then try(W.quests.receive,W.quests,l,now)
+    elseif t=="c\t" and #l<=60700 then
+      local fs={}
+      for v in (l.."\t"):gmatch("([^\t]*)\t") do
+        if #fs>=7 then return end
+        fs[#fs+1]=v
+      end
+      try(W.chests.receive,W.chests,fs)
     elseif t == "j\t" then
       if #l <= 240 then
         local f = {}
         for v in (l .. "\t"):gmatch("([^\t]*)\t") do f[#f+1]=v end
         try(enemies.receive,enemies,f)
       end
+    elseif t=="u\t" or t=="x\t" or t=="g\t" then
+      try(core.build.receive,core.build,l)
     elseif t:sub(2) == "\t" and Mobs.types[k] then
       local f = {}
       for v in (l:sub(3) .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
@@ -2478,12 +2641,14 @@ function W.tick(p, w, onPeer, vehicle)
     else
       if t == "Q\t" or t == "q\t" then
         Net.syncLine(core, l, function()
+          W.quests:snapshot()
           Gear.forget()
           boats:wake()
           power:resend()
           -- Only the host may replay saved world state on reconnect.
           -- Ordinary guest changes still travel via their normal events.
           if core.tag == "H" then
+            W.chests:snapshot()
             boxes:snapshot()
             core:snapshot()
           end
@@ -2494,6 +2659,9 @@ function W.tick(p, w, onPeer, vehicle)
       try(core.receive, core, l)
     end
   end) end
+  try(core.build.tick,core.build,now)
+  try(W.fab4.tick, W.fab4, now, world, pawn, core.connected, try(avatar))
+  try(W.peer4.tick, W.peer4, now, world, pawn, try(avatar), Net.role == "H", core.connected)
   core:tick()
   if core.held and core.movers[core.held] then
     local hr = byAddr[core.movers[core.held]:GetAddress()]
@@ -2504,7 +2672,7 @@ function W.tick(p, w, onPeer, vehicle)
   end
   try(mobs.tick, mobs)
   if core.connected then
-    if not hooks.blueprint and now>=(hooks.next or 0) and (hooks.attempts or 0)<4 then
+    if (not hooks.blueprint or not hooks.spawn) and now>=(hooks.next or 0) and (hooks.attempts or 0)<4 then
       hooks.next,hooks.attempts=now+8,(hooks.attempts or 0)+1
       support()
     end
@@ -2522,6 +2690,8 @@ function W.tick(p, w, onPeer, vehicle)
     end
   end
   if core.connected then
+    try(W.chests.tick,W.chests,now)
+    try(W.quests.tick,W.quests,now,W.controller)
     try(boxes.tick, boxes, now)
     try(boats.tick, boats, now)
     try(power.tick, power, now)

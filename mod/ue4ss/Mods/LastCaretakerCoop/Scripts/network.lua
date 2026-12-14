@@ -3,6 +3,7 @@
 local M = { connected = false, role = "H" }
 local sid, fout, fin, buf, nextCheck = nil, nil, nil, "", 0
 
+local dropping=false
 local function slurp(p)
   local f = io.open(p, "r")
   if not f then return end
@@ -16,11 +17,16 @@ function M.update(now)
   nextCheck = now + 0.5
   local raw = slurp("coop_session.txt") or ""
   local id, role, st = raw:match("^(%d+) ([HC]) ([01])")
-  if not id then return end
+  if not id or #id>24 or not raw:match("^%d+ [HC] [01][%s]*$") and not raw:match("^%d+ [HC] [01]\r?\n") then
+    M.unreadable=(M.unreadable or 0)+1
+    if M.unreadable>=2 then M.connected=false end
+    return
+  end
+  M.unreadable=0
   if id ~= sid or not fin or not fout then
     if fout then fout:close() end
     if fin then fin:close() end
-    sid, buf = id, ""
+    sid, buf, dropping = id, "",false
     fout = io.open("coop_out_" .. id .. ".log", "ab")
     fin = io.open("coop_in_" .. id .. ".log", "rb")
   end
@@ -30,7 +36,7 @@ function M.update(now)
 end
 
 function M.discard()
-  buf = ""
+  buf,dropping = "",false
   if fin then fin:seek("end", 0) end
 end
 
@@ -40,17 +46,30 @@ function M.flush() if fout then fout:flush() end end
 function M.receive(cb)
   if not fin then return end
   fin:seek("cur", 0)
-  local d = fin:read("*a")
+  -- Bound one game-thread read. Preserve partial records, never pass a truncated
+  -- tail to a handler, and isolate an exception to its own record.
+  local d = fin:read(262144)
   if not d or d == "" then return end
-  buf = buf .. d
-  local pos = 1
+  local stream=buf..d
+  local pos=1
   while true do
-    local e = buf:find("\n", pos, true)
+    local e=stream:find("\n",pos,true)
     if not e then break end
-    cb((buf:sub(pos, e - 1):gsub("\r$", "")))
-    pos = e + 1
+    if not dropping and e-pos<=65537 then
+      local line=stream:sub(pos,e-1):gsub("\r$","")
+      if #line<=65536 and not line:find("[%z\r]") then
+        local good,why=pcall(cb,line)
+        if not good and (not M.badAt or os.clock()-M.badAt>5) then
+          M.badAt=os.clock()
+          print("[Coop] skipped record "..tostring(why):sub(1,160).."\n")
+        end
+      end
+    end
+    dropping=false
+    pos=e+1
   end
-  buf = buf:sub(pos)
+  if #stream-pos+1>65537 then dropping=true end
+  buf=dropping and "" or stream:sub(pos)
 end
 
 -- A freshly loaded game discards pre-world traffic. Its peer's first Q can

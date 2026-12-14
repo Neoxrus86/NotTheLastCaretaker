@@ -2,6 +2,7 @@
 local View = {}
 View.__index = View
 local LIMIT, MAX_SPEED = 2000, 600 -- active particles per scan, cm/s
+local NIGHT = "DA_SwarmTemplate_Night"
 local function safe(f, ...)
   local ok, x = pcall(f, ...)
   if ok then return x end
@@ -197,6 +198,54 @@ local function inspect(self,s,handlers,history,wid,now)
   end
   if next(events) then safe(self.log,"swarm evidence "..summary(events)) end
 end
+-- Local identity tokens are plain Lua tables. Lose continuity on a bad scan,
+-- changed handler, reused index, death hook or an unexplained spawn callback.
+-- A callback without a result key is useful only if every new slot is accounted for.
+function View:spawnEvent(slot)
+  self.birthCount=self.birthCount+1
+  if slot then self.births[slot]=(self.births[slot] or 0)+1 else self.unkeyed=true end
+end
+function View:lost(slot) self.gone[slot]=true end
+local function generations(self,s,history,refs,wid,now)
+  local prev=self.history
+  local continuous=prev and prev.wid==wid and now>prev.now and now-prev.now<.65
+    and s.groups==1 and s.unknown==0 and prev.clean
+  local added,matched=0,0
+  local clean=s.groups==1 and s.unknown==0
+  for id,g in pairs(history) do
+    local old=prev and prev.groups[id]
+    if g.bad or not g.name then clean=false end
+    if not old or old.bad or old.name~=g.name then continuous=false end
+  end
+  for slot,r in pairs(refs) do
+    local old=continuous and prev.groups[r.id].live[r.pk]
+    local p=history[r.id].live[r.pk]
+    if not old or self.gone[slot] or self.births[slot] or old.tid~=p.tid or old.kind~=p.kind then
+      added=added+1
+      if self.births[slot] then matched=matched+1 end
+    end
+  end
+  local keyed=0
+  for _ in pairs(self.births)do keyed=keyed+1 end
+  -- Streaming by itself is not a birth. Only a real local SpawnParticle
+  -- callback permits a new network birth. Never bootstrap the initial swarm.
+  local certain=clean and continuous and (not self.unkeyed or
+    (matched==keyed and self.birthCount==added))
+  s.clean=clean
+  for slot,r in pairs(refs) do
+    local old=certain and prev.groups[r.id].live[r.pk]
+    local p=history[r.id].live[r.pk]
+    local same=old and old.tid==p.tid and old.kind==p.kind and not self.gone[slot] and not self.births[slot]
+    p.life=same and old.life or {}
+    r.life,r.tid=p.life,p.tid
+    r.lost=self.gone[slot]
+    local member=s.members[slot]
+    member.life=p.life
+    member.born=certain and not same and (self.births[slot]==1 or
+       (self.unkeyed and not self.births[slot] and not old))
+  end
+  s.birthCount,s.changed= self.birthCount,added
+end
 local function collect(self,world,pawn,primary,report,now)
   local wid = address(world)
   if not wid or not pawn or not pawn:IsValid() then
@@ -249,7 +298,10 @@ local function collect(self,world,pawn,primary,report,now)
     end
     if count(h.ActiveParticles) ~= n then return nil,"list changed" end
   end
+  generations(self,s,history,refs,wid,now)
   inspect(self,s,handlers,history,wid,now)
+  self.history.clean=s.clean
+  self.pawnId=safe(address,pawn)
   if report then
     safe(self.log,string.format("swarm view groups=%d active=%d unloaded=%d free=%d partial=%s unknown=%d reasons=%s types=%s",
       s.groups,s.active,s.unloaded,s.free,tostring(partial),s.unknown,summary(reasons),summary(types))
@@ -259,13 +311,14 @@ local function collect(self,world,pawn,primary,report,now)
   return s
 end
 function View.new(log)
-  return setmetatable({log=log,refs={},nextLog=0},View)
+  return setmetatable({log=log,refs={},nextLog=0,birthCount=0,births={},gone={}},View)
 end
 function View:scan(world,pawn,primary,now)
   self.refs,self.wid = {},nil
   local report = now >= self.nextLog
   if report then self.nextLog = now+20 end
   local ok,s,why = pcall(collect,self,world,pawn,primary,report,now)
+  self.births,self.gone,self.birthCount,self.unkeyed={},{},0,false
   if ok and s then return s end
   self.history=nil
   if not ok then
@@ -275,12 +328,109 @@ function View:scan(world,pawn,primary,now)
   if report then safe(self.log,"swarm view gap: "..why) end
   return nil,why
 end
-local function checked(self,slot,kind,remove,x,y,z)
+function View:sameLife(slot,stamp,afterCall)
+  local r=self.refs[slot]
+  return stamp~=nil and r~=nil and r.life==stamp and (afterCall or not self.gone[slot])
+    and not self.unkeyed and not self.births[slot]
+end
+
+-- This method is called on the game thread only, after processing this
+-- frame's moves/removals. No references into a particle array survive SpawnParticle.
+local function spawn(self,target)
+  if target.kind~=NIGHT or self.birthCount~=0 or not self.wid or not self.pawnId then return nil,"context" end
+  local gi=FindFirstOf("VoyageGameInstance")
+  if not address(gi) or gi:GetCurrentState():ToString()~="Playing" then return nil,"state" end
+  local pc=FindFirstOf("VoyagePlayerController")
+  if not address(pc) or address(pc:GetWorld())~=self.wid or address(pc.Pawn)~=self.pawnId
+    or not (safe(function() return pc:IsLocalController() end)
+       or safe(function() return pc:IsLocalPlayerController() end)) then return nil,"pawn" end
+  local origin=position(pc.Pawn:K2_GetActorLocation())
+  if not origin then return nil,"origin" end
+  local function d(p) return (p.x-target.x)^2+(p.y-target.y)^2+(p.z-target.z)^2 end
+  if d(origin)<300^2 or d(origin)>3200^2 then return nil,"range" end
+  local h,hid=nil,nil
+  for _,candidate in pairs(FindAllOf("VoyageSwarmHandler") or {})do
+    local id=safe(current,candidate,self.wid)
+    if id then
+      if hid and id~=hid then return nil,"handlers" end
+      h,hid=candidate,id
+    end
+  end
+  if not h or not self.handlers[hid] or not self.history.clean then return nil,"handler" end
+  local templates=h.SwarmTemplates
+  local length=count(templates)
+  if length>1024 then return nil,"templates" end
+  local template
+  for i=1,length do
+    if i>count(templates) then return nil,"template-change" end
+    local v=templates[i]
+    if type(v)=="userdata" then
+      local kind=v:type()
+      if kind=="RemoteUnrealParam" or kind=="LocalUnrealParam" then v=v:get() end
+    end
+    if address(v) and v:GetFName():ToString()==NIGHT then
+      if template then return nil,"ambiguous" end
+      template=v
+    end
+  end
+  if not template then return nil,"registration" end
+  local tid=address(template)
+  local n=count(h.ActiveParticles)
+  if n>=180 then return nil,"capacity" end
+  local active={}
+  for i=1,n do
+    local p=sample(h,i)
+    if not p or active[p.pk] then return nil,"incomplete" end
+    active[p.pk]=true
+    if p.kind==NIGHT and d(p)<=190^2 then return nil,"nearby" end
+  end
+  if n~=count(h.ActiveParticles) or current(h,self.wid)~=hid then return nil,"changed" end
+  -- From this point onward any failure is indeterminate. Never call again
+  -- for the same birth, including on a lost reply or a duplicate packet.
+  local k=h:SpawnParticle({SwarmTemplate=template,Location={X=target.x,Y=target.y,Z=target.z},
+    Velocity={X=0,Y=0,Z=0},Rotation={X=0,Y=0,Z=0,W=1.0},
+    SelectedVolumeID=-1,bDestroyOnUnload=true,bSleeping=false})
+  if not finite(k) or k<0 or k>999999 or k%1~=0 or active[k] then return nil,"uncertain" end
+  local slot=tostring(hid).."/"..tostring(k)
+  -- Some handlers fill a recycled index one tick later. The first read is
+  -- diagnostic only. An independent subsequent clean scan is mandatory.
+  local initial=safe(function()
+    local p=particle(h,k)
+    return p and identify(p)==NIGHT and address(p.SwarmTemplate)==tid and d(position(p.Location))<=190^2
+  end)
+  return {slot=slot,tid=tid,initial=initial==true}
+end
+function View:spawnNight(target)
+  local ok,r,why=pcall(spawn,self,target)
+  if not ok then return nil,"uncertain" end
+  return r,why
+end
+function View:birthMatches(candidate,member)
+  local r=self.refs[candidate.slot]
+  return member and member.born and member.kind==NIGHT and r and not r.lost and r.tid==candidate.tid
+    and self:sameLife(candidate.slot,member.life)
+end
+local function checked(self,slot,kind,remove,x,y,z,stamp,step)
   local r = self.refs[slot]
   if not r or r.kind ~= kind or current(r.h,self.wid) ~= r.id then return false end
-  if keyAt(r.h.ActiveParticles,r.idx) ~= r.pk then return false end
+  if stamp and not self:sameLife(slot,stamp) then return false end
+  if keyAt(r.h.ActiveParticles,r.idx) ~= r.pk then
+    -- A preceding removal in this tick can compact the list. Locate only
+    -- the exact stamped key. Never take the new occupant of the old index.
+    if not stamp then return false end
+    local a=r.h.ActiveParticles
+    local n=count(a)
+    if n>LIMIT then return false end
+    local found
+    for i=1,n do
+      if keyAt(a,i)==r.pk then if found then return false end;found=i end
+    end
+    if not found or count(a)~=n then return false end
+    r.idx=found
+  end
   local p = particle(r.h,r.pk)
   if not p or identify(p) ~= kind then return false end
+  if stamp and address(p.SwarmTemplate)~=r.tid then return false end
   if remove then
     self.refs[slot] = nil
     local history=self.history and self.history.groups[r.id]
@@ -292,16 +442,17 @@ local function checked(self,slot,kind,remove,x,y,z)
   if not l then return false end
   local dx,dy,dz = x-l.x,y-l.y,z-l.z
   local dist = math.sqrt(dx*dx+dy*dy+dz*dz)
-  local scale = dist > MAX_SPEED/6 and MAX_SPEED/dist or 6
+  local gain = (stamp and step) and 1/math.max(.2,math.min(.33,step)) or 6
+  local scale = dist > MAX_SPEED/gain and MAX_SPEED/dist or gain
   local v = p.Velocity
   if not position(v) then return false end
   v.X,v.Y,v.Z = dx*scale,dy*scale,dz*scale
   return true
 end
-function View:move(slot,kind,x,y,z)
-  return safe(checked,self,slot,kind,false,x,y,z) == true
+function View:move(slot,kind,x,y,z,stamp,step)
+  return safe(checked,self,slot,kind,false,x,y,z,stamp,step) == true
 end
-function View:remove(slot,kind)
-  return safe(checked,self,slot,kind,true) == true
+function View:remove(slot,kind,stamp)
+  return safe(checked,self,slot,kind,true,nil,nil,nil,stamp) == true
 end
 return View

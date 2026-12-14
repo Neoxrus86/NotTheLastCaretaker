@@ -112,6 +112,7 @@ local function num(s, m)
   if n and n == n and n > -m and n < m then return n end
 end
 function B:receive(f)
+  if #f~=10 or (f[10]~="0" and f[10]~="1" and f[10]~="2") then return end
   local key = f[2]
   local r = { x = num(f[3], 1e9), y = num(f[4], 1e9), z = num(f[5], 1e9), w = num(f[6], 1000), vx = num(f[7], 20000), vy = num(f[8], 20000), turn = num(f[9], 720), driven = f[10] == "1" or f[10] == "2", helm = f[10] == "2" }
   if not key or not (r.x and r.y and r.z and r.w and r.vx and r.vy and r.turn) then return end

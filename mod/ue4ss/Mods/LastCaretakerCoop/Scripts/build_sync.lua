@@ -1,0 +1,246 @@
+-- Sync Test 4. Synchronise finished module actors, never recipes, queues or costs.
+-- u key class x y z pitch yaw roll boat [mount] [host-native-id]
+-- x key            native destruction of a tracked module, never a stream-out
+-- g A key          registered under this exact key (idempotent)
+local B = {}
+B.__index = B
+local CAP, LIFETIME, MAX_ATTEMPTS = 96, 75, 8
+
+local function count(t)
+  local n=0
+  for _ in pairs(t) do n=n+1 end
+  return n
+end
+local function numeric(x, limit)
+  if type(x)~="string" or #x>24 or not x:match("^%-?%d+%.?%d*$") then return end
+  local v=tonumber(x)
+  if v and math.abs(v)<=limit then return v end
+end
+local function pid(x)
+  if type(x)~="string" or #x>20 or not x:match("^%-?%d+$") then return false end
+  local v=math.tointeger(tonumber(x))
+  return v and v~=0 and tostring(v)==x
+end
+local function keyParts(k)
+  if type(k)~="string" or #k>155 then return end
+  local side,id,name=k:match("^new([HC])(%-?%d+):([%w_]+_C)$")
+  if not side then id,name=k:match("^(%-?%d+):([%w_]+_C)$") end
+  if pid(id) and #name<=120 then return name,side,id end
+end
+-- Reject arbitrary assets and mismatched keys before any LoadAsset call.
+function B.allowed(path,name)
+  if type(path)~="string" or #path>300 then return false end
+  local dir,asset,cls=path:match("^/Game/Blueprints/([%w_/]+)/([%w_]+)%.([%w_]+_C)$")
+  if not dir or asset.."_C"~=cls or cls~=name or dir:find("//",1,true) then return false end
+  if dir=="Modules" or dir:match("^Modules/") then
+    return (asset:match("^BP_Module_[%w_]+$") or asset:match("^BP_SUModule_[%w_]+$"))~=nil
+  end
+  if dir=="Cables" then return asset:match("^BP_Cable_Extender_Socket_[%w_]+$")~=nil end
+  if dir=="Interactives/Containers" then
+    return asset=="BP_Inventory_PlayerBox" or asset:match("^BP_Inventory_PlayerBox_[%w_]+$")~=nil
+  end
+  return false
+end
+function B.parse(line,role)
+  if type(line)~="string" or #line>700 or line:find("[\r\n%z]") then return end
+  local f={}
+  for s in (line.."\t"):gmatch("([^\t]*)\t") do f[#f+1]=s end
+  if #f<10 or #f>12 or f[1]~="u" then return end
+  local name,side=keyParts(f[2])
+  -- Guests may only propose new guest modules. Hosts can replay either origin.
+  if not side or (role=="H" and side~="C") or not B.allowed(f[3],name) then return end
+  local frame,mount,source=f[10],f[11] or "",f[12] or ""
+  if frame~="" and (#frame>100 or not frame:match("^BP_Boat_[%w_]+_C$")) then return end
+  if mount~="" and not (mount=="V" and frame~="") then return end
+  if source~="" and (role~="C" or not pid(source)) then return end
+  local limit=frame=="" and 1e8 or 10000
+  local r={class=f[3], x=numeric(f[4],limit), y=numeric(f[5],limit), z=numeric(f[6],limit),
+    p=numeric(f[7],360), w=numeric(f[8],360), r=numeric(f[9],360),
+    f=frame~="" and frame or nil, mount=mount, source=source, name=name}
+  if not (r.x and r.y and r.z and r.p and r.w and r.r) then return end
+  return f[2],r
+end
+function B:note(s)
+  local now=self.c.api.now()
+  if now>=(self.nextLog or 0) then
+    self.c.api.log("build4 "..s)
+    self.nextLog=now+0.35
+  end
+end
+function B:publish(key,again)
+  local c=self.c
+  local a=c.movers[key]
+  local name,side=keyParts(key)
+  if not a or not side or c.modTomb[key] or c.modEndQ[key] then return false end
+  local r=c.api.modDescribe(a)
+  if not r then
+    local n=(self.describing[key] or 0)+1
+    self.describing[key]=n
+    if n<8 then c.modNewQ[key]=c.api.now()+0.4 end
+    return false
+  end
+  if not B.allowed(r.class,name) then return false end
+  self.describing[key]=nil
+  if not c.connected then return c.tag=="H" end
+  local msg=table.concat({"u",key,r.class,r.x,r.y,r.z,r.p,r.w,r.r,r.f or "",r.mount or "",
+                           c.tag=="H" and r.source or ""},"\t")
+  if not B.parse(msg,c.tag=="H" and "C" or "H") then return false end
+  local now=c.api.now()
+  local prev=self.sent[key]
+  local n=again and prev and prev.n+1 or 1
+  if prev or count(self.sent)<CAP then
+    self.sent[key]={at=now+math.min(n*1.5,8),n=n}
+  end
+  c:send(msg)
+  if n==1 then self:note("sent "..name.." frame="..(r.f or "world").." mount="..(r.mount or "")) end
+  return true
+end
+function B:ack(key,a)
+  local c=self.c
+  if c.movers[key]~=a or c.modTomb[key] or c.modEndQ[key] then return false end
+  self.inbox[key]=nil
+  if c.tag=="H" then c.modOwn[key]=true end
+  c:send("g","A",key)
+  return true
+end
+function B:remove(key)
+  local c=self.c
+  local name,side,id=keyParts(key)
+  if not name or c.modTomb[key] then return end
+  local h=c.movers[key]
+  if not h then
+    -- A delayed boat/asset can still have an outstanding offer. Cancel it only.
+    if self.inbox[key] or self.attempted[key] or c.modOwn[key] then
+      self.inbox[key],self.sent[key],c.modOwn[key]=nil,nil,nil
+      c.modTomb[key]=true
+      c.cargo:forget(c,key)
+    end
+    return
+  end
+  if side and not (self.attempted[key] or self.confirmed[key] or self.sent[key]) then return end
+  if not side and not (c.seen[id] and c:trusted(id)) then return end
+  local ok,match=pcall(self.b.matches,h,key,name,side,id)
+  if not ok or not match then self:note("delete skipped: identity mismatch");return end
+  self.sent[key],self.inbox[key],self.confirmed[key]=nil,nil,nil
+  self.baseReceive(c,"x\t"..key)
+end
+function B:receive(line)
+  local t=line:sub(1,2)
+  if t~="u\t" and t~="x\t" and t~="g\t" then return false end
+  local c=self.c
+  if not c.connected or #line>700 then return true end
+  if t=="g\t" then
+    local key=line:match("^g\tA\t([%w_:%-]+)$")
+    if key and self.sent[key] and c.movers[key] and not c.modTomb[key] then
+      self.sent[key],self.confirmed[key]=nil,true
+      self:note("ack "..key)
+    end
+    return true
+  end
+  if t=="x\t" then self:remove(line:sub(3));return true end
+  local key,r=B.parse(line,c.tag)
+  if not key or c.modTomb[key] or c.modEndQ[key] then return true end
+  if c.movers[key] then
+    local ok,match=pcall(self.b.matches,c.movers[key],key,r.name,true)
+    if ok and match then self:ack(key,c.movers[key]) end
+    return true
+  end
+  -- An earlier call to SpawnActor might have succeeded despite an exception.
+  -- Never guess by spawning it again in this world.
+  if self.attempted[key] then return true end
+  local now=c.api.now()
+  local pending=self.inbox[key]
+  if pending then
+    if pending.r.class==r.class and pending.r.mount==r.mount then pending.r=r end
+  elseif count(self.inbox)<CAP then
+    self.inbox[key]={r=r,at=now,expires=now+LIFETIME}
+  end
+  return true
+end
+function B:process(key,offer,now)
+  local c=self.c
+  if now>=offer.expires or c.modTomb[key] or c.modEndQ[key] or self.attempted[key] then
+    self.inbox[key]=nil
+    return
+  end
+  if now<offer.at then return end
+  offer.at=now+0.4
+  local r=offer.r
+  local world=r
+  if r.f then
+    world=c.api.world(r)
+    if not world then return end
+  end
+  if not c.api.canSpawn(world) then return end
+  -- Resolve the current boat transform again every time a retry is considered.
+  world.class,world.name,world.mount,world.source,world.f=r.class,r.name,r.mount,r.source,r.f
+  local ready,reason=self.b.prepare(key,world)
+  if not ready then
+    if reason=="conflict" or reason=="unsupported" then
+      self.inbox[key]=nil
+      self:note("not created: "..reason.." "..r.name)
+    end
+    return
+  end
+  self.inbox[key],self.attempted[key]=nil,true
+  local ok,a=pcall(self.b.create,key,world,ready)
+  if ok and a and self:ack(key,a) then
+    self:note("registered "..r.name)
+  else
+    self:note("creation unconfirmed, no retry "..r.name)
+  end
+end
+function B:tick(now)
+  local c=self.c
+  if not c.connected or now<(self.nextTick or 0) then return end
+  self.nextTick=now+0.1
+  -- Resolve an entire simultaneous batch before choosing a winner. Different
+  -- identities in the same physical space are never interchangeable.
+  local conflicts={}
+  for a,x in pairs(self.inbox) do
+    for b,y in pairs(self.inbox) do
+      if a<b and x.r.class==y.r.class and x.r.f==y.r.f
+         and (x.r.x-y.r.x)^2+(x.r.y-y.r.y)^2+(x.r.z-y.r.z)^2<35^2 then
+        conflicts[a],conflicts[b]=true,true
+      end
+    end
+  end
+  for key in pairs(conflicts) do
+    self.inbox[key],self.attempted[key]=nil,true
+    self:note("ambiguous simultaneous builds, skipped "..key)
+  end
+  local budget=4
+  for key,t in pairs(self.inbox) do
+    if now>=t.at and budget>0 then
+      budget=budget-1
+      if not pcall(self.process,self,key,t,now) then
+        self:note("prepare failed "..key)
+      end
+    end
+  end
+  for key,t in pairs(self.sent) do
+    if not c.movers[key] or c.modTomb[key] or c.modEndQ[key] then self.sent[key]=nil
+    elseif now>=t.at then
+      if t.n>=MAX_ATTEMPTS then
+        self.sent[key]=nil
+        self:note("no registration confirmation "..key)
+      else
+        t.at=now+1.5
+        if not self:publish(key,true) then self.sent[key]=nil end
+      end
+    end
+  end
+end
+function B:reset()
+  self.inbox,self.nextTick={},0
+  -- Preserve issued keys, tombstones and unacknowledged results for this world.
+  for _,s in pairs(self.sent) do s.at=self.c.api.now()+1 end
+end
+function B.attach(c,b)
+  local self=setmetatable({c=c,b=b,inbox={},sent={},attempted={},confirmed={},describing={},
+                            baseReceive=c.receive},B)
+  c.sendMod=function(_,key) return self:publish(key,false) end
+  c.build=self
+  return self
+end
+return B

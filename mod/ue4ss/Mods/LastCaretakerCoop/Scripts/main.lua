@@ -6,9 +6,21 @@ local Rot = require("rot")
 local Avatar = require("avatar")
 require("autoload")
 local DummyActor = nil
-local peerPose = nil
+local peerPose,peerAt = nil,0
 local function onPeer(kind, data)
-    if kind == "P" then peerPose = data end
+    if kind=="P" and type(data)=="string" and #data<=500 then
+        local n=0
+        for field in (data..","):gmatch("([^,]*),") do
+            n=n+1
+            if n==9 then
+                if not field:match("^[%w_]+$") then return end
+            else
+                local v=tonumber(field)
+                if not v or not (math.abs(v)<1e8) then return end
+            end
+        end
+        if n==8 or n==13 then peerPose,peerAt=data,os.clock() end
+    end
 end
 local lastChar, lastPoseSent = nil, 0
 W.avatar = function() if DummyActor and DummyActor:IsValid() then return DummyActor end end
@@ -247,6 +259,7 @@ LoopInGameThreadWithDelay(40, function()
                     x, y, z, yaw, normPitch, isJumping and 1 or 0, isCrouching and 1 or 0, speed) .. dk)
             end
 
+            if peerPose and os.clock()-peerAt>6 then W.onPeerGone() end
             if peerPose then
                 local data = peerPose
                 if data and data ~= "" then
@@ -381,7 +394,16 @@ LoopInGameThreadWithDelay(40, function()
     return false
 end)
 
-W.onReset = function() cachedPC, nextLook, lastChar, DummyActor, frame = nil, 0, nil, nil, nil end
+W.onPeerGone=function()
+    local a=DummyActor
+    DummyActor,frame,peerPose,hasReceivedInitial,lastSpawnAttempt=nil,nil,nil,false,0
+    pcall(Avatar.forget)
+    if a and a:IsValid() and a~=lastChar then pcall(function()a:K2_DestroyActor()end) end
+end
+W.onReset=function()
+    cachedPC,nextLook,lastChar,DummyActor,frame=nil,0,nil,nil,nil
+    peerPose,hasReceivedInitial,lastSpawnAttempt=nil,false,0
+end
 W.start()
 
 LoopInGameThreadAfterFrames(1, function()
