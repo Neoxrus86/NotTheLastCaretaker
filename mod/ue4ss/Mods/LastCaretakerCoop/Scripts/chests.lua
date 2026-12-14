@@ -274,6 +274,18 @@ local function samePair(self,t,a,b)
     and rawequal(b.h.inv,t.ri) and rawequal(a.h.a,t.la) and rawequal(b.h.a,t.ra)
     and (not self.api.distinct or self.api.distinct(a.h,b.h))
 end
+local function othersQuiet(self,a,b)
+  for _,o in pairs(self.boxes)do
+    if o~=a and o~=b and (o.base or o.initial) then
+      if o.pending or o.unsent or o.pair or o.primeCheck or o.blocked
+        or readPair(self,o)~=(o.base or o.initial) then return end
+    end
+  end
+  for _,o in pairs(self.parked)do
+    if o.pending or o.unsent or o.pair or o.primeCheck then return end
+  end
+  return true
+end
 -- Accept at most one observed follow-up on exactly the two original slots.
 -- A one-sided sample, a third candidate or a different native lifetime
 -- taints the entire pair, even if a later snapshot happens to add up again.
@@ -287,15 +299,7 @@ local function follow(self,t,a,b,l,r,now)
   if not d or not x or d.slot~=t.ls or x.slot~=t.rs or d.n~=-x.n
     or not like(d.e,t.item) or not like(x.e,t.item)
     or d.slot>=self.api.cap(a.h) or x.slot>=self.api.cap(b.h) then return end
-  for _,o in pairs(self.boxes)do
-    if o~=a and o~=b and (o.base or o.initial) then
-      if o.pending or o.unsent or o.pair or o.primeCheck or o.blocked
-        or readPair(self,o)~=(o.base or o.initial) then return end
-    end
-  end
-  for _,o in pairs(self.parked)do
-    if o.pending or o.unsent or o.pair or o.primeCheck then return end
-  end
+  if not othersQuiet(self,a,b) then return end
   if readPair(self,a)~=l or readPair(self,b)~=r then return end
   t.nextL,t.nextR=l,r
   return d,x
@@ -408,7 +412,42 @@ local function receivePair(self,f,now)
   end
   return true
 end
-local function sendEdit(self,k,b,prev,cur,now,proof)
+-- A second move may precede the first receipt. Keep one local midpoint
+-- only for exact, opposite one-slot changes in this chest and private bag.
+-- A bag slot may differ on the second move. The public slot may not.
+local function readBag(self)
+  if self.api.bag then return self.api.bag(true) end
+end
+local function transfer(left,right,from,to)
+  local d=single(left,right)
+  local x=d and from and to and single(from,to)
+  if x and d.n==-x.n and like(d.e,x.e) then return d end
+end
+local function midpoint(self,b,p,now)
+  if not p.proof or not b.bagId or b.bagSession~=self.session or now-b.bagAt>.6 then return end
+  local bag,id=readBag(self)
+  if id~=b.bagId then return end
+  local mid=format(bag)
+  local d=transfer(p.prev,p.cur,format(p.proof),mid)
+  if d then
+    return {mid=mid,id=id,slot=d.slot,item=d.e,expires=now+3,link=self.session,h=b.h,inv=b.h.inv,a=b.h.a}
+  end
+end
+local function sameWindow(self,b,p,q,now)
+  return q and q.link==self.session and now<q.expires and not p.recipe and not b.primeCheck
+    and (b.craftUntil or 0)<now and b.reloaded==nil and rawequal(q.h,b.h)
+    and rawequal(q.inv,b.h.inv) and rawequal(q.a,b.h.a) and othersQuiet(self,b)
+end
+local function secondMove(self,b,p,before,now)
+  local q=p.midpoint
+  if not sameWindow(self,b,p,q,now) or p.followup and p.followup~=before then return end
+  local bag,id=readBag(self)
+  if id~=q.id then return end
+  q.final=format(bag)
+  local d=transfer(p.cur,before,q.mid,q.final)
+  if d and q.slot==d.slot and like(q.item,d.e) then return q end
+end
+local function sendEdit(self,k,b,prev,cur,now,proof,guard)
   if b.pending then return end
   if pairStart(self,k,b,prev,cur,now) then return end
   -- Do not credit a third chest for a matching withdrawal from either
@@ -434,6 +473,7 @@ local function sendEdit(self,k,b,prev,cur,now,proof)
   b.primeCheck,b.unsent=nil,nil
   self.serial=self.serial+1
   local p={seq=self.serial,revision=b.rev,prev=prev,cur=cur,proof=proof,at=now+1.2}
+  if guard then p.guard=guard else p.midpoint=midpoint(self,b,p,now) end
   b.pending=p
   transmit(self,k,b,p)
 end
@@ -452,7 +492,10 @@ local function client(self,k,b,d,now)
     paired(self,t,now);return
   end
   local p=b.pending
-  if p and b.reloaded==nil then p.followup=(d~=p.cur and d or nil) end
+  if p and b.reloaded==nil then
+    if p.followup and p.followup~=d then p.midpoint=nil end
+    p.followup=(d~=p.cur and d or nil)
+  end
   if b.resume then
     if now>=b.query then query(self,k,b);b.query=now+1.3 end
     return
@@ -478,9 +521,9 @@ local function client(self,k,b,d,now)
     if now>=b.query then query(self,k,b);b.query=now+8 end
     if not self.bagRead then
       self.bagRead=true
-      self.proof=self.api.bag and self.api.bag() or nil
+      self.proof,self.proofId=readBag(self)
     end
-    b.bag=self.proof
+    b.bag,b.bagId,b.bagSession,b.bagAt=self.proof,self.proofId,self.session,now
   end
 end
 -- The normal proximity watch is insufficient for automatic crafting.
@@ -664,37 +707,50 @@ function C:receive(f)
       return fail(self,k,b,"unconfirmed craft during reload")
     end
   end
-  local target=d
+  local target,undo,prev,guard=d
+  local step=p and before~=anchor and secondMove(self,b,p,before,now)
   if p and status=="deny" then
     -- Revert only a proven, exact local transfer. Never infer a player's
     -- backpack from remote quantities or touch unrelated or changed slots.
-    if before~=p.cur or p.recipe or not self.api.undo or not p.proof then
+    if before~=p.cur and not step or p.recipe or not self.api.undo or not p.proof
+      or p.guard and not sameWindow(self,b,p,p.guard,now) then
       return fail(self,k,b,"conflict without transfer proof")
     end
-    -- The inventory is never changed until the authoritative chest has
-    -- been applied. Compensate the chest if the local inverse fails.
-    if not save(self,b.h,d) then return fail(self,k,b,"conflict chest write") end
-    local pass,undone=pcall(self.api.undo,p.proof,canon(p.prev),canon(p.cur))
-    if not pass or not undone then
-      local restored=save(self,b.h,before)
-      return fail(self,k,b,"unconfirmed inverse, chest restored="..tostring(restored))
-    end
-    self.api.log("chest4 conflict reversed "..ack)
-  end
-  if before~=anchor then
+    undo,prev,guard=p.proof,p.prev,p.guard or step
+  elseif before~=anchor then
     if not p and b.base then
       -- A new host update arrived before the UI edit could be polled.
       sendEdit(self,k,b,anchor,before,now,b.bag);return true
     end
     local rebased=C.merge(canon(anchor),canon(d),canon(before),self.api.cap(b.h))
     target=format(rebased)
-    if not target then return fail(self,k,b,"edits while waiting") end
+    if not target then
+      if not step or not self.api.undo then return fail(self,k,b,"edits while waiting") end
+      -- The first move settled. The second cannot merge and was never sent.
+      undo,prev,guard,target=canon(step.mid),anchor,step,d
+    end
   end
-  if not (p and status=="deny") and not save(self,b.h,target) then return fail(self,k,b,"client write verification") end
+  if undo and before==prev and (not guard or guard.final~=format(undo)) then
+    return fail(self,k,b,"unverified return")
+  end
+  if not save(self,b.h,target) then return fail(self,k,b,"client write verification") end
+  if undo and before~=prev then
+    local pass,undone=pcall(self.api.undo,undo,canon(prev),canon(before),guard)
+    if not pass or not undone then
+      local restored=data(self,b.h)==d and save(self,b.h,before)
+      return fail(self,k,b,"unconfirmed inverse, chest restored="..tostring(restored))
+    end
+    self.api.log("chest4 conflict reversed "..ack)
+  end
   b.pending,b.base,b.rev,b.initial,b.query=nil,d,rev,d,now+8
   b.unsent,b.primeCheck,b.reloaded=nil,nil,nil
-  if target~=d then sendEdit(self,k,b,d,target,now,nil)
-  else b.bag=self.api.bag and self.api.bag() or nil end
+  if target~=d then
+    if step and not transfer(d,target,step.mid,step.final) then step=nil end
+    sendEdit(self,k,b,d,target,now,step and canon(step.mid) or nil,step)
+  else
+    b.bag,b.bagId=readBag(self)
+    b.bagAt,b.bagSession=now,self.session
+  end
   return true
 end
 return C

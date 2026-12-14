@@ -802,13 +802,15 @@ end
 function xa.cap(h)
   return try(function()return math.max(0,math.min(100001,h.inv:GetTotalNumSlots()))end) or 0
 end
-function xa.bag()
+function xa.bag(identify)
   return try(function()
     local a=W.controller
     if not ok(a) then return end
     local inv=a:GetInventoryComponent(1)
     if not ok(inv) or inv.Type~=1 then return end
-    return xa.read({inv=inv,a=a,personal=true})
+    local slots=xa.read({inv=inv,a=a,personal=true})
+    if identify then return slots,try(function()return inv:GetAddress()end) end
+    return slots
   end)
 end
 function xa.distinct(a,b)
@@ -829,6 +831,7 @@ function xa.write(h,want,expected)
     local changed,items={},{}
     local codec=Boxes.format
     local target,initial=codec(want),codec(have)
+    if h.observed and initial~=h.observed then return false end
     if expected and (initial~=expected or h.personal) then return false end
     if target==initial then return true end
     local cls=StaticFindObject("/Script/Voyage.VoyageItem")
@@ -921,9 +924,10 @@ function xa.write(h,want,expected)
   end
   return try(run)==true
 end
-function xa.undo(proof,old,new)
-  local now=xa.bag()
+function xa.undo(proof,old,new,guard)
+  local now,id=xa.bag(guard~=nil)
   if not proof or not now or not old or not new then return false end
+  if guard and (not id or guard.id~=id or guard.final~=Boxes.format(now)) then return false end
   local total,delta={},{}
   local function key(e) return e.path.."|"..e.hex.."|"..e.flags end
   local function add(t,sign)
@@ -948,7 +952,9 @@ function xa.undo(proof,old,new)
   end
   if not compatible(proof,now,-1) or not compatible(now,proof,1) then return false end
   local a=W.controller
-  return xa.write({inv=a:GetInventoryComponent(1),a=a,personal=true},proof)
+  local inv=a:GetInventoryComponent(1)
+  if guard and (not ok(inv) or inv.Type~=1 or inv:GetAddress()~=guard.id) then return false end
+  return xa.write({inv=inv,a=a,personal=true,observed=guard and guard.final},proof)
 end
 
 function xa.replace(expected,items)
