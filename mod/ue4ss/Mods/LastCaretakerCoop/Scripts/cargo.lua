@@ -4,7 +4,7 @@ M.__index = M
 local CAP, TTL = 96, 8
 
 function M.new()
-  return setmetatable({ waiting = {}, follow = {}, count = 0, touched = {}, localUntil = {}, anchor = {}, sent = {}, nextTry = 0 }, M)
+  return setmetatable({ waiting = {}, follow = {}, count = 0, touched = {}, grips = {}, localUntil = {}, anchor = {}, sent = {}, nextTry = 0 }, M)
 end
 
 -- Keep only the newest M for a given network id. A missing actor is not an
@@ -15,13 +15,14 @@ end
 
 function M:forget(c, pid)
   self:drop(c:net(pid))
+  self.grips[pid]=nil
   self.follow[pid]=nil
   self.localUntil[pid], self.sent[pid], self.touched[pid], c.trail[pid], self.anchor[pid] = nil, nil, nil, nil, nil
   if c.remoteT then c.remoteT[pid] = nil end
 end
 
 function M:offline()
-  self.follow={}
+  self.grips,self.follow={},{}
   self.waiting, self.count, self.localUntil, self.sent, self.anchor = {}, 0, {}, {}, {}
 end
 
@@ -48,6 +49,24 @@ function M:grab(c, pid, now)
   self.localUntil[pid], c.trail[pid], self.anchor[pid] = now + 8, now + 8, nil
 end
 
+-- Keep a local ordinal for the ordered, reliable hand stream. Both sides
+-- must have seen a live loose grab and its explicit release before a new
+-- fabricator adjustment can apply. A stale snapshot cannot finish a grip.
+local function grip(self,c,pid,who,held,release,binding,now)
+  if who~="H" and who~="C" or not c.l2n or not c.l2n[pid] then return end
+  local t=self.grips[pid]
+  if held then
+    if not t or t.done or t.who~=who then
+      local seq=t and t.seq+1 or 1
+      t={seq=seq,who=who,mark=who..seq}
+      self.grips[pid]=t
+    end
+    if binding=="L" then t.loose=true end
+  elseif release and t and t.who==who and t.loose then
+    t.done=now
+  end
+end
+
 local function near(r, prev)
   return prev and r.f == prev.f and r.binding==prev.binding
     and math.abs(r.x - prev.x) + math.abs(r.y - prev.y) + math.abs(r.z - prev.z) < 2
@@ -59,6 +78,7 @@ function M:transmit(c, pid, r, now)
   local held = c.held == pid
   local manual = self.localUntil[pid] and now <= self.localUntil[pid]
   if held then self.touched[pid] = true end
+  if held or manual then grip(self,c,pid,c.tag,held,manual,r.binding,now) end
   -- Continue a late deck roll at low rate. As soon as the native weld
   -- appears, return to full rate until the final pose has settled.
   local drift=self.follow[pid]
@@ -162,8 +182,12 @@ local function apply(self, c, id, r, now)
   local target = world(c, r)
   if not target then return false end
   target.held, target.released, target.binding = r.held, r.released, r.binding
+  target.handRelease=r.handRelease
   self.follow[pid]=nil
   if r.held or r.released then self.touched[pid] = true end
+  if r.held or r.handRelease then
+    grip(self,c,pid,c.tag=="C" and "H" or "C",r.held,r.handRelease,r.binding,now)
+  end
   self.localUntil[pid], self.sent[pid], c.trail[pid], self.anchor[pid] = nil, nil, nil, nil
   c.remoteT = c.remoteT or {}
   c.remoteT[pid] = now
@@ -182,6 +206,7 @@ function M:receive(c, id, r, kind)
   end
   local now = c.api.now()
   r.released = kind == "release" or kind == "snapshot"
+  r.handRelease = kind == "release"
   if apply(self, c, id, r, now) then self:drop(id); return end
   if not self.waiting[id] then
     if self.count >= CAP then return end

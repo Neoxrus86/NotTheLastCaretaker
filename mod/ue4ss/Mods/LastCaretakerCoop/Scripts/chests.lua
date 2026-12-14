@@ -56,6 +56,10 @@ function C.merge(base,mine,theirs,cap)
   return out
 end
 local function data(self,h)return format(self.api.read(h)) end
+local function fail(self,k,b,reason)
+  b.blocked=true;self.api.log("chest4 suspended "..k.." "..reason)
+  return false
+end
 local function save(self,h,s)
   if data(self,h)==s then return true end
   local want=canon(s)
@@ -82,7 +86,14 @@ function C.new(api)
 end
 function C:add(k,h)
   local b=self.boxes[k] or self.parked[k] or {rev=0,history={},lastSeq=0,watch=0}
-  b.h,b.at,b.query=h,self.api.now()+1,0
+  b.check=nil
+  if not self.host and b.h~=h and (b.pending or b.unsent or b.primeCheck) then
+    -- Streaming can recreate the old native inventory before the receipt
+    -- arrives. Its contents are not a second player edit or a cancellation.
+    b.reloaded=data(self,h) or false
+    b.resume=true
+  end
+  b.h,b.at,b.query,b.supply=h,self.api.now()+1,0,nil
   self.parked[k],self.boxes[k]=nil,b
 end
 function C:remove(k)
@@ -91,7 +102,7 @@ function C:remove(k)
   if self.host then
     self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,
       history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners}
-  elseif b.pending or b.blocked then
+  elseif b.pending or b.blocked or b.unsent or b.primeCheck then
     b.h=nil;self.parked[k]=b
   end
   self.boxes[k]=nil
@@ -137,6 +148,10 @@ local function transmit(self,k,b,p)
 end
 local function sendEdit(self,k,b,prev,cur,now,proof)
   if b.pending then return end
+  -- A recipe can debit the same item that the backpack just received
+  -- from another source. Matching counts alone cannot prove a transfer.
+  if b.primeCheck or (b.craftUntil and now<=b.craftUntil) then proof=nil end
+  b.primeCheck,b.unsent=nil,nil
   self.serial=self.serial+1
   local p={seq=self.serial,revision=b.rev,prev=prev,cur=cur,proof=proof,at=now+1.2}
   b.pending=p
@@ -144,6 +159,7 @@ local function sendEdit(self,k,b,prev,cur,now,proof)
 end
 local function client(self,k,b,d,now)
   local p=b.pending
+  if p and b.reloaded==nil then p.followup=(d~=p.cur and d or nil) end
   if b.resume then
     if now>=b.query then query(self,k,b);b.query=now+1.3 end
     return
@@ -157,10 +173,15 @@ local function client(self,k,b,d,now)
   end
   if not b.base then
     b.initial=b.initial or d
+    b.unsent=d~=b.initial and d or nil
+    -- CurrentInventories can also list untouched, out-of-range chests.
+    -- Release their checkpoint interlock after a full observation window.
+    if not b.unsent and b.craftUntil and now>b.craftUntil then b.primeCheck=nil end
     if now>=b.query then query(self,k,b);b.query=now+1.3 end
   elseif b.base~=d then
     sendEdit(self,k,b,b.base,d,now,b.bag)
   else
+    b.primeCheck,b.unsent=nil,nil
     if now>=b.query then query(self,k,b);b.query=now+8 end
     if not self.bagRead then
       self.bagRead=true
@@ -169,13 +190,59 @@ local function client(self,k,b,d,now)
     b.bag=self.proof
   end
 end
+-- The normal proximity watch is insufficient for automatic crafting.
+-- An explicit pre-queue hook also captures the original base if a job
+-- starts before the first host reply. Ordinary changes still use C.merge.
+function C:source(k,h,now,prime,paired)
+  local b=self.boxes[k]
+  if self.host or not b or b.blocked or not h or b.h~=h then return false end
+  local active=b.supply and b.supply>now
+  b.supply=now+4
+  if not active or prime then b.at=now end
+  if prime then
+    -- Guard first. A missed callback or an unreadable inventory cannot prove
+    -- that a matching change in the backpack was an ordinary transfer.
+    local last,prior,p=b.craftUntil,b.primeCheck,b.pending
+    local oldGuard=p and p.recipe
+    b.check=nil
+    b.craftUntil,b.primeCheck=b.supply,true
+    if p then p.recipe=true end
+    local cold=not p and not b.base and not b.initial and not b.resume
+    local before=(cold or paired) and data(self,h)
+    if cold then
+      b.initial=before
+      if not b.initial then return fail(self,k,b,"cannot verify pre-craft inventory") end
+      b.query=0
+    end
+    if paired and before then
+      b.check={}
+      return true,{check=b.check,session=self.session,before=before,at=now,
+        last=last,prior=prior,seq=p and p.seq,oldGuard=oldGuard}
+    end
+  end
+  return true
+end
+-- Disarm only this call's guard after a full, unchanged read of the SAME
+-- chest. Never restore a proof, invoke undo or modify any inventory here.
+function C:readback(k,h,now,token)
+  local b=self.boxes[k]
+  if self.host or not token or not b or b.blocked or b.h~=h or not b.check
+     or b.check~=token.check or self.session~=token.session
+     or now<token.at or now-token.at>.4 then return false end
+  b.check=nil
+  local p=b.pending
+  if (p and p.seq)~=token.seq or data(self,h)~=token.before then return false end
+  b.craftUntil,b.primeCheck=token.last,token.prior
+  if p then p.recipe=token.oldGuard end
+  return true
+end
 function C:tick(now)
   if now<self.due then return end
   self.due=now+.16; self.bagRead=false
   for k,b in pairs(self.boxes)do
     if now>=b.at and not b.blocked then
       local near=(self.api.distance(b.h) or 1e9)<1600
-      local open=near or b.pending or b.resume or b.watch>now
+      local open=near or b.pending or b.resume or b.unsent or b.primeCheck or b.watch>now or (b.supply and b.supply>now)
       b.at=now+(open and .15 or 1)
       if open then
         local d=data(self,b.h)
@@ -184,14 +251,21 @@ function C:tick(now)
             if current(self,k,b,d) and b.watch>now then send(self,k,b) end
           else client(self,k,b,d,now) end
         end
-      elseif not self.host then b.base,b.initial,b.bag=nil,nil,nil;b.query=0 end
+      elseif not self.host and (b.base or b.initial) then
+        -- Leaving range can happen between two polls. Drop the base only
+        -- after a final clean read. Preserve an unconfirmed first debit.
+        local d=data(self,b.h)
+        if d and d==(b.base or b.initial) then
+          b.base,b.initial,b.bag=nil,nil,nil;b.query=0
+        elseif d then client(self,k,b,d,now) end
+      end
     end
   end
 end
 function C:quiet()
   for _,list in ipairs({self.boxes,self.parked})do
     for _,b in pairs(list)do
-      if b.pending or b.blocked or b.resume then return false end
+      if b.pending or b.blocked or b.resume or b.unsent or b.primeCheck then return false end
     end
   end
   return true
@@ -202,10 +276,6 @@ function C:snapshot()
       local d=data(self,b.h);if d then current(self,k,b,d);send(self,k,b) end
     end
   end
-end
-local function fail(self,k,b,reason)
-  b.blocked=true;self.api.log("chest4 suspended "..k.." "..reason)
-  return false
 end
 function C:receive(f)
   local k,op=f[3],f[2]
@@ -282,11 +352,24 @@ function C:receive(f)
     return true
   end
   local anchor=p and p.cur or b.base or b.initial
+  if b.reloaded~=nil then
+    if p and status=="ok" then
+      if p.followup then
+        if before~=p.followup then return fail(self,k,b,"post-edit inventory changed during reload") end
+      elseif before==p.cur or before==d or (before==b.reloaded and before==p.prev) then
+        -- The paid edit is in d. A stale clone of p.prev must never be
+        -- merged as a positive delta against the already debited p.cur.
+        anchor=before
+      else return fail(self,k,b,"unknown inventory after reload") end
+    elseif not p and (not b.unsent or b.unsent~=before) then
+      return fail(self,k,b,"unconfirmed craft during reload")
+    end
+  end
   local target=d
   if p and status=="deny" then
     -- Revert only a proven, exact local transfer. Never infer a player's
     -- backpack from remote quantities or touch unrelated or changed slots.
-    if before~=p.cur or not self.api.undo or not p.proof then
+    if before~=p.cur or p.recipe or not self.api.undo or not p.proof then
       return fail(self,k,b,"conflict without transfer proof")
     end
     -- The inventory is never changed until the authoritative chest has
@@ -310,6 +393,7 @@ function C:receive(f)
   end
   if not (p and status=="deny") and not save(self,b.h,target) then return fail(self,k,b,"client write verification") end
   b.pending,b.base,b.rev,b.initial,b.query=nil,d,rev,d,now+8
+  b.unsent,b.primeCheck,b.reloaded=nil,nil,nil
   if target~=d then sendEdit(self,k,b,d,target,now,nil)
   else b.bag=self.api.bag and self.api.bag() or nil end
   return true

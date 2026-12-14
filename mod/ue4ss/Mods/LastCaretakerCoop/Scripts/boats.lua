@@ -1,6 +1,6 @@
 -- The Last Caretaker Co-op - unofficial multiplayer mod, MIT license
 -- Shared boats. Pure logic: every Unreal call goes through `api`.
--- Message: b key x y z yaw vx vy turn driven
+-- Message: b key x y z yaw vx vy turn driven [throttle steering]
 -- Whoever drives decides where the boat is; with nobody at the helm the host decides. Waves stay local: only the
 -- horizontal position and the heading travel, so the boat always floats on the water each player sees.
 local B = {}
@@ -11,9 +11,29 @@ local ALIVE = 1.5 -- seconds without messages after which the helm is free again
 local FRESH = 5 -- a position older than this is never followed (the owner at rest repeats it every 2 s)
 local TIE = 1 -- seconds: taken at the same moment, the host keeps it
 function B.new(api) return setmetatable({ api = api, boats = {}, known = {}, host = false, next = 0 }, B) end
-function B:add(key, h) self.boats[key] = { h = h, send = 0, mine = 0 } end
-function B:remove(key) self.boats[key] = nil end
-function B:wake() for _, b in pairs(self.boats) do b.send = 0 end end
+local function clear(self,key,b,now)
+  if b.locked and self.api.lock then self.api.lock(key,b.h,false) end
+  if self.api.followControls then self.api.followControls(b.h,nil,now,false) end
+  b.locked,b.r,b.got,b.theirs=nil,nil,nil,nil
+  b.far,b.nextJump=nil,nil
+end
+function B:add(key, h)
+  if self.boats[key] then self:remove(key) end
+  self.boats[key] = { h = h, send = 0, mine = 0 }
+end
+function B:remove(key)
+  local b=self.boats[key]
+  if b then clear(self,key,b,self.api.now()) end
+  self.boats[key]=nil
+end
+function B:wake() for _, b in pairs(self.boats) do b.send,b.last = 0,nil end end
+function B:reset()
+  for key,b in pairs(self.boats)do
+    clear(self,key,b,self.api.now())
+    self.boats[key]={h=b.h,send=0,mine=0}
+  end
+  self.next=0
+end
 
 -- rotation matrix of an Unreal rotator (rows: forward, right, up)
 local function axes(r)
@@ -46,6 +66,7 @@ function B:tick(now)
   for key, b in pairs(self.boats) do
     local s = self.api.state(b.h)
     if s then
+      b.missing=nil
       if s.driven then
         if now >= b.mine then b.send = 0 end
         b.mine = now + KEEP
@@ -54,20 +75,25 @@ function B:tick(now)
       if self.api.lock then
         local busy = b.r ~= nil and b.r.helm and now - b.got < ALIVE
         if not busy then b.theirs = nil elseif not b.theirs then b.theirs = now end
-        if busy and s.driven and now >= (b.nextOut or 0) then
+        if busy and s.driven then
           local ahead = b.since - b.theirs -- > 0: the other player was there first
-          local out
-          if math.abs(ahead) <= TIE then out = not self.host else out = ahead > 0 end
+          -- A long delay can make both players believe they arrived first.
+          -- A known earlier guest keeps the seat. Otherwise the host wins.
+          local out=not self.host or ahead>TIE
           if out then
-            b.nextOut = now + 0.5
             b.mine = now
+            if now<(b.nextOut or 0) then goto nextBoat end
+            b.nextOut = now + 0.5
+            -- Never steer, jump or announce a second owner while waiting
+            -- for the native controller to release the seat.
+            if not self.api.eject(b.h) then goto nextBoat end
             s.driven = false
-            self.api.eject(b.h)
           end
         end
-        if busy ~= b.locked or (busy and now >= (b.nextLock or 0)) then
-          b.locked, b.nextLock = busy, now + 1
-          self.api.lock(key, b.h, busy and not s.driven)
+        local locked=busy and not s.driven
+        if locked ~= b.locked or (locked and now >= (b.nextLock or 0)) then
+          b.locked, b.nextLock = locked, now + 1
+          self.api.lock(key, b.h, locked)
         end
       end
       local here = now < b.mine
@@ -76,34 +102,68 @@ function B:tick(now)
       if here and there then mine = self.host else mine = here or (not there and self.host) end
       if here and not there then mine = true end
       if there and s.driven ~= (b.r.helm or false) then mine = s.driven end -- who is at the helm beats who has just left it
+      if s.driven then mine=true end
+      if self.api.followControls then
+        local fresh=not mine and b.r and b.r.helm and now>=b.got and now-b.got<.55
+        self.api.followControls(b.h,fresh and b.r or nil,now,s.driven)
+      end
       if mine then
         local speed = math.abs(s.vx) + math.abs(s.vy)
-        if now >= b.send then
+        local l=b.last
+        local changed=l and now-l.at>=.16 and ((s.x-l.x)^2+(s.y-l.y)^2>3^2 or math.abs(wrap(s.w-l.w))>.2)
+        if now >= b.send or changed or l and l.driver~=s.driven then
+          b.last={at=now,x=s.x,y=s.y,w=s.w,driver=s.driven}
           b.send = now + ((here or speed > 40 or math.abs(s.turn) > 1) and 0.07 or 2)
-          self.api.send("b", key, string.format("%.1f", s.x), string.format("%.1f", s.y), string.format("%.1f", s.z), string.format("%.2f", s.w),
-            string.format("%.1f", s.vx), string.format("%.1f", s.vy), string.format("%.2f", s.turn), s.driven and "2" or here and "1" or "0")
+          local fields={"b", key, string.format("%.1f", s.x), string.format("%.1f", s.y), string.format("%.1f", s.z), string.format("%.2f", s.w),
+            string.format("%.1f", s.vx), string.format("%.1f", s.vy), string.format("%.2f", s.turn), s.driven and "2" or here and "1" or "0"}
+          if s.driven and self.api.controls then
+            local t,r=self.api.controls(b.h)
+            if t and r then fields[11],fields[12]=string.format("%.3f",t),string.format("%.3f",r) end
+          end
+          self.api.send(table.unpack(fields))
         end
       elseif b.r and now - b.got < FRESH then
         self:follow(b, s, now)
       end
+    else
+      b.missing=b.missing or now
+      if now-b.missing>=.55 or b.got and now-b.got>=.55 then
+        clear(self,key,b,now)
+        b.mine,b.since,b.send,b.last=0,nil,0,nil
+      end
     end
+    ::nextBoat::
   end
 end
 function B:follow(b, s, now)
   local r = b.r
-  local age = math.min(now - b.got, 0.6)
+  local dt=math.max(0,now-b.got)
+  local lead=dt<.35 and self.api.lead and self.api.lead(now)
+  if not (type(lead)=="number" and lead>=0 and lead<=.16) then lead=0 end
+  local age = math.min(dt+lead, 0.6)
   local x, y = r.x + r.vx * age, r.y + r.vy * age
   local dx, dy, dw = x - s.x, y - s.y, wrap(r.w + r.turn * age - s.w)
   local d = math.sqrt(dx * dx + dy * dy)
+  if dt>.55 and (r.driven or math.abs(r.vx)+math.abs(r.vy)>40 or d>3000) then return end
   if d > 3000 then
-    self.api.jump(b.h, x, y, r.z, r.w)
+    -- An outlier or failed native move must not teleport the barge and
+    -- everyone on deck once per frame. Require two plausible fresh poses.
+    local prev=b.far
+    if prev and prev.r==r then return end
+    b.far={r=r,at=b.got}
+    if prev and b.got>prev.at and b.got-prev.at<=2.8 and dt<.35 and now>=(b.nextJump or 0)
+        and (prev.r.x-r.x)^2+(prev.r.y-r.y)^2<(400+2500*(b.got-prev.at))^2 then
+      b.nextJump=now+2
+      self.api.jump(b.h,x,y,r.z,r.w)
+    end
     return
   end
-  local moving = now - b.got < 1 and math.abs(r.vx) + math.abs(r.vy) > 40
+  b.far=nil
+  local moving = dt<.45 and (math.abs(r.vx)+math.abs(r.vy)>40 or r.drift)
   -- at rest small differences are left to the water: pushing a moored boat would only make it shake
-  if not moving and d < 40 and math.abs(dw) < 2 then return end
+  if not moving and d < 9 and math.abs(dw) < .6 then return end
   local vx, vy, turn = 0, 0, 0
-  if now - b.got < 1 then vx, vy, turn = r.vx, r.vy, r.turn end
+  if dt<.45 then vx, vy, turn = r.vx, r.vy, r.turn end
   local function cap(v, m) return math.max(-m, math.min(m, v)) end
   self.api.steer(b.h, vx + cap(dx * 2, 800), vy + cap(dy * 2, 800), turn + cap(dw * 2, 40))
 end
@@ -112,11 +172,21 @@ local function num(s, m)
   if n and n == n and n > -m and n < m then return n end
 end
 function B:receive(f)
-  if #f~=10 or (f[10]~="0" and f[10]~="1" and f[10]~="2") then return end
+  if (#f~=10 and #f~=12) or (f[10]~="0" and f[10]~="1" and f[10]~="2") then return end
   local key = f[2]
   local r = { x = num(f[3], 1e9), y = num(f[4], 1e9), z = num(f[5], 1e9), w = num(f[6], 1000), vx = num(f[7], 20000), vy = num(f[8], 20000), turn = num(f[9], 720), driven = f[10] == "1" or f[10] == "2", helm = f[10] == "2" }
   if not key or not (r.x and r.y and r.z and r.w and r.vx and r.vy and r.turn) then return end
   local b = self.boats[key]
-  if b then b.r, b.got = r, self.api.now() end
+  if not b then return end
+  if #f==12 then
+    if not r.helm then return end
+    r.throttle,r.steering=num(f[11],1.001),num(f[12],1.001)
+    if not r.throttle or not r.steering or math.abs(r.throttle)>1 or math.abs(r.steering)>1 then return end
+  end
+  local now=self.api.now()
+  if b.r and now>=b.got and now-b.got<.65 then
+    r.drift=(r.x-b.r.x)^2+(r.y-b.r.y)^2>2^2
+  end
+  b.r,b.got=r,now
 end
 return B

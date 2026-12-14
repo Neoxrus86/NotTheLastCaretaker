@@ -1,7 +1,7 @@
 -- Water runs on level seconds, independently of the persistent day/night clock.
 -- An RTT probe uses only a session serial and simulation seconds. Never set
 -- elapsed time backwards. One initial alignment in a newly loaded guest
--- level. During that same connection a handful of missed frames can be
+-- level. In the same loaded world a handful of missed frames can be
 -- corrected in steps <= 45ms, at most .36s in any rolling minute. The
 -- simulation must be advancing steadily on both sides. No OS clock changes.
 -- Bound the first adjustment even for a very late join. Larger corrections
@@ -39,9 +39,44 @@ end
 function T:reset()
  self.start,self.role,self.wid,self.water,self.lib=nil,nil,nil,nil,nil
  self.skip,self.lastAck,self.locked,self.reportAt=nil,nil,nil,0
- self.trims,self.throttle={},0
+ -- A transport reconnect is not a new map. Keep the write budget and the
+ -- address of the verified alignment, but never the old network timings.
+ self.trims,self.throttle=self.trims or {},self.throttle or 0
+ self.latency,self.estimate,self.replySeq,self.replyAt={},nil,nil,nil
  self.asked,self.reply,self.probe,self.last,self.measure=nil,nil,nil,nil,nil
  self.history,self.latest,self.ack,self.next,self.output,self.find,self.logAt={},0,0,0,0,0,0
+end
+-- Median round trip including scheduling latency, divided by two. A stable
+-- estimate needs three nearby samples, and expires without renewed evidence.
+-- No assumption of synchronized OS clocks. Directional asymmetry is unknown.
+local function sample(self,now,rtt)
+ if type(now)~="number" or not (rtt>=.002 and rtt<=.45) then return end
+ local a=self.latency
+ if #a>0 and (now<a[#a].at or now-a[#a].at>3) then
+  a={};self.latency,self.estimate=a,nil
+ end
+ while #a>=5 or a[1] and now-a[1].at>5.5 do table.remove(a,1) end
+ a[#a+1]={at=now,rtt=rtt}
+ if #a<3 then return end
+ local sorted={}
+ for i,x in ipairs(a) do sorted[i]=x.rtt end
+ table.sort(sorted)
+ local med=sorted[(#a+1)//2]
+ if #a%2==0 then med=(med+sorted[#a//2+1])*.5 end
+ local count,oldest,last=0,nil,nil
+ for _,x in ipairs(a) do
+  if math.abs(x.rtt-med)<=math.max(.065,.35*med) then
+   count,oldest,last=count+1,oldest or x.at,x.at
+  end
+ end
+ if count>=3 and last-oldest>=.35 and last==now then
+  self.estimate={at=now,value=med*.5}
+ end
+end
+function T:lead(now)
+ local e=self.estimate
+ if e and type(now)=="number" and now>=e.at and now-e.at<=3 then return e.value end
+ return nil
 end
 function T:receive(f,role,now)
  local op=f[1]
@@ -53,6 +88,7 @@ function T:receive(f,role,now)
  elseif op=="waterR" and role=="C" and #f==3 and self.probe and seq==self.probe.seq then
   local remote,latency=decimal(f[3]),now-self.probe.t
   if remote and latency>=0 and latency<.65 then
+   sample(self,now,latency)
    self.reply={seq=seq,value=remote,t=now,rtt=latency}
    self.probe=nil
   end
@@ -60,6 +96,7 @@ function T:receive(f,role,now)
   local v,r,rtt=decimal(f[3]),decimal(f[4]),decimal(f[5])
   if v and r and rtt and rtt<.65 then
    self.lastAck=seq
+   if seq==self.replySeq and now>=self.replyAt and now-self.replyAt<.65 then sample(self,now,rtt) end
    if now>=self.logAt then
     self.logAt=now+10
     self.log(("water5 guest seq=%d level=%.3f hostEstimate=%.3f difference=%.3fs rtt=%.3fs"):format(seq,v,r,v-r,rtt))
@@ -73,9 +110,11 @@ local function accept(self,x,now,w,p,seconds,send)
  local err=host-seconds
  local prev=self.last
  self.last={value=x.value,own=seconds,at=now}
+ -- Acknowledge every measured probe so the host can also maintain a fresh
+ -- estimate. Diagnostic output remains rate-limited as before.
+ send(table.concat({"h","waterA",x.seq,fmt(seconds),fmt(host),fmt(x.rtt)},"\t"))
  if now>=self.output then
   self.output=now+8
-  send(table.concat({"h","waterA",x.seq,fmt(seconds),fmt(host),fmt(x.rtt)},"\t"))
   self.log(("water5 guest level=%.3f hostEstimate=%.3f difference=%.3fs rtt=%.3fs"):format(seconds,host,-err,x.rtt))
  end
  if seconds<3 or self.skip then return end
@@ -100,6 +139,7 @@ local function accept(self,x,now,w,p,seconds,send)
   shift=math.min(shift-.013,.045)
  elseif math.abs(shift)<.075 then
   self.adjusted,self.locked,self.history=self.wid,true,{}
+  self.verified=self.wid
   return
  elseif shift<0 or shift>MAX_FORWARD then
   if not self.skip then self.log(("water5 kept local clock, difference=%.3f"):format(shift));self.skip=true end
@@ -117,14 +157,18 @@ local function accept(self,x,now,w,p,seconds,send)
  self.adjusted,self.locked,self.history=self.wid,true,{}
  self.throttle=now+2
  if trim then self.trims[#self.trims+1]=now else self.output=0 end
+ self.verified,self.skip=nil,true
  lib:SetWorldTimeSeconds(w,t0+shift)
  local after=lib:GetWorldTimeSeconds(w)
  if not time(after) or math.abs(after-(t0+shift))>.035 then
   self.skip=true
   self.log("water5 guest level change not verified, further corrections disabled")
- elseif not trim or now>=self.reportAt then
-  self.reportAt=now+18
-  self.log(("water5 guest %s delta=%.3fs before=%.3f after=%.3f"):format(trim and "drift" or "aligned once",shift,t0,after))
+ else
+  self.verified,self.skip=self.wid,nil
+  if not trim or now>=self.reportAt then
+   self.reportAt=now+18
+   self.log(("water5 guest %s delta=%.3fs before=%.3f after=%.3f"):format(trim and "drift" or "aligned once",shift,t0,after))
+  end
  end
 end
 function T:tick(now,w,p,role,online,send)
@@ -134,6 +178,9 @@ function T:tick(now,w,p,role,online,send)
  end
  if self.role and (self.wid~=addr(w) or role~=self.role) then self:reset() end
  self.wid,self.role,self.start=addr(w),role,self.start or now
+ if role=="C" and not self.locked and self.verified==self.wid and self.adjusted==self.wid then
+  self.locked=true
+ end
  if role=="H" and not self.asked or role=="C" and not self.reply and now<self.next then return end
  if not valid(self.water) or not valid(self.lib) then
   if now<self.find then return end
@@ -149,6 +196,7 @@ function T:tick(now,w,p,role,online,send)
   local q=self.asked
   self.asked=nil
   if q and now>=q.t and now-q.t<.15 then
+   self.replySeq,self.replyAt=q.seq,now
    send(table.concat({"h","waterR",q.seq,fmt(t)},"\t"))
   end
   return
@@ -159,7 +207,9 @@ function T:tick(now,w,p,role,online,send)
  if now>=self.next then
   self.serial=self.serial+1
   self.probe={t=now,seq=self.serial}
-  self.next=now+(now-self.start<12 and .38 or self.locked and .85 or 3)
+  -- Even after 12s, the five-sample stability test must fit its 2.5s gap.
+  -- ACKs are also used by motion prediction if water cannot be corrected.
+  self.next=now+(now-self.start<12 and .38 or .85)
   send("h\twaterQ\t"..self.serial)
  end
 end

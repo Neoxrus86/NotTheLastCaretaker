@@ -66,16 +66,52 @@ function Clock:receive(f, role)
   -- Require two increasing host samples, even after a pause or a reconnect.
   self.pending=nil
   if prev and seq>prev.seq and now-prev.at<3 and raw>prev.raw then
-    self.pending={seq=seq,raw=raw,off=off,at=now}
+    local dt=now-prev.at
+    self.pending={seq=seq,raw=raw,off=off,at=now,regular=dt>=.14 and dt<1,
+      realtime=dt>=.14 and dt<1 and math.abs(raw-prev.raw-dt)<.10}
+  else
+    self.fine=nil
   end
   self.remote={seq=seq,raw=raw,at=now}
   return true
 end
 
-function Clock:tick(now, w, role, send)
+-- Small corrections require a stable 1:1 rate on both computers, a fresh
+-- transport estimate and seven consistent signed errors. Do not rewind
+-- the persistent clock for minor variations or write on every packet.
+local function goal(self,now,raw,p,localRealTime,lead)
+  local age=now-p.at
+  local qualified=localRealTime and p.realtime and age>=0 and age<=.30 and
+    type(lead)=="number" and lead>=0 and lead<=.20
+  local target=p.raw+(qualified and (age+lead) or 0)
+  local err=target-raw
+  if math.abs(err)>1 then
+    self.fine=nil
+    -- A backlog can deliver two old samples on one frame. Wait for one
+    -- normally spaced fresh pair before winding the guest's timeline back.
+    if err<0 and (not p.regular or age>.30) then return end
+    return target,false
+  end
+  if not qualified or now<(self.nextFine or 0) or not (err>.015 and err<=1) then
+    self.fine=nil
+    return
+  end
+  local f=self.fine
+  if not f or now-f.at>1.2 then f={};self.fine=f end
+  f.at=now
+  if #f>=7 then table.remove(f,1) end
+  f[#f+1]=err
+  if #f<7 then return end
+  local t={table.unpack(f)}
+  table.sort(t)
+  if t[7]-t[1]>.12 or math.abs(err-t[4])>.060 or t[4]<.065 then return end
+  self.fine=nil
+  return raw+math.min(.45,t[4]-.008),true
+end
+function Clock:tick(now, w, role, send, lead)
   if self.actor and not safe(valid,self.actor,w,self.eligible) then
     self.actor,self.last,self.at,self.pending,self.ack,self.remote=nil,nil,nil,nil,nil,nil
-    self.lastMove,self.nextFind=nil,0
+    self.lastMove,self.nextFind,self.fine=nil,0,nil
   end
   if not self.actor and now>=self.nextFind then
     self.nextFind=now+5
@@ -86,6 +122,8 @@ function Clock:tick(now, w, role, send)
   if raw and raw<0 then raw=nil end
   local forced=a and safe(function() return a.bOverrideTime end)==true
   local advancing=raw and self.last and self.at and now>self.at and now-self.at<3 and raw>self.last
+  local localRealTime=advancing and now-self.at>=.09 and now-self.at<1
+    and math.abs((now-self.at)-(raw-self.last))<.07
   -- The guest polls at 5 Hz. A clock exposed in whole seconds may not
   -- advance on the exact poll which consumes the host's packet.
   if not raw or forced or (self.last and raw<self.last) then self.lastMove=nil
@@ -117,17 +155,21 @@ function Clock:tick(now, w, role, send)
     self.ack=nil
   end
   local p=self.pending
+  -- receive() timestamps a little later than the start of the game frame.
+  if p and now<p.at and p.at-now<=.12 then return end
   self.pending=nil
   if not p or now-p.at>1.75 or now<p.at or not active then return end
-  local delta=p.raw-raw
+  local requested,fine=goal(self,now,raw,p,localRealTime,lead)
   local changed=false
-  if math.abs(delta)>1 and now>=self.nextSet then
+  if requested and requested<=1e10 and now>=self.nextSet then
     self.nextSet=now+4
-    local ok=pcall(function() a.WorldTime=p.raw end)
+    if fine then self.nextFine=now+15 end
+    local ok=pcall(function() a.WorldTime=requested end)
     local after=value(a)
-    changed=ok and after and math.abs(after-p.raw)<0.1
+    changed=ok and after and math.abs(after-requested)<(fine and .01 or .1)
     self.log("clock guest "..(changed and "corrected" or "write failed").." seq="..p.seq.." before="..fmt(raw)
-      .." requested="..fmt(p.raw).." read="..fmt(after).." offset="..fmt(off).." hostOffset="..fmt(p.off))
+      .." requested="..fmt(requested).." read="..fmt(after).." offset="..fmt(off).." hostOffset="..fmt(p.off)
+      .." fine="..tostring(fine).." lead="..fmt(lead))
     -- A write must not count as evidence of the clock advancing on its own.
     self.last,self.lastMove=after,nil
   end

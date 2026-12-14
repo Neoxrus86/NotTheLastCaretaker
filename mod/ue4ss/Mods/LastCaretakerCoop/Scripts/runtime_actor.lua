@@ -19,8 +19,22 @@ function P.data(path)
  local item,object=path:match("^/Game/Data/Assets/[%w_/%-]+/(DA_[%w_%-]+)%.([%w_%-]+)$")
  return item~=nil and item==object
 end
+-- Preserve only the two low bits observed on a single plain output.
+-- Complex inventory payloads and arbitrary native fields never cross here.
+function P.flags(class,v)
+ if not v or v.n~=1 or v.hex~="" or type(v.flags)~="number" or v.flags%1~=0
+     or v.flags<0 or v.flags>3 or not P.data(v.path) then return end
+ if class=="/Game/Blueprints/BP_DynamicMeshActor.BP_DynamicMeshActor_C" and v.path:match("%.DA_Prop_[%w_]+$")
+     or class=="/Game/Blueprints/Props/BP_PartsBox.BP_PartsBox_C" and v.path:match("%.DA_Part_[%w_]+$") then
+  return v.flags
+ end
+end
 function P.cargo(r)
  if not cargo[r.class] or not validPose(r) or #r.items==0 or #r.items>64 then return false end
+ if r.flags~=nil then
+  local v=r.items[1]
+  if #r.items~=1 or not P.flags(r.class,{path=v.path,n=v.n,hex="",flags=r.flags}) then return false end
+ end
  local seen={}
  for _,v in ipairs(r.items) do
    if not P.data(v.path) or seen[v.path] or type(v.n)~="number"

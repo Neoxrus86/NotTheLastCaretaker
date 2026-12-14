@@ -143,6 +143,7 @@ W.fab4 = require("fab_visual").new(log, function(l) W.send(l) end, boxKey)
 W.peer4 = require("peer_presence").new(log)
 W.night5 = require("night_contact")
 W.watch5 = require("night_watch").new(log)
+W.helm6=require("helm_sync").new(log)
 local helms = {}
 local sockKey, held = {}, {}
 local cables, NAME_NONE = {}, nil
@@ -253,9 +254,12 @@ end
 local function register(a, isNew)
   if not ok(a) or dying(a) then return true end
   if isNew then try(watchBirth, a) end
+  local addr = a:GetAddress()
+  if not helms[addr] and a:GetClass():GetFName():ToString()=="BP_Steering_C" and onBoard(a) then
+    helms[addr]={a=a}
+  end
   local k = kindOf(a)
   if k.none then return true end
-  local addr = a:GetAddress()
   local reg = byAddr[addr] or { keys = {} }
   if k.item then
     local pid = pidOf(a, true)
@@ -381,7 +385,6 @@ local function register(a, isNew)
     end
     return true
   end
-  if a:GetClass():GetFName():ToString() == "BP_Steering_C" then helms[addr] = { a = a } end
   -- On restored player boxes the native property is VoyagePersistentActor,
   -- not PersistentComponent. Keep one identity for inventory AND movement.
   local key = reg.box or stateKey(a)
@@ -419,7 +422,7 @@ local function register(a, isNew)
     reg.door = h.key
     core:doorAdd(h.key, h)
   end
-  if k.switch then
+  if k.switch and not try(W.helm6.analogue,a) then
     if a.SwitchType == 0 then
       add("#switch", { a = a, t = "switch" })
     else
@@ -634,8 +637,10 @@ function ba.jump(a, x, y, z, yaw)
     local px, py, pz
     if p then px, py, pz = Boats.toDeck(before, p.X, p.Y, p.Z, 0) end
     local r = a:K2_GetActorRotation()
-    a:K2_TeleportTo({ X = x, Y = y, Z = z }, Rot.make(Rot.p(r), yaw, Rot.r(r)))
-    log(string.format("boat moved by the other player to %.0f %.0f", x, y))
+    if not a:K2_TeleportTo({ X = x, Y = y, Z = z }, Rot.make(Rot.p(r), yaw, Rot.r(r))) then return end
+    local actual=a:K2_GetActorLocation()
+    if (actual.X-x)^2+(actual.Y-y)^2>150^2 then return end
+    log("boat moved to the other player")
     local after = before and boatPose(key)
     if after then
       local wx, wy, wz = Boats.toWorld(after, px, py, pz, 0)
@@ -672,15 +677,24 @@ function ba.lock(key, boat, busy)
   end)
 end
 function ba.eject(a)
-  try(function()
+  return try(function()
     local ctl = W.controller
     if not ok(ctl) or not ok(ctl.Pawn) or ctl.Pawn:GetAddress() ~= a:GetAddress() then return end
-    local d = a.Driver
-    local to = ok(d) and d or pawn
-    if not ok(to) then return end
-    log("helm already taken: leaving it")
-    ctl:Possess(to)
+    local done=W.helm6.exit(a,ctl)
+    if done then log("helm6 released occupied seat")
+    else log("helm6 native exit pending") end
+    return done
   end)
+end
+
+function ba.controls(b)
+  return try(W.helm6.read,b)
+end
+function ba.followControls(b,r,now,piloting)
+  try(W.helm6.tick,W.helm6,b,r,now,piloting)
+end
+function ba.lead(now)
+  return try(W.water5.lead,W.water5,now)
 end
 
 local pa = { send = ba.send }
@@ -986,6 +1000,13 @@ function api.describe(a)
     local r = pose(a)
     r.class = path(a:GetClass())
     r.items = table.concat(out, ";")
+    if #out==1 and (r.items:find(".DA_Prop_",1,true) or r.items:find(".DA_Part_",1,true)) then
+      local entries=xa.read({inv=inv,a=a})
+      if entries then
+        local k,v=next(entries)
+        if k and not next(entries,k) and v.path.."=1"==r.items then r.flags=W.runtime.flags(r.class,v) end
+      end
+    end
     return r
   end))
 end
@@ -2049,7 +2070,8 @@ function W.extras(now)
   try(knocks, now)
   local host = Net.role == "H"
 
-  try(skySync.tick, skySync, now, world, Net.role, core.connected, W.send, W.peer4.last)
+  local stamp=os.clock()
+  try(skySync.tick,skySync,stamp,world,Net.role,core.connected and Net.connected,W.send,W.peer4.last,W.water5:lead(stamp))
   try(W.water5.tick,W.water5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send)
   try(W.field5.tick,W.field5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,skySync,W.peer4.last)
 
@@ -2215,7 +2237,14 @@ function api.spawn(r)
       local inv=a.InternalInventory
       if not ok(inv) or inv:GetNumOccupiedSlots()~=0 then return end
       for _,it in ipairs(list) do
-        if inv:AddItem(it[1],{ItemCount=it[2]},true,true)~=it[2] or inv:GetNumItems(it[1])~=it[2] then return end
+        local data={ItemCount=it[2],Flags=r.flags}
+        if inv:AddItem(it[1],data,true,true)~=it[2] or inv:GetNumItems(it[1])~=it[2] then return end
+      end
+      if r.flags~=nil then
+        local entries=xa.read({inv=inv,a=a})
+        if not entries then return end
+        local k,v=next(entries)
+        if not k or next(entries,k) or v.path~=r.items[1].path or W.runtime.flags(r.class,v)~=r.flags then return end
       end
       a:UpdateMeshFromItems(false)
       return pid
@@ -2243,7 +2272,15 @@ function api.move(a, r)
       h = { a = a, c = ok(root) and root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and root or nil }
       held[addr] = h
     end
-    h.to, h.t = r, os.clock()
+    local now,reg=os.clock(),byAddr[addr]
+    -- TCP can deliver the hand and the release in a single frame.
+    -- Keep a short-lived, item-specific proof without replaying old poses.
+    if r.held and r.binding=="L" and reg and reg.pid then
+      h.lift,h.liftAt=reg.pid,now
+    elseif not r.handRelease or not r.binding then
+      h.lift,h.liftAt=nil,nil
+    end
+    h.to, h.t = r,now
   end)
 end
 local ZERO = { X = 0, Y = 0, Z = 0 }
@@ -2318,9 +2355,12 @@ local function moveHeld(now)
               and d2<12^2 and yawError<9) or now<(h.switchAt or 0) then return end
           local parent=byAddr[up:GetAddress()]
           local frame=parent and parent.boat
-          if not frame and not (t.held and reg.pid and t.binding=="L") then return end
+          local hand=t.held and t.binding=="L" or h.to.handRelease and h.lift==key
+              and h.liftAt and now>=h.liftAt and now-h.liftAt<.45
+          if not frame and not (reg.pid and hand) then return end
           h.switchAt=now+.25
           if not core.build.b.transition(h.a,key,frame,false) then return end
+          h.lift,h.liftAt=nil,nil
           if not frame and ok(h.c) and not h.c:IsSimulatingPhysics(none()) then h.c:SetSimulatePhysics(true) end
           h.rest=nil
         end
@@ -2391,6 +2431,7 @@ function W.buildInit()
   local b=require("build_view").new({
     world=function() return world end, subsystem=function() return subsystem end,
     boat=W.boatPose, core=core, log=log, path=path, id=idOf, static=onBoard,
+    stacked=function(a,pid)return W.printer6 and W.printer6:canLiftStack(a,pid,os.clock())end,
     kind=kindOf, asset=asset, rotate=Rot.make, register=register,
     key=function(a) return modKey[a:GetAddress()] end,
     known=function(a) return byAddr[a:GetAddress()]~=nil end,
@@ -2409,6 +2450,22 @@ function W.buildInit()
     end
   })
   require("build_sync").attach(core,b)
+  W.printer6=require("printer_mount").new(core,
+    function(a,pid)
+      local key=a:GetAddress()
+      local reg=byAddr[key]
+      return reg and reg.pid==pid and not held[key] and not onBoard(a)
+    end,idOf,function()return subsystem end,
+    function(dest,src,long)
+      if not ok(pawn) or not pawn:IsAlive() or not Net.connected then return false end
+      local function far(a)
+        local l=a:K2_GetActorLocation()
+        local function clear(p)return (l.X-p.X)^2+(l.Y-p.Y)^2+(l.Z-p.Z)^2>(long and 340 or 125)^2 end
+        return clear(dest) and clear(src)
+      end
+      local peer=avatar()
+      return far(pawn) and ok(peer) and far(peer)
+    end,log,function()return W.fab4.actors end)
 end
 
 -- Only retry registration for an existing item that was independently
@@ -2472,6 +2529,8 @@ local function reset()
   try(W.peer4.reset, W.peer4)
   try(W.shark6.reset,W.shark6)
   W.sharkHP:reset()
+  W.printer6,W.inputs6=nil,nil
+  try(W.helm6.release,W.helm6)
   try(W.watch5.reset,W.watch5)
   if core then log("world session closed") end
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
@@ -2638,7 +2697,9 @@ function W.start()
     if not good then log("hook " .. fn .. " not available: " .. tostring(err)) end
   end
   for _, fn in ipairs({ "QueueItem", "SetPaused", "CancelCurrentItem", "NotifyBuildCompleted" }) do
-    pcall(RegisterHook, "/Script/Voyage.VoyageFabricatorComponent:" .. fn, function(ctx, instigator, item)
+    local path="/Script/Voyage.VoyageFabricatorComponent:"..fn
+    local paired=fn=="QueueItem" or fn=="CancelCurrentItem"
+    local function observeComponent(ctx, instigator, item)
       try(function()
         if fn == "NotifyBuildCompleted" then
           -- Static function on the class default object. It has no actor owner.
@@ -2648,13 +2709,26 @@ function W.start()
           end
           return
         end
+        if paired and core and core.connected and Net.connected and Net.role=="C" and W.inputs6 then
+          try(W.inputs6.prime,W.inputs6,ctx:get(),pawn,world,os.clock())
+        end
         if fabLog2 >= 30 then return end
         fabLog2 = fabLog2 + 1
         local c = ctx:get()
         local o = c:GetOwner()
         log("fabricator component " .. fn .. " on " .. (ok(o) and o:GetClass():GetFName():ToString() or "?") .. ", queue " .. #c.ItemQueue)
       end)
-    end)
+    end
+    if paired then
+      local registered=pcall(RegisterHook,path,observeComponent,function(ctx)
+        try(function()
+          if core and core.connected and Net.connected and Net.role=="C" and W.inputs6 then
+            W.inputs6:finish(ctx:get(),pawn,world,os.clock())
+          end
+        end)
+      end)
+      if not registered then pcall(RegisterHook,path,observeComponent) end
+    else pcall(RegisterHook,path,observeComponent) end
   end
   RegisterLoadMapPreHook(function()
     reset()
@@ -2689,7 +2763,7 @@ local function scan()
   for _, pc in pairs(FindAllOf("VoyagePersistentActorComponent") or {}) do
     try(function() core:note(string.format("%d", pc.PersistentUniqueIdRuntime)) end)
   end
-  for _, cn in ipairs({ "ModulesConnectCable", "VoyageDynamicMeshActor", "VoyageDoorActor", "VoyageModuleGenericSwitchActor", "VoyageEggSackActor", "VoyageNPCBaseCharacter", "VoyageBoatPawn", "BP_LightBase_C", "BP_Ladder_Extendable_C" }) do
+  for _, cn in ipairs({ "ModulesConnectCable", "VoyageDynamicMeshActor", "VoyageDoorActor", "VoyageModuleGenericSwitchActor", "VoyageEggSackActor", "VoyageNPCBaseCharacter", "VoyageBoatPawn", "BP_Steering_C", "BP_LightBase_C", "BP_Ladder_Extendable_C" }) do
     for _, a in pairs(FindAllOf(cn) or {}) do try(register, a, false) end
   end
   for _, m in pairs(FindAllOf("VoyageModuleComponent") or {}) do
@@ -2774,6 +2848,10 @@ function W.tick(p, w, onPeer, vehicle)
       else mobs:lootWindow(p) end
     end},SwarmView.new(log))
     W.chests=require("chests").new(xa)
+    W.inputs6=require("fabricator_inputs").new(W.chests,function(addr)
+      local r=byAddr[addr]
+      if r and not r.boat then return r.box end
+    end)
     W.quests=require("quests").new(log,W.send)
     boxes = Boxes.new(xa)
     boats = Boats.new(ba)
@@ -2809,6 +2887,8 @@ function W.tick(p, w, onPeer, vehicle)
     try(W.peer4.reset, W.peer4)
     try(W.shark6.reset,W.shark6)
     W.sharkHP:reset()
+    try(W.helm6.release,W.helm6)
+    try(boats.reset,boats)
     try(W.watch5.reset,W.watch5)
     W.weatherReset()
     for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
@@ -2826,6 +2906,7 @@ function W.tick(p, w, onPeer, vehicle)
     local k = t:sub(1, 1)
     if l:sub(1,3)=="p6\t" then try(W.profile6.receive,W.profile6,l,Net.role,os.clock())
     elseif l:sub(1,3)=="v6\t" then try(W.sharkHP.receive,W.sharkHP,l,os.clock())
+    elseif l:sub(1,3)=="f6\t" then try(W.printer6.receive,W.printer6,l,now)
     elseif t == "P\t" or t == "E\t" then
       if k == "P" then try(W.peer4.pose, W.peer4, now, l:sub(3)) end
       onPeer(k, l:sub(3))
@@ -2887,6 +2968,7 @@ function W.tick(p, w, onPeer, vehicle)
   try(W.fab4.tick, W.fab4, now, world, pawn, core.connected, try(avatar))
   try(W.peer4.tick, W.peer4, now, world, pawn, try(avatar), Net.role == "H", core.connected)
   core:tick()
+  try(W.printer6.tick,W.printer6,now,Net.connected and enemies.epoch or nil,world)
   if core.held and core.movers[core.held] then
     local hr = byAddr[core.movers[core.held]:GetAddress()]
     for _, sk in ipairs(hr and hr.socks or {}) do
@@ -2909,7 +2991,7 @@ function W.tick(p, w, onPeer, vehicle)
   elseif enemies.history then
     try(enemies.history.offline,enemies.history,enemies,os.clock(),world,pawn,handler)
   end
-  try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C")
+  try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C",W.peer4.last or W.peer4.timerBeat)
   try(W.extras, now)
   if not core.connected and next(helms) then
     for _, e in pairs(helms) do
@@ -2922,11 +3004,12 @@ function W.tick(p, w, onPeer, vehicle)
     end
   end
   if core.connected then
+    try(W.inputs6.tick,W.inputs6,now,world,pawn,W.fab4.actors)
     try(W.chests.tick,W.chests,now)
     try(W.profile6.tick,W.profile6,os.clock(),Net.role,W.chests)
     try(W.quests.tick,W.quests,now,W.controller)
     try(boxes.tick, boxes, now)
-    try(boats.tick, boats, now)
+    try(boats.tick, boats, os.clock())
     try(power.tick, power, now)
   end
   if core.connected and ok(pawn) then
@@ -2941,7 +3024,7 @@ function W.tick(p, w, onPeer, vehicle)
     W.frame()
     lastFrame = 0
   end
-  moveHeld(now)
+  moveHeld(os.clock())
   sweepCables(now)
   try(growHeld, now)
   try(settle, now)

@@ -68,7 +68,7 @@ function P:reset()
   if expire then expire(self) end
   self.aim,self.noteAt={},0
   withdraw(self)
-  self.last,self.next,self.report=nil,0,0
+  self.last,self.timerBeat,self.next,self.report=nil,nil,0,0
 end
 function P.new(log)
   local self=setmetatable({log=log},P)
@@ -82,7 +82,7 @@ local function decimal(s)
 end
 function P:pose(now,raw)
   local previous=self.last
-  self.last=nil
+  self.last,self.timerBeat=nil,nil
   if type(raw)~="string" or #raw>500 or type(now)~="number" then return end
   local n,x,y,z,jump,speed=0
   for s in (raw..","):gmatch("([^,]*),") do
@@ -277,7 +277,15 @@ function P:tick(now,world,pawn,a,isHost,connected)
     return
   end
   if not connected or not last or now<last.t or now-last.t>1.8 then
+    -- Withdraw all combat data at 1.8s. Only an already paused Night timer
+    -- can use this timestamp. It carries no pose, target or stationary proof.
+    local stamp=last and last.t or self.timerBeat and self.timerBeat.t
     if self.tracked or self.last then self:reset() end
+    if connected and not isHost and stamp and now-stamp>1.8 and now-stamp<=5.2 then
+      self.timerBeat=self.timerBeat or {t=stamp}
+    else
+      self.timerBeat=nil
+    end
     return
   end
   -- A guest also needs the measured peer pose to validate close groups.

@@ -278,16 +278,20 @@ function S:guest(now, data, send)
     end
   end
 end
-function S:tick(now, world, role, online, send, peer)
+function S:tick(now, world, role, online, send, peer, lead)
   if not online or not valid(world) then
     if self.role or self.pending then self:reset() end
     return
   end
   if self.role and (role ~= self.role or self.worldId ~= world:GetAddress()) then self:reset() end
   self.role, self.worldId = role, world:GetAddress()
-  if now < self.nextPoll then return end
+  -- On recovery the field packet may already be waiting in the same frame.
+  -- Consume the fresh air sample too, rather than removing both volumes
+  -- until the ordinary poll timer expires.
+  if now < self.nextPoll and not (role=="C" and self.pending and now>=self.pending.at
+      and (not self.last or now-self.last.at>1)) then return end
   self.nextPoll = now + (role == "H" and .26 or .15)
-  local ok, err = pcall(self.timer.tick, self.timer, now, world, role, send)
+  local ok, err = pcall(self.timer.tick, self.timer, now, world, role, send, lead)
   if not ok and now >= (self.nextClockError or 0) then
     self.nextClockError=now+15
     self.log("clock tick failed: "..tostring(err))

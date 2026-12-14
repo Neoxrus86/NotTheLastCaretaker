@@ -2,7 +2,7 @@
 -- World synchronization core. No Unreal calls here: everything goes through `api`, so it can be tested outside the game.
 -- Messages (fields separated by TAB):
 --   D id label                       item destroyed / picked up
---   N id class x y z p y r items [host slot ID on replay]
+--   N id class x y z p y r items [host slot ID on replay] [simple output flags]
 --   M id x y z p y r frame held [release|snapshot] [L|V]   item moved by hand or physics
 --   S key value                      state of a light / module / door / switch
 --   V door 0..1                      door position while it is dragged
@@ -127,7 +127,11 @@ function C:itemEnd(pid, reason, label)
 end
 
 function C:sendSpawn(n, r, source)
-  self:send("N", n, r.class, r.x, r.y, r.z, r.p, r.w, r.r, r.items, source)
+  if r.flags~=nil then
+    self:send("N",n,r.class,r.x,r.y,r.z,r.p,r.w,r.r,r.items,source or "",r.flags)
+  else
+    self:send("N", n, r.class, r.x, r.y, r.z, r.p, r.w, r.r, r.items, source)
+  end
 end
 
 function C:flushItems(now)
@@ -797,7 +801,14 @@ function C:receive(line)
       if path(p) and #r.items < 64 then r.items[#r.items + 1] = { path = p, n = math.min(math.tointeger(tonumber(n)) or 1, 9999) } end
     end
     if self.api.cargoAllowed then
-      if #f==11 and Restore.source(self.tag,id,f[11]) then r.source=f[11]
+      if #f==12 then
+        if not f[12]:match("^[0-3]$") then return end
+        r.flags=tonumber(f[12])
+        if f[11]~="" then
+          if not Restore.source(self.tag,id,f[11]) then return end
+          r.source=f[11]
+        end
+      elseif #f==11 and Restore.source(self.tag,id,f[11]) then r.source=f[11]
       elseif #f~=10 then return end
       if #id>22 or not id:match("^[HC]%-?%d+$") or
           (self.tag=="H" and id:sub(1,1)~="C") or not self.api.cargoAllowed(r) then return end
@@ -805,7 +816,7 @@ function C:receive(line)
       for i,v in ipairs(r.items) do parts[i]=v.path.."="..v.n end
       if table.concat(parts,";")~=f[10] then return end
       local pending=self.remoteQ[id]
-      if pending and (pending.class~=r.class or (pending.source and pending.source~=r.source)) then return end
+      if pending and (pending.class~=r.class or pending.flags~=r.flags or (pending.source and pending.source~=r.source)) then return end
       if not pending then
         local n=0
         for _ in pairs(self.remoteQ) do n=n+1;if n>=384 then return end end

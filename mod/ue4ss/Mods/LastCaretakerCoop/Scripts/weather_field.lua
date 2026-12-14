@@ -38,7 +38,7 @@ function Z.new(log)
 end
 function Z:clear()
  self:restore()
- self.lastCount,self.gain,self.command=nil,nil,nil
+ self.lastCount,self.gain,self.command,self.still=nil,nil,nil,nil
  for _,o in pairs(self.created or {})do pcall(remove,o,self.wid)end
  if self.created and next(self.created) then self.log("weather5 guest local weather restored")end
  self.created={}
@@ -389,6 +389,34 @@ local function inspect(self,ws,where,data,send)
    c.Temperature,c.Precipitation,v.Direction,v.SpeedInKm,#waves,data[3],data[4],data[8],data[9]))
  end
 end
+-- Hold a complete pair of native layers during a brief pause in BOTH feeds.
+-- Never refresh a deadline from a frozen snapshot or move it with the player.
+local function pairedOrResuming(self,a,f,r,now)
+ if r and not sane(r.v) then return false end
+ local wave=f.at~=a.wave
+ local air=r~=nil and r.at~=a.air
+ if not wave and not air then return true end
+ -- One stream may resume a single host poll before the other. Only bridge
+ -- an already held pair with a strictly newer, numbered sample. Repeated
+ -- messages on the same stream cannot extend this wait or the 5.2s limit.
+ if wave==air or not a.held or not a.airSeq or a.waveSeq==0 then return false end
+ local at=wave and f.at or r.at
+ if wave then
+  if self.lastSeq<=a.waveSeq or at<=a.wave then return false end
+ elseif not r.seq or r.seq<=a.airSeq or at<=a.air then return false end
+ a.resumed=a.resumed or at
+ return finite(now-at,0,.30) and finite(now-a.resumed,0,.30)
+end
+local function stable(self,w,p,ws,where,r,now)
+ local a,f=self.still,self.info
+ if not (a and f and pairedOrResuming(self,a,f,r,now)
+     and a.ws==id(ws) and a.pawn==id(p) and a.wid==id(w)
+     and finite(now-a.air,0,5.2) and finite(now-a.wave,0,5.2)
+     and dist2(where,a)<1000^2 and owned(self.created.air,self.wid)
+     and owned(self.created.base,self.wid)) then return false end
+ for _,o in pairs(self.created) do if not owned(o,self.wid) then return false end end
+ return true
+end
 function Z:tick(now,w,p,role,online,send,sky,peer)
  if not online or not valid(w) or not valid(p) or id(p:GetWorld())~=id(w) then
   if self.role or self.info then self:reset()end
@@ -413,6 +441,15 @@ function Z:tick(now,w,p,role,online,send,sky,peer)
   return
  end
  local r=sky.last
+ local a=self.still
+ if a and role=="C" and now>=a.air+1 and now>=a.wave+1 then
+  local ok,hold=pcall(stable,self,w,p,ws,where,r,now)
+  if ok and hold then
+   if not a.held then a.held=true;self.log("weather6 retaining last complete field") end
+   return
+  end
+  self.still=nil
+ end
  if role~="C" or not r or now<r.at or now-r.at>2.5 or not sane(r.v) or now<self.retry or self.failed>=4 then
   self:clear();return
  end
@@ -435,6 +472,12 @@ function Z:tick(now,w,p,role,online,send,sky,peer)
    releaseLayers(self)
    self.noWaves=true;self.log("weather5 wave preset fallback "..tostring(why))
   end
+ end
+ local f=self.info
+ if not self.noWaves and self.created.base and f and finite(now-f.at,0,.75)
+     and finite(now-r.at,0,.75) and (not a or a.air~=r.at or a.wave~=f.at) then
+  self.still={air=r.at,wave=f.at,airSeq=r.seq,waveSeq=self.lastSeq,
+     wid=self.wid,pawn=id(p),ws=id(ws),X=where.X,Y=where.Y,Z=where.Z}
  end
 end
 return Z

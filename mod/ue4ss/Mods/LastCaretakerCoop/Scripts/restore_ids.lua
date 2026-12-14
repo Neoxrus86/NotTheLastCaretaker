@@ -38,7 +38,7 @@ function R.item(c,n,r)
   return decline("not registered")
  end
  local d=c.api.describe(a)
- if not d or d.class~=r.class or not sameItems(d.items,r.items)
+ if not d or d.class~=r.class or (r.flags~=nil and r.flags~=d.flags) or not sameItems(d.items,r.items)
     or not c.api.savedItem or not c.api.savedItem(a,pid,r) then return decline("mismatch") end
  c.n2l[n],c.l2n[pid],c.spawned[n]=pid,n,pid
  c.api.log("cargo5 linked saved item")

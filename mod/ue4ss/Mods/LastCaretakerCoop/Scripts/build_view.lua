@@ -140,12 +140,14 @@ function M.new(o)
       -- The game welds some loose pier cargo to this exact world fixture.
       -- Only a live hand grab may unfasten it. Never move the fixture.
       local fixture,part=a:GetAttachParentActor(),root:GetAttachParent()
-      if not live(fixture,o.world()) or className(fixture)~="BP_StaticWorldActor_C"
-         or name(fixture)~="WorldStaticActor" or not valid(part) or name(part)~="Box"
-         or addr(part:GetOwner())~=addr(fixture) or not sub:IsActorDetachable(a) then return end
+      local pier=live(fixture,o.world()) and className(fixture)=="BP_StaticWorldActor_C"
+         and name(fixture)=="WorldStaticActor" and valid(part) and name(part)=="Box"
+         and addr(part:GetOwner())==addr(fixture)
+      if not (pier or require("printer_mount").canLift(a,key) or o.stacked and o.stacked(a,key))
+         or not sub:IsActorDetachable(a) then return end
       sub:DetachActor(a,false)
       if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent()) then return end
-      o.log("cargo5 detached pier item "..className(a))
+      o.log((pier and "cargo5 detached pier item " or "printer6 lifted output ")..className(a))
       return true
     end
     if not frame then return end

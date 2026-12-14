@@ -58,7 +58,15 @@ def main():
                 Path("containers.lua").write_bytes(adapter.encode())
                 arg = "." if path.name in ("chest_slots_spec.lua", "legacy_slots_spec.lua") else "candidate"
                 lua = runtime("candidate")
-                lua.execute(path.read_text(encoding="utf8"), arg, name="@tests/" + path.name, mode="t")
+                body = path.read_text(encoding="utf8")
+                if path.name == "printer_lift_spec.lua":
+                    fixture = (HERE / "printer_mount_spec.lua").read_text("utf8")
+                    fixture = fixture[:fixture.index("for _,part in ipairs")]
+                    movement = source[source.index("function api.move(a, r)"):source.index("function api.modDescribe(a)")]
+                    marker = "-- Insert the exact movement adapter here."
+                    assert body.count(marker) == 1
+                    body = fixture + body.replace(marker, movement)
+                lua.execute(body, arg, name="@tests/" + path.name, mode="t")
                 del lua
             finally:
                 os.chdir(home)
