@@ -228,7 +228,7 @@ local function layer(self,w,where,slot)
  local o=self.created[slot]
  if owned(o,self.wid) then
   local p=o.a:K2_GetActorLocation()
-  if type(slot)=="number" then
+  if type(slot)=="number" or slot=="host" then
    if dist2(p,where)>10^2 then
     local moved=o.a:K2_TeleportTo({X=where.X,Y=where.Y,Z=where.Z},{Pitch=0,Yaw=0,Roll=0})
     if not moved and dist2(o.a:K2_GetActorLocation(),where)>200^2 then error("front move")end
@@ -252,7 +252,7 @@ local function layer(self,w,where,slot)
  self.created[slot]=o
  local v=a.Volume
  v.WeatherMask=0;v.Multiplier=0
- v.Radius=20000;v.Height=50000;v.InterpolationRange=1000;v.Priority=slot=="air" and 28 or slot=="base" and 19 or (26-slot)
+ v.Radius=20000;v.Height=50000;v.InterpolationRange=1000;v.Priority=slot=="air" and 28 or slot=="host" and 29 or slot=="base" and 19 or (26-slot)
  return v
 end
 local fields={"MaxTemp","MinTemp","Temperature","Precipitation","Thunder","CloudCoverage","FogDensity"}
@@ -266,6 +266,33 @@ local function climate(self,w,where,data)
  v.Multiplier=1
  v.WeatherMask=223 -- climate and wind; the waves are blended separately
  v.Modified=true
+end
+-- The strong local climate layer covers the deck. At a weather boundary
+-- preserve a distinct reading around the host, leaving the guest clear.
+local function homeClimate(self,w,where,r,peer,now)
+ local o=self.created.host
+ local h,g=r.home,r.v
+ local active=sane(h) and peer and finite(peer.t,now-1.65,now)
+   and finite(peer.x,-1e7,1e7) and finite(peer.y,-1e7,1e7) and finite(peer.z,-1e7,1e7)
+   and (math.abs(h[3]-g[3])>.25 or math.abs(h[4]-g[4])>.25 or math.abs(h[6]-g[6])>.05
+     or math.abs(h[7]-g[7])>.02 or math.abs((h[8]-g[8]+180)%360-180)>5 or math.abs(h[9]-g[9])>1)
+ local pos=active and {X=peer.x,Y=peer.y,Z=peer.z}
+ local d=pos and math.sqrt((pos.X-where.X)^2+(pos.Y-where.Y)^2) or 0
+ if d<280 or d>50000 then
+  if owned(o,self.wid) and o.a.Volume.WeatherMask~=0 then
+   o.a.Volume.WeatherMask=0;o.a.Volume.Multiplier=0;o.a.Volume.Modified=true
+  end
+  return
+ end
+ local v=assert(layer(self,w,pos,"host"),"host volume unavailable")
+ local at=v:K2_GetComponentLocation()
+ if dist2(at,pos)>40^2 then v.WeatherMask=0;v.Modified=true;return end
+ local c,wind=v.Climate,v.Wind
+ for i,k in ipairs(fields) do c[k]=h[i] end
+ wind.Direction=h[8];wind.SpeedInKm=math.min(450,h[9]*(self.gain or 1))
+ v.Radius=math.min(15000,d*.37);v.Height=math.max(1200,v.Radius)
+ v.InterpolationRange=math.min(650,d*.08)
+ v.Multiplier=1;v.WeatherMask=223;v.Modified=true
 end
 local function preset(self,k,now)
  if not presetKey(k) then return end
@@ -362,7 +389,7 @@ local function inspect(self,ws,where,data,send)
    c.Temperature,c.Precipitation,v.Direction,v.SpeedInKm,#waves,data[3],data[4],data[8],data[9]))
  end
 end
-function Z:tick(now,w,p,role,online,send,sky)
+function Z:tick(now,w,p,role,online,send,sky,peer)
  if not online or not valid(w) or not valid(p) or id(p:GetWorld())~=id(w) then
   if self.role or self.info then self:reset()end
   return
@@ -401,6 +428,7 @@ function Z:tick(now,w,p,role,online,send,sky)
   self.log("weather5 guest fallback "..tostring(err))
   return
  end
+ if not pcall(homeClimate,self,w,where,r,peer,now) then release(self,"host") end
  if not self.noWaves then
   local done,why=pcall(waves,self,w,ws,where,now)
   if done then pcall(alignWind,self,now) else

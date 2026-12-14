@@ -2021,9 +2021,9 @@ function W.extras(now)
   try(knocks, now)
   local host = Net.role == "H"
 
-  try(skySync.tick, skySync, now, world, Net.role, core.connected, W.send)
+  try(skySync.tick, skySync, now, world, Net.role, core.connected, W.send, W.peer4.last)
   try(W.water5.tick,W.water5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send)
-  try(W.field5.tick,W.field5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,skySync)
+  try(W.field5.tick,W.field5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,skySync,W.peer4.last)
 
   if now >= floatScan then
     floatScan = now + 10

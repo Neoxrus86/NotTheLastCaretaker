@@ -1,5 +1,5 @@
 -- The Last Caretaker co-op. Sample the active world, never an arbitrary menu world.
--- h  hours|-  sunset|-  climate[,wind]|-  sequence
+-- h  hours|-  sunset|-  climate[,wind]|-  sequence  [hostClimate,wind]
 -- h  ack  sequence  levelHours|-  subsystemHours|-  localClimate,wind|-
 -- The ack is a new measurement BEFORE the next correction, not an echo.
 local PersistentClock = require("world_clock")
@@ -137,7 +137,19 @@ local function moving(self, key, value, now)
   track.value = value
   return value and track.moved and now - track.moved < 3
 end
-function S:host(now, data, send)
+-- A storm edge may separate two players. Query the host's world at the
+-- received guest pose, including native volume blending and wind. Retain a
+-- sample of the host's own climate so nearby systems in that area can
+-- continue to query it on the other computer.
+local function atPeer(ws,now,peer)
+  if not peer or not sane(peer.t,1e9) or now<peer.t or now-peer.t>1.65
+      or not sane(peer.x,1e7) or not sane(peer.y,1e7) or not sane(peer.z,1e7) then return end
+  local c,w,water={},{},{}
+  if not ws:GetWeather({X=peer.x,Y=peer.y,Z=peer.z},c,w,water) then return end
+  local v=fields(c,w)
+  if v and v[9] and not observedDefault(v) then return v end
+end
+function S:host(now, data, send, peer)
   local level = moving(self, "l", data.l, now)
   local sub = moving(self, "s", data.s, now)
   local t, sunset, source
@@ -151,17 +163,22 @@ function S:host(now, data, send)
     elseif backup and not observedDefault(backup) then v[8], v[9] = backup[8], backup[9] end
   end
   if v and observedDefault(v) then v = nil end
+  local remote=guarded(atPeer,self.ws,now,peer)
+  local home=remote and v and v[9] and v or nil
+  if remote then v=remote end
   -- The persistent timeline is sent separately in its native units.
   if self.timer.primary then t, sunset = nil, nil end
   -- Independent climate updates remain possible if neither clock is live.
   if t or v then
     self.seq = self.seq + 1
-    send(table.concat({"h", fmt(t), fmt(sunset), csv(v), tostring(self.seq)}, "\t"))
+    local packet={"h",fmt(t),fmt(sunset),csv(v),tostring(self.seq)}
+    if home then packet[6]=csv(home) end
+    send(table.concat(packet,"\t"))
   end
   if now >= self.nextLog then
     self.nextLog = now + 15
     self.log("sky host seq=" .. self.seq .. " level=" .. fmt(data.l) .. " sub=" .. fmt(data.s)
-      .. " sent=" .. fmt(t) .. " " .. summary(v))
+      .. " sent=" .. fmt(t) .. " " .. summary(v) .. (remote and " source=peer-point" or " source=local"))
   end
 end
 local function sequence(s)
@@ -183,13 +200,15 @@ function S:receive(f, role)
     return
   end
   local seq, t, v = sequence(f[4]), hour(tonumber(f[1])), decode(f[3])
-  if role ~= "C" or #f ~= 4 or not seq or not (t or v) then return end
+  if role ~= "C" or (#f~=4 and #f~=5) or not seq or not (t or v) then return end
+  local home=decode(f[5])
+  if #f==5 and (not home or not home[9] or not v or not v[9]) then return end
   if f[2] ~= "-" and not hour(tonumber(f[2])) then return end
   if f[1] ~= "-" and not t or f[3] ~= "-" and not v then return end
   local now = os.clock()
   local prev = self.pending or self.last
   if prev and now-prev.at<3.5 and seq<=prev.seq then return end
-  self.pending = { t = t, v = v, seq = seq, at = now }
+  self.pending = { t = t, v = v, home = home, seq = seq, at = now }
 end
 local function setClimate(ws, v)
   local c, w = ws.CurrentClimate, guarded(function() return ws.CurrentWind end)
@@ -259,7 +278,7 @@ function S:guest(now, data, send)
     end
   end
 end
-function S:tick(now, world, role, online, send)
+function S:tick(now, world, role, online, send, peer)
   if not online or not valid(world) then
     if self.role or self.pending then self:reset() end
     return
@@ -275,6 +294,6 @@ function S:tick(now, world, role, online, send)
   end
   self:objects(now, world)
   local data = sample(self)
-  if role == "H" then self:host(now, data, send) else self:guest(now, data, send) end
+  if role == "H" then self:host(now, data, send, peer) else self:guest(now, data, send) end
 end
 return S
