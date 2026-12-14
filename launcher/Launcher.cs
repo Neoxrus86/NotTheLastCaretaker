@@ -111,6 +111,7 @@ namespace NotTheLastCaretaker
         bool online, startedGame;
         string playSlot = "";        // slot to load in the game for this session
         string peerName = "";
+        long bridgeSession;
         readonly Dictionary<string, Peer> peers = new Dictionary<string, Peer>();
         UdpClient udp;
         readonly object peerLock = new object();
@@ -394,6 +395,33 @@ namespace NotTheLastCaretaker
             SetState(r == "H" ? "Waiting for your friend..." : "Connecting to " + ip + "...", false);
         }
 
+        // Redirected console output may lose letters. Use only the current
+        // bridge's short UTF-8 status record, never a partial or truncated name.
+        string SessionPeer(long started)
+        {
+            var path = Path.Combine(dir, "coop_session.txt");
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+            byte[] bytes;
+            using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                long length = stream.Length;
+                if (length < 1 || length > 96) return null;
+                bytes = new byte[(int)length];
+                if (stream.Read(bytes, 0, bytes.Length) != bytes.Length) return null;
+            }
+            var match = Regex.Match(new UTF8Encoding(false, true).GetString(bytes),
+                @"\A([1-9][0-9]{17,18}) ([HC]) 1\n([\p{L}\p{N} _.-]{1,20})\n\z");
+            if (!match.Success || match.Groups[2].Value != role) return null;
+            string id = match.Groups[1].Value;
+            long sid;
+            if (!long.TryParse(id, out sid) || sid < started || sid > DateTime.UtcNow.Ticks ||
+                (bridgeSession != 0 && bridgeSession != sid) ||
+                !File.Exists(Path.Combine(dir, "coop_in_" + id + ".log")) ||
+                !File.Exists(Path.Combine(dir, "coop_out_" + id + ".log"))) return null;
+            bridgeSession = sid;
+            return match.Groups[3].Value;
+        }
+
         void OnBridgeLine(string l)
         {
             Log(l);
@@ -403,6 +431,12 @@ namespace NotTheLastCaretaker
                 online = true;
                 m = Regex.Match(l, "connected to (.*) \\(");
                 peerName = m.Success ? m.Groups[1].Value : "your friend";
+                try
+                {
+                    if (bridge != null && !bridge.HasExited)
+                        peerName = SessionPeer(bridge.StartTime.ToUniversalTime().Ticks) ?? peerName;
+                }
+                catch (Exception) { } // Busy, missing or malformed status. Keep the original display.
                 SetState("Online with " + peerName + ".", true);
                 if (F<CheckBox>("AutoStart").IsChecked == true && !startedGame) StartGame();
             }
@@ -430,7 +464,7 @@ namespace NotTheLastCaretaker
         void StopBridge()
         {
             var b = bridge; bridge = null; role = ""; online = false;
-            playSlot = ""; startedGame = false; peerName = "";
+            playSlot = ""; startedGame = false; peerName = ""; bridgeSession = 0;
             if (b == null) return;
             try { if (!b.HasExited) b.Kill(); if (!b.WaitForExit(3000)) return; }
             catch (Exception) { return; }

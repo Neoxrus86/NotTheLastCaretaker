@@ -51,6 +51,38 @@ static class LauncherProbe
         throw new Exception("expected refusal: " + reason);
     }
 
+    static void TestPeerName()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(folder, "peer fixture")).FullName;
+        var file = Path.Combine(root, "coop_session.txt");
+        long id = DateTime.UtcNow.Ticks - TimeSpan.TicksPerSecond;
+        long started = id - 1;
+        var expected = "Guest \u6f22";
+        var live = id + " C 1\n" + expected + "\n";
+        Set("dir", root); Set("role", "C");
+        File.WriteAllText(file, live);
+        Check(Call("SessionPeer", started) == null, "unconfirmed session files");
+        foreach (var sid in new long[] { id, id - 1 })
+            foreach (var direction in new string[] { "in", "out" })
+                File.WriteAllBytes(Path.Combine(root, "coop_" + direction + "_" + sid + ".log"), new byte[0]);
+        Check(Call("SessionPeer", id + 1) == null, "stale session");
+        Check((string)Call("SessionPeer", started) == expected, "UTF-8 session name");
+        foreach (string bad in new string[] { live.Replace(" C ", " H "), live.Replace(" 1\n", " 0\n"),
+                 live.Replace(id.ToString(), (id - 1).ToString()), live + "extra\n", live.TrimEnd(),
+                 live.Replace(expected, new string('x', 21)), live.Replace(expected, new string('x', 300)),
+                 live.Replace(expected, new string('x', 19) + "\ud83d\ude00"), live.Replace(expected, "bad\tname") })
+        {
+            File.WriteAllText(file, bad);
+            Check(Call("SessionPeer", started) == null, "foreign or malformed session name");
+        }
+        File.WriteAllBytes(file, new byte[] { 0xff });
+        try { Check(Call("SessionPeer", started) == null, "malformed UTF-8"); }
+        catch (TargetInvocationException ex) { Check(ex.InnerException is System.Text.DecoderFallbackException, "decoder"); }
+        Call("StopBridge");
+        Check((long)Get("bridgeSession") == 0, "peer session not reset");
+        Set("dir", folder);
+    }
+
     static void TestProfiles(Window window)
     {
         var a = new string('1', 17); var b = new string('2', 17);
@@ -153,6 +185,7 @@ static class LauncherProbe
         Check((string)((Button)window.FindName("BannerBtn")).Content == "Releases", "manual releases");
         Check(((TextBlock)window.FindName("Versions")).Text.Contains("1.0.1-sync6"), "fork build");
         Check((string)launcher.GetMethod("GameName").Invoke(null, new object[] { "210883440" }) == "0.11.0.655540", "tested game size");
+        TestPeerName();
         TestStop();
         Prepare("H", null, "3", "3", "27015 -Save 3");
         Call("StopBridge");
