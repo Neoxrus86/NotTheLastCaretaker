@@ -1,6 +1,6 @@
 // Not the Last Caretaker - launcher. MIT license.
 // One window for everything: host or join, friends found on the local network or VPN, version checks,
-// the save sent to the friend, the game started and the save loaded by itself, mod updates from GitHub.
+// the save sent to the friend, the game started and the save loaded by itself. Manual releases for Sync Test.
 // Built with the C# compiler that ships with Windows (.NET Framework 4.x): see build_launcher.cmd.
 using System;
 using System.Collections.Generic;
@@ -16,7 +16,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -29,8 +28,8 @@ using System.Windows.Threading;
 
 [assembly: AssemblyTitle("Not the Last Caretaker")]
 [assembly: AssemblyProduct("Not the Last Caretaker")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.1.6")]
+[assembly: AssemblyFileVersion("1.0.1.6")]
 
 namespace NotTheLastCaretaker
 {
@@ -98,13 +97,13 @@ namespace NotTheLastCaretaker
 
     public class Launcher : Application
     {
-        const string Repo = "MrSkelee/NotTheLastCaretaker";
-        const string Site = "https://mrskelee.github.io/NotTheLastCaretaker/";
+        const string Site = "https://github.com/Neoxrus86/NotTheLastCaretaker";
+        const string Releases = Site + "/releases";
         const string GameExe = "VoyageSteam-Win64-Shipping.exe";
-        const string LauncherVersion = "1.0.1";
+        const string LauncherVersion = "1.0.1-sync6";
         const int TcpPort = 27015, UdpPort = 27016;
 
-        string self, dir, modVersion = "none", modTag = "", gameBuild = "0", userDir = "";
+        string dir, modVersion = "none", gameBuild = "0", userDir = "";
         readonly string nonce = Guid.NewGuid().ToString("N").Substring(0, 12);
         Window win;
         Process bridge;
@@ -114,7 +113,6 @@ namespace NotTheLastCaretaker
         string peerName = "";
         readonly Dictionary<string, Peer> peers = new Dictionary<string, Peer>();
         UdpClient udp;
-        string remoteTag = "", remoteZip = "";
         readonly object peerLock = new object();
 
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
@@ -123,7 +121,6 @@ namespace NotTheLastCaretaker
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public static void Start()
         {
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var app = new Launcher();
             app.DispatcherUnhandledException += (s, e) => { MessageBox.Show(e.Exception.Message, "Not the Last Caretaker"); e.Handled = true; };
             app.Run();
@@ -135,13 +132,8 @@ namespace NotTheLastCaretaker
         {
             base.OnStartup(e);
             // the launcher sits in <game>\Voyage\Binaries\Win64\Launcher: next to the game UE4SS would start inside it
-            self = Assembly.GetExecutingAssembly().Location;
-            dir = Path.GetDirectoryName(self);
+            dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             if (!File.Exists(Path.Combine(dir, GameExe)) && File.Exists(Path.Combine(Path.GetDirectoryName(dir), GameExe))) dir = Path.GetDirectoryName(dir);
-            try { File.Delete(self + ".old"); } catch (Exception) { }
-            // a launcher left next to the game by version 0.3.0 would start UE4SS: remove it
-            var stale = Path.Combine(dir, "NotTheLastCaretaker.exe");
-            if (!string.Equals(stale, self, StringComparison.OrdinalIgnoreCase)) { try { File.Delete(stale); File.Delete(stale + ".old"); } catch (Exception) { } }
             win = (Window)XamlReader.Parse(Ui.Xaml);
             win.Closing += (s, a) => { StopBridge(); };
             win.SourceInitialized += (s, a) => { try { int on = 1; DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(win).Handle, 20, ref on, 4); } catch (Exception) { } };
@@ -150,7 +142,7 @@ namespace NotTheLastCaretaker
             win.Show();
             if (!File.Exists(Path.Combine(dir, GameExe)) || !File.Exists(Path.Combine(dir, "CoopBridge.ps1")))
             {
-                Banner("Extract the whole zip into the game folder <game>\\Voyage\\Binaries\\Win64, then open Launcher\\NotTheLastCaretaker.exe.", null, null);
+                Banner("Check your installation. Keep the launcher in Win64\\Launcher and CoopBridge.ps1 in Win64 beside the game. See Troubleshooting below.", null, null);
                 F<Button>("HostBtn").IsEnabled = false; F<Button>("JoinBtn").IsEnabled = false;
                 return;
             }
@@ -160,7 +152,6 @@ namespace NotTheLastCaretaker
             var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             t.Tick += (s, a) => { Announce(); RefreshPeers(); };
             t.Start();
-            CheckUpdate();
         }
 
         // ---------------------------------------------------------------- versions
@@ -169,14 +160,15 @@ namespace NotTheLastCaretaker
             modVersion = ModFingerprint(dir);
             var exe = new FileInfo(Path.Combine(dir, GameExe));
             gameBuild = exe.Exists ? exe.Length.ToString() : "0";
-            var vf = Path.Combine(dir, "NotTheLastCaretaker.version");
-            if (File.Exists(vf)) modTag = File.ReadAllText(vf).Trim();
-            F<TextBlock>("Versions").Text = string.Format("Mod {0}   ·   Game {1}   ·   Launcher {2}",
-                modTag != "" ? modTag : modVersion, GameName(gameBuild), LauncherVersion);
+            Banner("Sync Test fork of MrSkelee/NotTheLastCaretaker. Install the same version on both PCs.",
+                "Releases", () => Open(Releases));
+            F<TextBlock>("Versions").Text = string.Format("Mod {0}   \u00b7   Game {1}   \u00b7   Launcher {2}",
+                modVersion, GameName(gameBuild), LauncherVersion);
         }
 
         public static string GameName(string build)
         {
+            if (build == "210883440") return "0.11.0.655540";
             if (build == "198655048") return "0.8.5.651027";
             if (build == "189165352") return "0.8.0.612251";
             return build == "0" ? "not found" : "build " + build;
@@ -206,24 +198,30 @@ namespace NotTheLastCaretaker
 
         void LoadSaves()
         {
+            LoadProfiles(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Voyage", "Saved", "SaveGames"));
+        }
+
+        void LoadProfiles(string root)
+        {
+            if (role != "") return; // Keep the profile selected for the current bridge.
             var cb = F<ComboBox>("Saves");
             cb.Items.Clear();
-            var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Voyage", "Saved", "SaveGames");
+            userDir = "";
             DirectoryInfo best = null; DateTime bestT = DateTime.MinValue;
             if (Directory.Exists(root))
                 foreach (var d in new DirectoryInfo(root).GetDirectories())
                 {
-                    if (!Regex.IsMatch(d.Name, "^\\d{17}$")) continue;
+                    if (!Regex.IsMatch(d.Name, "^[0-9]{17}$")) continue;
                     var fs = d.GetFiles("*.sav");
                     var t = fs.Length > 0 ? fs.Max(f => f.LastWriteTime) : DateTime.MinValue;
                     if (best == null || t > bestT) { best = d; bestT = t; }
                 }
             if (best == null) { cb.Items.Add(new SaveItem { Slot = "N", Label = "No saves yet: start the game once" }); cb.SelectedIndex = 0; return; }
             userDir = best.Name;
-            foreach (var f in best.GetFiles("*.sav").Where(f => Regex.IsMatch(f.Name, "^\\d{17}_\\d\\.sav$")).OrderByDescending(f => f.LastWriteTime))
+            foreach (var f in best.GetFiles("*.sav").Where(f => Regex.IsMatch(f.Name, "^" + userDir + @"_[0-9]\.sav$", RegexOptions.IgnoreCase)).OrderByDescending(f => f.LastWriteTime))
             {
                 var slot = Path.GetFileNameWithoutExtension(f.Name).Split('_')[1];
-                cb.Items.Add(new SaveItem { Slot = slot, Label = string.Format("Slot {0}   ·   {1:dd MMM, HH:mm}   ·   {2:0.0} MB", slot, f.LastWriteTime, f.Length / 1048576.0) });
+                cb.Items.Add(new SaveItem { Slot = slot, Label = string.Format("Slot {0}   \u00b7   {1:dd MMM, HH:mm}   \u00b7   {2:0.0} MB", slot, f.LastWriteTime, f.Length / 1048576.0) });
             }
             cb.Items.Add(new SaveItem { Slot = "N", Label = "Don't send a save (we both have it already)" });
             cb.SelectedIndex = 0;
@@ -271,7 +269,7 @@ namespace NotTheLastCaretaker
             F<Button>("CopyCode").Click += (s, e) => { try { Clipboard.SetText(F<TextBlock>("InviteCode").Text); F<Button>("CopyCode").Content = "Copied"; } catch (Exception) { } };
             F<Button>("RefreshSaves").Click += (s, e) => LoadSaves();
             F<Hyperlink>("LogsLink").Click += (s, e) => SaveLogs();
-            F<Hyperlink>("BugLink").Click += (s, e) => Open("https://github.com/" + Repo + "/issues/new?template=bug_report.yml");
+            F<Hyperlink>("BugLink").Click += (s, e) => Open(Site + "/blob/main/docs/sync/README.md");
             F<Hyperlink>("SiteLink").Click += (s, e) => Open(Site);
             F<Hyperlink>("FolderLink").Click += (s, e) => Open(dir);
             F<TextBox>("JoinAddress").KeyDown += (s, e) => { if (e.Key == Key.Enter) JoinTyped(); };
@@ -336,7 +334,6 @@ namespace NotTheLastCaretaker
             if (!ReadyToPlay()) return;
             var item = F<ComboBox>("Saves").SelectedItem as SaveItem;
             string slot = item == null ? "N" : item.Slot;
-            playSlot = slot == "N" ? "" : slot;
             RunBridge("H", null, F<TextBox>("Password").Text.Trim(), slot);
         }
 
@@ -351,18 +348,15 @@ namespace NotTheLastCaretaker
         void Join(string ip, int port, string password)
         {
             if (!ReadyToPlay()) return;
-            playSlot = "";
             RunBridge("C", ip + (port != TcpPort ? ":" + port : ""), password, null);
         }
 
-        void RunBridge(string r, string ip, string password, string slot)
+        ProcessStartInfo PrepareBridge(string r, string ip, string password, string slot, string nick)
         {
-            StopBridge();
-            SaveSettings();
             int port = TcpPort;
             if (ip != null && ip.Contains(":")) { port = int.Parse(ip.Split(':')[1]); ip = ip.Split(':')[0]; }
             var args = new StringBuilder("-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(dir, "CoopBridge.ps1") + "\" -Role " + r);
-            args.Append(" -Name \"" + CleanName() + "\" -Strict -Port " + port);
+            args.Append(" -Name \"" + nick + "\" -Strict -Port " + port);
             if (r == "H") args.Append(" -Save " + slot); else args.Append(" -Ip " + ip + " -Receive y");
             var psi = new ProcessStartInfo("powershell.exe", args.ToString())
             {
@@ -370,13 +364,30 @@ namespace NotTheLastCaretaker
                 RedirectStandardOutput = true, RedirectStandardError = true
             };
             psi.EnvironmentVariables["COOP_PASSWORD"] = password;
+            // Local only. The bridge must resolve the same profile before it can send or store a save.
+            psi.EnvironmentVariables.Remove("NTLC_SAVE_PROFILE");
+            if (r == "C" || slot != "N") psi.EnvironmentVariables["NTLC_SAVE_PROFILE"] = userDir;
+            playSlot = r == "H" && slot != "N" ? slot : "";
             role = r; online = false; startedGame = false; peerName = "";
+            return psi;
+        }
+
+        void RunBridge(string r, string ip, string password, string slot)
+        {
+            StopBridge();
+            if ((r == "C" || slot != "N") && userDir == "")
+            {
+                SetState("No local save profile. Start the game once, then refresh saves.", false);
+                return;
+            }
+            SaveSettings();
+            var psi = PrepareBridge(r, ip, password, slot, CleanName());
             F<TextBox>("LogBox").Clear();
             bridge = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            bridge.OutputDataReceived += (s, e) => { if (e.Data != null) win.Dispatcher.BeginInvoke(new Action(() => OnBridgeLine(e.Data))); };
-            bridge.ErrorDataReceived += (s, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) win.Dispatcher.BeginInvoke(new Action(() => Log("! " + e.Data))); };
             var me = bridge;
-            bridge.Exited += (s, e) => win.Dispatcher.BeginInvoke(new Action(() => { if (bridge == me) { bridge = null; role = ""; online = false; SetState("The connection window closed. Look at the log below.", false); } }));
+            bridge.OutputDataReceived += (s, e) => { if (e.Data != null) win.Dispatcher.BeginInvoke(new Action(() => { if (bridge == me) OnBridgeLine(e.Data); })); };
+            bridge.ErrorDataReceived += (s, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) win.Dispatcher.BeginInvoke(new Action(() => { if (bridge == me) Log("! " + e.Data); })); };
+            bridge.Exited += (s, e) => win.Dispatcher.BeginInvoke(new Action(() => { if (bridge == me) { StopBridge(); SetState("The connection window closed. Look at the log below.", false); } }));
             bridge.Start();
             Job.Add(bridge);
             bridge.BeginOutputReadLine(); bridge.BeginErrorReadLine();
@@ -398,10 +409,12 @@ namespace NotTheLastCaretaker
             else if (l.StartsWith("[OFFLINE]"))
             {
                 online = false;
+                if (role == "C") playSlot = "";
                 SetState(role == "H" ? "Waiting for your friend..." : "Connection lost: trying again...", false);
             }
-            else if ((m = Regex.Match(l, "load SLOT (\\d)")).Success) playSlot = m.Groups[1].Value;
-            else if (l.Contains("DIFFERENT MOD VERSIONS")) Fatal("Different mod versions: both players need the same one. Update with the button at the top.");
+            else if (role == "C" && l.StartsWith("[save] skipped:")) playSlot = "";
+            else if (role == "C" && (m = Regex.Match(l, @"^\[save\] ready: start the game and load SLOT ([0-9])$")).Success) playSlot = m.Groups[1].Value;
+            else if (l.Contains("DIFFERENT MOD VERSIONS")) Fatal("Different mod versions. Install the same Sync Test package on both PCs.");
             else if (l.Contains("DIFFERENT GAME VERSIONS")) Fatal("Different game versions: update the game on both PCs.");
             else if (l.Contains("Wrong password")) Fatal("Wrong password: use the same one on both PCs.");
             else if (l.Contains("same role")) Fatal("You both chose the same thing: one hosts, the other joins.");
@@ -417,34 +430,66 @@ namespace NotTheLastCaretaker
         void StopBridge()
         {
             var b = bridge; bridge = null; role = ""; online = false;
-            if (b != null) { try { if (!b.HasExited) b.Kill(); b.WaitForExit(3000); } catch (Exception) { } }
-            // tell the mod the session is over
+            playSlot = ""; startedGame = false; peerName = "";
+            if (b == null) return;
+            try { if (!b.HasExited) b.Kill(); if (!b.WaitForExit(3000)) return; }
+            catch (Exception) { return; }
+            // A competing bridge may hold the folder or take it while our
+            // process exits. Never write its session flag, even briefly.
             try
             {
-                var p = Path.Combine(dir, "coop_session.txt");
-                if (File.Exists(p))
+                using (File.Open(Path.Combine(dir, "coop_bridge.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 {
+                    var p = Path.Combine(dir, "coop_session.txt");
+                    if (!File.Exists(p)) return;
                     var lines = File.ReadAllLines(p);
                     if (lines.Length > 0 && lines[0].EndsWith(" 1")) { lines[0] = lines[0].Substring(0, lines[0].Length - 1) + "0"; File.WriteAllLines(p, lines); }
                 }
             }
             catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         // ---------------------------------------------------------------- game
+        void PrepareAutoload()
+        {
+            var request = Path.Combine(dir, "coop_autoload.txt");
+            var pending = Path.Combine(dir, "coop_import.txt");
+            if (playSlot == "")
+            {
+                if (File.Exists(request)) throw new IOException("An earlier autoload is pending. Reconnect with the intended save first.");
+                return;
+            }
+            if (!online || !Regex.IsMatch(userDir, "^[0-9]{17}$") || !Regex.IsMatch(playSlot, "^[0-9]$"))
+                throw new IOException("No active save selection. Reconnect first.");
+            var prefix = "slot=" + userDir + "/" + userDir + "_" + playSlot + "\ntime=";
+            var now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+            if (role == "C")
+            {
+                // Only the bridge knows the guest target. Never reconstruct or refresh its request.
+                var text = File.Exists(request) ? File.ReadAllText(request) : "";
+                long stamp;
+                if (!File.Exists(pending) || !text.StartsWith(prefix, StringComparison.Ordinal) ||
+                    !long.TryParse(text.Substring(prefix.Length), out stamp) || text != prefix + stamp + "\n" ||
+                    stamp > now || stamp < now - 600)
+                    throw new IOException("Guest import missing, changed or expired. Reconnect with the intended save.");
+            }
+            else
+            {
+                if (role != "H" || File.Exists(pending)) throw new IOException("Resolve the pending guest import before hosting.");
+                File.WriteAllText(request, prefix + now + "\n");
+            }
+            Log("The game will load slot " + playSlot + " by itself.");
+        }
+
         void StartGame()
         {
             if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(GameExe)).Length > 0) { Log("The game is already open."); startedGame = true; return; }
-            startedGame = true;
             try
             {
-                if (playSlot != "" && userDir != "")
-                {
-                    var unix = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
-                    File.WriteAllText(Path.Combine(dir, "coop_autoload.txt"), "slot=" + userDir + "/" + userDir + "_" + playSlot + "\ntime=" + unix + "\n");
-                    Log("The game will load slot " + playSlot + " by itself.");
-                }
+                PrepareAutoload();
                 Process.Start(new ProcessStartInfo(Path.Combine(dir, GameExe)) { WorkingDirectory = dir, UseShellExecute = true });
+                startedGame = true;
                 Log("Game started.");
             }
             catch (Exception ex) { Log("! Could not start the game: " + ex.Message); }
@@ -606,7 +651,7 @@ namespace NotTheLastCaretaker
                 texts.Children.Add(new TextBlock { Text = p.Name, FontSize = 16, FontWeight = FontWeights.SemiBold, Foreground = (Brush)win.FindResource("Ink") });
                 texts.Children.Add(new TextBlock
                 {
-                    Text = p.Ip + "   ·   " + what + (problem != null ? "   ·   " + problem : ""),
+                    Text = p.Ip + "   \u00b7   " + what + (problem != null ? "   \u00b7   " + problem : ""),
                     Foreground = (Brush)win.FindResource(problem != null ? "Warn" : "Muted"), FontSize = 13, Margin = new Thickness(0, 2, 0, 0)
                 });
                 row.Children.Add(texts);
@@ -634,15 +679,15 @@ namespace NotTheLastCaretaker
             Join(p.Ip, p.Port <= 0 ? TcpPort : p.Port, F<TextBox>("Password").Text.Trim());
         }
 
-        // ---------------------------------------------------------------- logs for a bug report
+        // ---------------------------------------------------------------- local logs
         void SaveLogs()
         {
             try
             {
-                var info = string.Format("Mod {0} ({1})\r\nGame {2}\r\nLauncher {3}\r\nWindows {4}\r\n", modTag, modVersion, GameName(gameBuild), LauncherVersion, Environment.OSVersion.VersionString);
+                var info = string.Format("Mod Sync Test ({0})\r\nGame {1}\r\nLauncher {2}\r\nWindows {3}\r\n", modVersion, GameName(gameBuild), LauncherVersion, Environment.OSVersion.VersionString);
                 var zip = CollectLogs(dir, info + "\r\n--- launcher\r\n" + F<TextBox>("LogBox").Text, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
                 Process.Start("explorer.exe", "/select,\"" + zip + "\"");
-                MessageBox.Show(win, "The logs are on your desktop:\n" + Path.GetFileName(zip) + "\n\nAttach this zip to your bug report, with a description and a screenshot if you can. Copy the logs before you start the game again: every start erases the old ones.", "Not the Last Caretaker");
+                MessageBox.Show(win, "Local log archive on your desktop\n" + Path.GetFileName(zip) + "\n\nKeep this file private. It may contain player names, save IDs, file paths and connection data. Share only a description and your mod code.", "Not the Last Caretaker");
             }
             catch (Exception ex) { MessageBox.Show(win, "Could not collect the logs: " + ex.Message, "Not the Last Caretaker"); }
         }
@@ -676,7 +721,7 @@ namespace NotTheLastCaretaker
             return zip;
         }
 
-        // ---------------------------------------------------------------- updates
+        // Keep the public version helpers for existing callers and launcher/tests.ps1.
         public static int[] VersionParts(string tag)
         {
             var m = Regex.Matches(tag ?? "", "\\d+");
@@ -689,81 +734,6 @@ namespace NotTheLastCaretaker
             var a = VersionParts(remote); var b = VersionParts(local);
             for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] > b[i];
             return false;
-        }
-
-        async void CheckUpdate()
-        {
-            try
-            {
-                string json = await Task.Run(() =>
-                {
-                    using (var w = new WebClient())
-                    {
-                        w.Headers[HttpRequestHeader.UserAgent] = "NotTheLastCaretaker-Launcher";
-                        w.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
-                        return w.DownloadString("https://api.github.com/repos/" + Repo + "/releases/latest");
-                    }
-                });
-                remoteTag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
-                remoteZip = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/[^\"]+/NotTheLastCaretaker\\.zip)\"").Groups[1].Value;
-                if (remoteTag != "" && remoteZip != "" && Newer(remoteTag, modTag))
-                    Banner("Version " + remoteTag + " of the mod is out" + (modTag != "" ? " (you have " + modTag + ")" : "") + ". Your friend needs the same version.", "Update now", () => Update());
-            }
-            catch (Exception ex) { Log("Update check skipped: " + ex.Message); }
-        }
-
-        static readonly string[] Allowed = { "ue4ss/Mods/LastCaretakerCoop/", "CoopBridge.ps1", "Play Coop.bat", "README.txt", "LEGGIMI.txt", "Launcher/NotTheLastCaretaker.exe", "NotTheLastCaretaker.version" };
-
-        async void Update()
-        {
-            if (role != "") { MessageBox.Show(win, "Stop the session first.", "Not the Last Caretaker"); return; }
-            if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(GameExe)).Length > 0) { MessageBox.Show(win, "Close the game first.", "Not the Last Caretaker"); return; }
-            F<Button>("BannerBtn").IsEnabled = false;
-            F<TextBlock>("BannerText").Text = "Downloading " + remoteTag + "...";
-            try
-            {
-                var tmp = Path.Combine(Path.GetTempPath(), "NotTheLastCaretaker_update.zip");
-                await Task.Run(() =>
-                {
-                    using (var w = new WebClient())
-                    {
-                        w.Headers[HttpRequestHeader.UserAgent] = "NotTheLastCaretaker-Launcher";
-                        w.DownloadFile(remoteZip, tmp);
-                    }
-                });
-                using (var z = ZipFile.OpenRead(tmp))
-                {
-                    foreach (var e in z.Entries)
-                    {
-                        var n = e.FullName.Replace('\\', '/');
-                        if (n.Contains("..") || n.Contains(":") || n.StartsWith("/") || !Allowed.Any(a => a.EndsWith("/") ? n.StartsWith(a) : n == a))
-                            throw new IOException("unexpected file in the update: " + n);
-                    }
-                    var next = Path.Combine(dir, "Launcher", "NotTheLastCaretaker.exe");
-                    if (string.Equals(next, self, StringComparison.OrdinalIgnoreCase) && z.Entries.Any(e => e.FullName == "Launcher/NotTheLastCaretaker.exe"))
-                    {
-                        File.Delete(self + ".old");
-                        File.Move(self, self + ".old"); // a running program can be renamed, not overwritten
-                    }
-                    foreach (var e in z.Entries)
-                    {
-                        if (e.FullName.EndsWith("/")) continue;
-                        var to = Path.Combine(dir, e.FullName.Replace('/', '\\'));
-                        Directory.CreateDirectory(Path.GetDirectoryName(to));
-                        e.ExtractToFile(to, true);
-                    }
-                }
-                File.Delete(tmp);
-                MessageBox.Show(win, "Updated to " + remoteTag + ". The launcher restarts now.", "Not the Last Caretaker");
-                var start = Path.Combine(dir, "Launcher", "NotTheLastCaretaker.exe");
-                Process.Start(File.Exists(start) ? start : self);
-                Shutdown();
-            }
-            catch (Exception ex)
-            {
-                F<TextBlock>("BannerText").Text = "Update failed: " + ex.Message;
-                F<Button>("BannerBtn").IsEnabled = true;
-            }
         }
     }
 }

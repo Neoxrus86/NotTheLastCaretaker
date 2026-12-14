@@ -192,7 +192,7 @@ namespace NotTheLastCaretaker
 
     <Border x:Name='BannerBox' Grid.Row='1' Visibility='Collapsed' Background='#2A1C08' BorderBrush='#FF9D1E' BorderThickness='1' CornerRadius='6' Padding='16,10' Margin='0,0,0,14'>
       <DockPanel>
-        <Button x:Name='BannerBtn' DockPanel.Dock='Right' Style='{StaticResource Small}' Content='Update'/>
+        <Button x:Name='BannerBtn' DockPanel.Dock='Right' Style='{StaticResource Small}' Content='Releases'/>
         <TextBlock x:Name='BannerText' TextWrapping='Wrap' VerticalAlignment='Center'/>
       </DockPanel>
     </Border>
@@ -278,9 +278,9 @@ namespace NotTheLastCaretaker
     </Grid>
 
     <TextBlock Grid.Row='3' Margin='0,14,0,0' FontSize='13' Foreground='#A9ADB3'>
-      <Hyperlink x:Name='LogsLink'>Save logs for a bug report</Hyperlink><Run Text='     '/>
-      <Hyperlink x:Name='BugLink'>Report a bug</Hyperlink><Run Text='     '/>
-      <Hyperlink x:Name='SiteLink'>Website</Hyperlink><Run Text='     '/>
+      <Hyperlink x:Name='LogsLink'>Save local logs</Hyperlink><Run Text='     '/>
+      <Hyperlink x:Name='BugLink'>Troubleshooting</Hyperlink><Run Text='     '/>
+      <Hyperlink x:Name='SiteLink'>GitHub</Hyperlink><Run Text='     '/>
       <Hyperlink x:Name='FolderLink'>Game folder</Hyperlink><Run Text='     Fan-made, not affiliated with the developers.'/>
     </TextBlock>
   </Grid>

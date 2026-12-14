@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT.parents[1] / "tools" / "Check-Coop.ps1"
@@ -89,17 +90,24 @@ def fixture(name,engine):
         elif name=="partial_start":log.write_bytes(original[:-1]);args.extend(["-Slot","3"]);want=2
         else:
             watch=True
-            args.extend(["-Role","Host","-Slot","0" if name=="zero" else "3","-Seconds","1"])
+            args.extend(["-Role","Host","-Slot","0" if name=="zero" else "3","-Seconds","3"])
             want=0 if name in ("valid","large","zero","crlf") else 2
         manifest.write_bytes("".join(rows).encode())
         before=state(base)
         proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,cwd=base)
         out=b""
         if watch:
-            out=proc.stdout.readline()+proc.stdout.readline()
+            for _ in range(4):
+                line=proc.stdout.readline()
+                out+=line
+                if not line or "Хост, сохраните" in choose_text(line):
+                    break
             if "Хост, сохраните" not in choose_text(out):
                 out+=proc.communicate(timeout=15)[0]
                 raise AssertionError((name,"readiness marker missing",proc.returncode))
+            # The checker samples the .NET clock before printing this prompt.
+            # Leave a clock tick before Python timestamps the fake game event.
+            time.sleep(.05)
             if name=="rotated":
                 log.rename(base/"previous")
                 log.write_bytes(original)
