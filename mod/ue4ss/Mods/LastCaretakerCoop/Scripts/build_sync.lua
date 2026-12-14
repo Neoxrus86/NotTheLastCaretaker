@@ -248,7 +248,9 @@ function B:receive(line)
   end
   -- An earlier call to SpawnActor might have succeeded despite an exception.
   -- Never guess by spawning it again in this world.
-  if self.attempted[key] then return true end
+  -- The guest's original body may be unloaded, including before its first
+  -- acknowledgement. An echoed snapshot cannot authorize a second copy.
+  if self.attempted[key] or c.modOwn[key] then return true end
   local now=c.api.now()
   local pending=self.inbox[key]
   if pending then
@@ -260,7 +262,7 @@ function B:receive(line)
 end
 function B:process(key,offer,now)
   local c=self.c
-  if now>=offer.expires or c.modTomb[key] or c.modEndQ[key] or self.attempted[key] then
+  if now>=offer.expires or c.modTomb[key] or c.modEndQ[key] or self.attempted[key] or c.modOwn[key] then
     self.inbox[key]=nil
     return
   end

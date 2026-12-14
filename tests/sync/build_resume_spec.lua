@@ -155,6 +155,37 @@ local function test(label,f)
  local ok,why=pcall(f)
  if not ok then fails[#fails+1]=label.." "..tostring(why)end
 end
+for _,lost in ipairs({false,true}) do
+ test("streamed out guest build must not be recreated, lost ack="..tostring(lost),function()
+  local s=scene()
+  s.dropAck=lost
+  s.g:create()
+  s:go(6)
+  local g=s.g
+  assert(s.born==1 and g.c.modOwn[key] and not s.wrongSide)
+  assert((g.b.confirmed[key]==true)~=lost)
+  g.book:remove(key)
+  g.c:moverRemove(key)
+  g.c:modEnd(key,3)
+  assert(not g.c.modTomb[key] and not g.c.movers[key])
+  s:off()
+  s:on(false)
+  s:go(12)
+  assert(s.born==1 and not s.wrongSide and not g.c.movers[key],
+      "host snapshot recreated the unloaded original, created="..s.born)
+  assert(not g.b.inbox[key] and not g.c.modTomb[key])
+ end)
+end
+test("a fresh guest may still receive an earlier guest's build",function()
+ local s=scene()
+ local offer=table.concat({"u",key,asset,10,15,35,0,0,0,"","","-777"},"\t")
+ s.g:recv(offer)
+ s:go(2)
+ s.g:recv(offer)
+ s:go(2)
+ assert(s.born==1 and s.g.c.movers[key])
+end)
+
 for _,count in ipairs({0,2})do
  for _,case in ipairs({"steady","cut","brief","during","late-B","lost-u","lost-ack","repeat","delayed-description","first-B"})do
   test(case.."-"..count,function()
