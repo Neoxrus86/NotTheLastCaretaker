@@ -75,9 +75,11 @@ local function receipt(pending, transfer, slot, native)
     return os.rename(temp, path)
 end
 
-function M.complete(slot, gs, pendingFile, identify)
+function M.complete(slot, gs, pendingFile, identify, role)
     pendingFile = pendingFile or PENDING
     local raw = read(pendingFile)
+    if role == 'C' and not raw then return false, 'guest import record missing or unreadable' end
+    if role == 'H' and raw then return false, 'unresolved guest import on host' end
     if not raw then return true end
     local ticket
     local good, result = pcall(function()
@@ -149,11 +151,23 @@ function M.complete(slot, gs, pendingFile, identify)
         end
         -- Confirm the exact published file, not just the temporary native output.
         local published = gs:LoadGameFromSlot(slot, 0)
+        local function sameImage(file)
+            local ok, value = pcall(identify, file, slot)
+            return ok and value and value.slot == slot and native.slot == slot and value.save == native.save
+        end
         if not valid(published) or text(published:GetSlotName()) ~= slot then
-            os.remove(targetFile)
+            -- Another writer may have replaced the slot since publication.
+            -- Preserve the actual file before considering a rollback.
+            assert(os.rename(targetFile, temporaryFile), 'failed read-back, could not preserve published slot')
+            if native and not sameImage(temporaryFile) then
+                assert(os.rename(temporaryFile, targetFile), 'changed slot retained in ' .. temporaryFile)
+                error('failed read-back, changed slot preserved')
+            end
             if movedOld then assert(os.rename(rollback, targetFile), 'read-back failed; restore from ' .. rollback) end
+            if native then os.remove(temporaryFile) end
             error('published guest save failed read-back')
         end
+        if native then assert(sameImage(targetFile), 'published guest save changed during import') end
         -- A previous owned save also remains in the bridge's permanent backup directory.
         if movedOld then os.remove(rollback) end
         -- Bind a private guest profile to the received image, before the

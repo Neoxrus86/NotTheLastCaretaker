@@ -21,6 +21,14 @@ local function readRequest()
   return slot or "", t or 0
 end
 
+local function activeRole()
+  local f = io.open("coop_session.txt", "rb")
+  if not f then return end
+  local header = f:read(96) or ""
+  f:close()
+  return header:match("^%d+ ([HC]) 1\r?\n")
+end
+
 local function tick()
   if failed then return end -- leave the player in the menu; never load another world on error
   local gi = FindFirstOf("VoyageGameInstance")
@@ -52,8 +60,14 @@ local function tick()
   menuSince = menuSince or os.time()
   if os.time() - menuSince < 3 then return end -- let the menu finish opening
   os.remove(FILE)
+  local role = activeRole()
+  if not role then
+    failed = true
+    log("SAVE IMPORT FAILED; no active session, staying in the main menu")
+    return
+  end
   GS = GS or StaticFindObject("/Script/Engine.Default__GameplayStatics")
-  local imported, why, ticket = Import.complete(slot, GS, nil, Profile.incoming)
+  local imported, why, ticket = Import.complete(slot, GS, nil, Profile.incoming, role)
   if not imported then
     failed = true
     log("SAVE IMPORT FAILED; staying in the main menu: " .. tostring(why))
