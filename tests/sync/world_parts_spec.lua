@@ -1,7 +1,7 @@
 -- Offline tests with stub Unreal objects. No game required.
 local dir=(...) or debug.getinfo(1,"S").source:sub(2):match("^(.*)[/\\]") or "."
 local function module(name) return assert(loadfile(dir.."/"..name..".lua"))() end
-local Printer,Presence=module("fab_visual"),module("peer_presence")
+local Printer,Presence=module("fabricator_visual"),module("peer_presence")
 local originalFind,originalStatic=FindAllOf,StaticFindObject
 local makeId=0
 local function obj(name)

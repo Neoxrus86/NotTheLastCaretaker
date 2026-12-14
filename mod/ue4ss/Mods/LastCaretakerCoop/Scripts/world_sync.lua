@@ -139,7 +139,7 @@ local function boxKey(a)
   local n = path(a)
   if n:find("_UAID_", 1, true) then return n end
 end
-W.fab4 = require("fab_visual").new(log, function(l) W.send(l) end, boxKey)
+W.fab4 = require("fabricator_visual").new(log, function(l) W.send(l) end, boxKey)
 W.peer4 = require("peer_presence").new(log)
 W.night5 = require("night_contact")
 W.watch5 = require("night_watch").new(log)

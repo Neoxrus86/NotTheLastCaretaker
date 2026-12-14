@@ -35,6 +35,19 @@ def fingerprint(scripts):
     return sha("\n".join(entries).encode()).upper()
 
 
+def check_script_order(scripts):
+    """Check the lower-case ASCII names accepted by build, without changing their hash."""
+    names = sorted(scripts, key=str.lower)
+    # OrdinalIgnoreCase folds ASCII letters to upper case, before '_'.
+    # Windows PowerShell's Sort-Object Name places '_' between '.' and
+    # digits for these names. '/' represents that rank and is never a filename.
+    for runtime, order in (("Launcher", sorted(names, key=str.upper)),
+                           ("Windows PowerShell", sorted(names, key=lambda n: n.replace("_", "/")))):
+        for expected, actual in zip(names, order):
+            if expected != actual:
+                raise ValueError(f"{runtime} Lua order differs: {expected} and {actual}")
+
+
 def git(*args, data=None):
     return subprocess.run(["git", *args], cwd=ROOT, input=data, stdout=subprocess.PIPE,
                           check=True).stdout
@@ -97,6 +110,7 @@ def build(files, expect=None, trial=False):
         for module in REQUIRE.findall(scripts[name]):
             if module.decode() + ".lua" not in scripts:
                 raise ValueError("Missing local module required by " + name)
+    check_script_order(scripts)
     for path, blob in files.items():
         text = blob.decode("utf-8-sig")
         if (not text.strip() or "\0" in text or "\r" in text.replace("\r\n", "")

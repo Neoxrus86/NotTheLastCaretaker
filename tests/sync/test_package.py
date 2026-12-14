@@ -1,7 +1,10 @@
 """Offline checks for tools/package.py. Uses private temporary output only."""
 import hashlib
 import io
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +24,72 @@ class PackageTests(unittest.TestCase):
         files = {"z.lua": b"\xef\xbb\xbfreturn 1\r\n", "a.lua": b"return 2\n"}
         content = b"a.luareturn 2\n\nz.luareturn 1\n"
         self.assertEqual(pkg.fingerprint(files), hashlib.sha256(content).hexdigest().upper())
+
+    def test_cross_runtime_order(self):
+        for first, second, runtime in (("fab_visual", "fabricator_inputs", "Launcher"),
+                                       ("slot0", "slot_x", "Windows PowerShell")):
+            files = {pkg.SCRIPTS + name + ".lua": b"return true\n" for name in (first, second)}
+            with self.subTest(runtime=runtime), self.assertRaisesRegex(ValueError, runtime + " Lua order"):
+                pkg.build({**self.files, **files})
+        for name in ("Main.lua", "main.LUA", "m\u0430in.lua", "a-b.lua"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unexpected Lua filename"):
+                pkg.build({**self.files, pkg.SCRIPTS + name: b"return true\n"})
+        files = {pkg.SCRIPTS + k: b"return true\n" for k in ("fab_inputs.lua", "fab_visual.lua")}
+        pkg.build({**self.files, **files})
+
+    @unittest.skipUnless(os.name == "nt", "Launcher and bridge run on Windows PowerShell")
+    def test_windows_fingerprints(self):
+        # Run only the two hash functions. No launcher, Lua execution, sockets or game files.
+        launcher = (pkg.ROOT / "launcher/Launcher.cs").read_text("utf-8-sig")
+        bridge = self.files[pkg.BRIDGE].decode("utf-8-sig").replace("\r", "")
+        self.assertEqual(pkg.sha(self.files[pkg.BRIDGE]), pkg.BRIDGE_SHA)
+        start = launcher.index("        public static string ModFingerprint(string d)")
+        method = launcher[start:launcher.index("\n        }", start) + len("\n        }")]
+        function = re.search(r"^function Get-ModVersion \{.*?^\}", bridge, re.M | re.S).group()
+        names = [p.name for p in (pkg.ROOT / pkg.SCRIPTS).glob("*.lua")]
+        self.assertTrue(pkg.REQUIRED.issubset(names))
+        cases = {"current": names, "launcher": ["fab_visual.lua", "fabricator_inputs.lua"],
+                 "bridge": ["slot0.lua", "slot_x.lua"], "fixed": ["fab_visual.lua", "fab_inputs.lua"]}
+        command = """$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+public static class Fingerprint {
+""" + method + """
+}
+'@
+""" + function + """
+foreach ($case in Get-ChildItem -Directory) {
+    $Dir = $case.FullName
+    $l = [Fingerprint]::ModFingerprint($Dir)
+    $b = Get-ModVersion
+    Write-Output "$($case.Name) $l $b"
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hashes = {}
+            for label, filenames in cases.items():
+                folder = root / label / "ue4ss/Mods/LastCaretakerCoop/Scripts"
+                folder.mkdir(parents=True)
+                scripts = {}
+                for i, name in enumerate(filenames):
+                    data = (b"\xef\xbb\xbf" if i % 2 else b"") + f"-- \u03c0 {i}\r\nreturn true\n".encode()
+                    (folder / name).write_bytes(data)
+                    scripts[name] = data
+                hashes[label] = pkg.fingerprint(scripts)[:8]
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                    cwd=root, capture_output=True, timeout=30, check=True)
+        rows = {label: (launch, bridge) for label, launch, bridge in
+                (row.split() for row in result.stdout.decode("ascii").splitlines())}
+        self.assertEqual(set(rows), set(cases))
+        for label, (launch, bridge) in rows.items():
+            with self.subTest(label=label):
+                self.assertEqual(launch == hashes[label], label != "launcher")
+                self.assertEqual(bridge == hashes[label], label != "bridge")
 
     def test_staged_blobs_only(self):
         # A fixture index models uncommitted additions. No changes to the actual index.
