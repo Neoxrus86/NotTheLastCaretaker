@@ -151,6 +151,7 @@ local function none()
   NAME_NONE = NAME_NONE or FName("None")
   return NAME_NONE
 end
+W.shark6=require("shark_sync").new(none,log)
 local function label(a)
   local i = a.CurrentVisualizeItem
   if type(i) == "userdata" and i:IsValid() then return path(i) end
@@ -1811,25 +1812,38 @@ function ma.npcAlive(a)
     return a:IsAlive() and true or false
   end))
 end
-function ma.npcPose(a)
+function ma.npcPose(a,key)
   return (try(function()
     if not ok(a) or dying(a) or not ok(pawn) then return end
     local l = a:K2_GetActorLocation()
     local now=os.clock()
     local nearest=math.min(dist(l.X,l.Y,l.Z),W.peer4:interest(l,now))
     -- An NPC following a diver can be out of range of the host's boat.
-    if nearest>22000 then return end
+    if nearest>35000 then return end
+    local rot=a:K2_GetActorRotation()
+    local shark
+    if key and key:match("^%-?%d+:BP_NPC_Shark_C$") and enemies and core.connected then
+      shark=try(W.shark6.sample,W.shark6,a,key,world,enemies.motion,now,rot)
+    end
+    if not shark and nearest>22000 then return end
     local label=try(W.peer4.target,W.peer4,a,pawn,avatar(),world,now) or "-"
-    return {x=l.X,y=l.Y,z=l.Z,w=Rot.w(a:K2_GetActorRotation()),target=label,
-      gap=nearest<3500 and .09 or nearest<9000 and .2 or .8}
+    return {x=l.X,y=l.Y,z=l.Z,w=Rot.w(rot),target=label,shark=shark,
+      gap=nearest<3500 and .09 or shark and .18 or nearest<9000 and .2 or .8}
   end))
 end
-function ma.npcMove(a,x,y,z,yaw,tag)
+function ma.npcMove(a,x,y,z,yaw,tag,key,shark)
   try(function()
     if Net.role~="C" or not ok(a) or not ok(pawn) or dying(a) or not a:IsAlive()
         or not ok(world) or a:GetWorld():GetAddress()~=world:GetAddress() then return end
     local now=os.clock()
     local near=math.min(dist(x,y,z),W.peer4:interest({X=x,Y=y,Z=z},now))
+    if key and not shark then W.shark6:stop(key) end
+    if shark and enemies and core.connected and Net.connected then
+      if W.shark6:offer(a,key,shark,x,y,z,yaw,world,pawn,W.peer4,enemies.motion,now) then
+        if tag=="C" or tag=="H" then try(W.peer4.follow,W.peer4,a,pawn,avatar(),world,now,tag) end
+        return
+      end
+    end
     if not(near<=23000) then return end
     local l=a:K2_GetActorLocation()
     local d=math.sqrt((l.X-x)^2+(l.Y-y)^2+(l.Z-z)^2)
@@ -2442,6 +2456,7 @@ local function reset()
   for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
   try(W.fab4.reset, W.fab4)
   try(W.peer4.reset, W.peer4)
+  try(W.shark6.reset,W.shark6)
   try(W.watch5.reset,W.watch5)
   if core then log("world session closed") end
   core, since, byAddr, class, queue, scanned, scanned2, subsystem = nil, nil, {}, {}, {}, false, false, nil
@@ -2634,6 +2649,9 @@ end
 local lastFrame, slowFrames = 0, 0
 function W.frame()
   lastFrame = os.clock()
+  if next(W.shark6.active) then
+    try(W.shark6.frame,W.shark6,lastFrame,world,pawn,W.peer4,core and core.connected and Net.connected and Net.role=="C")
+  end
   if not core or not ok(pawn) then return end
   local now = os.clock()
   try(core.tickPlats, core, now, true)
@@ -2771,6 +2789,7 @@ function W.tick(p, w, onPeer, vehicle)
   Net.syncStart(core, now, function()
     try(W.fab4.reset, W.fab4)
     try(W.peer4.reset, W.peer4)
+    try(W.shark6.reset,W.shark6)
     try(W.watch5.reset,W.watch5)
     W.weatherReset()
     for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end

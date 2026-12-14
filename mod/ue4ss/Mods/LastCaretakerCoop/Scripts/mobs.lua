@@ -7,11 +7,13 @@
 --   W id=x,y,z;id=x,y,z...     positions of the monsters born on the sender
 --   X id                       monster died
 --   U npc x y z yaw [H|C|-]    NPC position and player target (host only)
+--      Optional for a saved shark: vx vy vz pitch roll heartbeat milliseconds
 --   Y npc                      NPC died
 --   n id class x y z yaw [H|C|-] monster without a fixed id, controlled by the host (born from a sack or a spawner)
 --   o id                       that monster left the host's world (unloaded, not dead)
 -- Monsters are never created through Lua (the game struct has hidden fields): the egg really bursts on both PCs
 -- and the monsters born there are paired one to one.
+local Shark = require('shark_sync')
 local M = {}
 M.__index = M
 local BIRTH_TIME, BIRTH_RADIUS, LOOT_TIME, LOOT_RADIUS = 6, 1500, 4, 900
@@ -302,16 +304,19 @@ function M:tickNpcs(now)
     elseif a == true then
       n.alive = true
       if self.host then
-        local p = self.api.npcPose(n.h)
+        local p = self.api.npcPose(n.h,key)
         if p then
           local l = n.sent
           local elapsed=l and now-n.sentT or 1e9
-          if not l or p.target~=l.target or elapsed>1.5 or elapsed>=(p.gap or .1) and
+          if not l or p.target~=l.target or elapsed>(p.shark and .34 or 1.5) or elapsed>=(p.gap or .1) and
               (math.abs(p.x-l.x)+math.abs(p.y-l.y)+math.abs(p.z-l.z)>8 or math.abs((p.w-l.w+180)%360-180)>12) then
             n.sent, n.sentT = p, now
             local xs, ys, zs, ws = string.format("%.0f", p.x), string.format("%.0f", p.y), string.format("%.0f", p.z), string.format("%.0f", p.w)
             if n.loose then
               if n.cls then self.api.send("n",key,n.cls,xs,ys,zs,ws,p.target or "-") end
+            elseif p.shark then
+              local v=p.shark
+              self.api.send("U",key,xs,ys,zs,ws,p.target or "-",v.x,v.y,v.z,v.p,v.r,v.seq,v.ms)
             else
               self.api.send("U",key,xs,ys,zs,ws,p.target or "-")
             end
@@ -391,9 +396,15 @@ function M:receive(f)
     local n = self.npcs[id]
     local x, y, z, w = num(f[3]), num(f[4]), num(f[5]), num(f[6])
     local tag=f[7] or "-"
-    if #f>7 or not(tag=="H" or tag=="C" or tag=="-") then return end
+    local shark
+    if #f>7 then
+      if self.host or not n or n.loose then return end
+      shark=Shark.decode(f)
+      if not shark then return end
+    end
+    if not(tag=="H" or tag=="C" or tag=="-") then return end
     if n and n.alive and not n.loose and not self.host and x and y and z and w and math.abs(w)<=720 then
-      self.api.npcMove(n.h,x,y,z,w,tag)
+      self.api.npcMove(n.h,x,y,z,w,tag,id,shark)
     end
   elseif t == "Y" then
     local n = self.npcs[id]
