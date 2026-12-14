@@ -109,7 +109,7 @@ local function accept(self,x,now,w,p,seconds,send)
  local host=x.value+x.rtt*.5+(now-x.t)
  local err=host-seconds
  local prev=self.last
- self.last={value=x.value,own=seconds,at=now}
+ self.last={value=x.value,own=seconds,at=now,seq=x.seq}
  -- Acknowledge every measured probe so the host can also maintain a fresh
  -- estimate. Diagnostic output remains rate-limited as before.
  send(table.concat({"h","waterA",x.seq,fmt(seconds),fmt(host),fmt(x.rtt)},"\t"))
@@ -119,7 +119,7 @@ local function accept(self,x,now,w,p,seconds,send)
  end
  if seconds<3 or self.skip then return end
  if not self.locked and (self.adjusted==self.wid or now-self.start>35 or seconds>95) then return end
- if not prev or x.value<=prev.value or seconds<=prev.own or now-prev.at>2.5 or now-prev.at<.2
+ if not prev or x.seq~=prev.seq+1 or x.value<=prev.value or seconds<=prev.own or now-prev.at>2.5 or now-prev.at<.2
      or math.abs(x.value-prev.value-(now-prev.at))>.18 or math.abs(seconds-prev.own-(now-prev.at))>.18 then
   self.history={}
   return
@@ -133,16 +133,22 @@ local function accept(self,x,now,w,p,seconds,send)
  local shift=sorted[3]
  if sorted[5]-sorted[1]>.12 or math.abs(shift-err)>.075 then return end
  if self.locked then
-  if shift<.040 or shift>.85 or now<self.throttle or x.rtt>.25 then return end
+  -- A slow host frame can erase the deficit seen in the previous probes.
+  -- The newest measurement must still support this forward-only step.
+  if shift<.040 or shift>.85 or now<self.throttle or x.rtt>.25 or err<=.025 then return end
   while self.trims[1] and now-self.trims[1]>=60 do table.remove(self.trims,1) end
   if #self.trims>=8 then return end
-  shift=math.min(shift-.013,.045)
+  shift=math.min(shift-.013,err-.010,.045)
  elseif math.abs(shift)<.075 then
   self.adjusted,self.locked,self.history=self.wid,true,{}
   self.verified=self.wid
   return
  elseif shift<0 or shift>MAX_FORWARD then
   if not self.skip then self.log(("water5 kept local clock, difference=%.3f"):format(shift));self.skip=true end
+  return
+ elseif x.value<=seconds then
+  -- For the one large alignment, the raw host sample must already lead.
+  -- A slow outbound path alone can make half the RTT look like a deficit.
   return
  end
  if not valid(p) or addr(p:GetWorld())~=self.wid or p:IsActorBeingDestroyed() or not p:IsAlive() then return end
@@ -160,11 +166,17 @@ local function accept(self,x,now,w,p,seconds,send)
  self.verified,self.skip=nil,true
  lib:SetWorldTimeSeconds(w,t0+shift)
  local after=lib:GetWorldTimeSeconds(w)
- if not time(after) or math.abs(after-(t0+shift))>.035 then
+ if not time(after) or after<=t0 or math.abs(after-(t0+shift))>math.min(.035,shift*.25) then
   self.skip=true
   self.log("water5 guest level change not verified, further corrections disabled")
  else
   self.verified,self.skip=self.wid,nil
+  -- For a large verified step the last two measurements can be
+  -- translated to the verified level. Never reuse them past the next trim.
+  if trim and sorted[1]>=.130 then
+   local delta=after-t0
+   self.history={t[4]-delta,t[5]-delta}
+  end
   if not trim or now>=self.reportAt then
    self.reportAt=now+18
    self.log(("water5 guest %s delta=%.3fs before=%.3f after=%.3f"):format(trim and "drift" or "aligned once",shift,t0,after))

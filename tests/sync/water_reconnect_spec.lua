@@ -221,3 +221,90 @@ for _,mode in ipairs({"burst","aged","fresh"})do
  os.clock=originalClock
 end
 print("PASS persistent day clock scheduling, bounded forward trim, no stale rewind or paused changes")
+
+-- A normal acquisition first, then a
+-- transport reset in the same world. All reads come from the existing doubles.
+do
+ local function restored()
+  inject=false
+  local x=Wave.new(nop)
+  run(x,0,9,8,0)
+  assert(x.verified==wid and #steps==0)
+  x:reset()
+  local t,applied=12,0
+  local function reply(offset)
+   t=t+.90
+   sec=120+t+applied
+   local seq=assert(ask(x,t))
+   if offset==nil then return end
+   local host=120+t+.060+offset
+   sec=sec+.120
+   local before=sec
+   assert(x:receive({"waterR",seq,("%.5f"):format(host)},"C",t+.120))
+   x:tick(t+.120,w,p,"C",true,nop)
+   assert(sec>=before and sec<=before+.045001)
+   applied=applied+sec-before
+  end
+  return x,reply
+ end
+ -- Four consistent samples can become obsolete when the host loses 69 ms.
+ for _,offset in ipairs({-.020,.012,.024,.030}) do
+  local x,reply=restored()
+  for i=1,5 do reply(.049) end
+  reply(offset)
+  if offset>.025 then
+   assert(#steps==1 and steps[1]<=offset-.00999,"latest deficit caps a trim")
+  else assert(#steps==0,"latest probe contradicts an irreversible adjustment") end
+ end
+ -- A refused small write used to fit inside the absolute readback tolerance.
+ do
+  local x,reply=restored()
+  inject=true
+  for i=1,16 do reply(.042) end
+  inject=false
+  assert(#steps==1 and x.skip and not x.verified,"refused small trim must disarm")
+  x:reset()
+  run(x,31,10,151,.25)
+  assert(#steps==0,"same-world reconnect must not rearm a failed write")
+ end
+ -- Two translated measurements require three fresh replies and the full
+ -- cooldown. A missed probe or session reset drops the translated history.
+ for _,why in ipairs({"steady","drop","reset","ordinary"}) do
+  local x,reply=restored()
+  local offset=why=="ordinary" and .120 or .29
+  for i=1,6 do reply(offset) end
+  assert(#steps==1)
+  if why=="drop" then reply(nil) elseif why=="reset" then x:reset() end
+  for i=1,2 do reply(offset) end
+  assert(#steps==1)
+  reply(offset)
+  if why=="steady" then assert(#steps==2,"slow recovery")
+  else
+   assert(#steps==1,"insufficient fresh samples after "..why)
+   for i=1,3 do reply(offset) end
+   assert(#steps==2)
+  end
+ end
+ for _,offset in ipairs({-.170,-.390}) do
+  local _,reply=restored()
+  for i=1,30 do reply(offset) end
+  assert(#steps==0,"guest lead must never trigger a level write")
+ end
+ -- No answers for the first 15 seconds. Then 580 ms outbound and 20 ms
+ -- inbound make a real guest lead of 170 ms look like a deficit of 110 ms.
+ do
+  local x=Wave.new(nop)
+  sec,steps=7,{}
+  ask(x,0)
+  for i=1,12 do
+   local t=15+i*.90
+   sec=7+t
+   local seq=assert(ask(x,t))
+   sec=sec+.60
+   x:receive({"waterR",seq,("%.5f"):format(7+t+.58-.17)},"C",t+.60)
+   x:tick(t+.60,w,p,"C",true,nop)
+  end
+  assert(#steps==0 and not x.verified,"ambiguous late join must not jump")
+ end
+end
+print("PASS probe reversal, refused small trim, lost reply, reconnect, recovery rate and guest lead")
