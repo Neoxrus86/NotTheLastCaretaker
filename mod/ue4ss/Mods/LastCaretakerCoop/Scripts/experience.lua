@@ -56,6 +56,28 @@ local function localDelta(a,b,i,n,count,parent)
   if n>cap then D.add("xp","local_regular",math.floor(n-cap)) end
   if cap>0 then D.add("xp","local_cap",math.floor(cap)) end
 end
+-- Only call after changes() reconciled two existing reads. A long gap
+-- cannot stand in for quiet time, nor can a queued grant awaiting checks.
+-- Retain six integers and a timestamp, not either progress table.
+local function balance(self,a,b,now)
+  if not D.balance then return end
+  local c=self.balance
+  if not recent(now,self.balanceAt,.8) then
+    if c then c.quiet=now end
+    return
+  end
+  if not c then
+    c={a.level,a.xp,a.bank,level=a.level,xp=a.xp,bank=a.bank,quiet=now}
+    self.balance=c
+    D.balance(c[1],c[2],c[3])
+  end
+  if a.level~=b.level or a.xp~=b.xp or a.bank~=b.bank or self.pair and #self.pair.inbox>0 then
+    c.quiet=now
+  elseif now-c.quiet>=.6 and (c.level~=b.level or c.xp~=b.xp or c.bank~=b.bank) then
+    c.level,c.xp,c.bank=b.level,b.xp,b.bank
+    D.balance(c[1],c[2],c[3],c.level,c.xp,c.bank)
+  end
+end
 local stops={
   ["unsupported game API"]=1,["player changed"]=2,["history unavailable"]=3,
   ["lost progress baseline"]=4,["inconsistent local progress"]=5,
@@ -244,6 +266,7 @@ function X:link(role,me)
     self.pair,self.before,self.prior,self.count=nil,nil,{},0
   end
   self.marks,self.next,self.active={},0,nil
+  self.balance,self.balanceAt=nil,nil
   self.me,self.world,self.role=me,owner(me),role
   self.handPawn,self.handLast,self.handEnd=nil,nil,nil
   self.handKey=self.world and key("o","x7/hands/"..self.world)
@@ -724,8 +747,10 @@ local function boundary(self,p,marks,old,state,now)
   level(old,state,2,0,delta)
   if not delta then
     if prior then return stop(self,"inconsistent reconnect progress") end
+    self.balance=nil
     return true
   end
+  balance(self,old,state,now)
   local gap=prior and (not peer or owner(peer)==p.owner) and p.gap or self.waiting
   for i,n in pairs(delta) do
     if types[i] then
@@ -784,6 +809,7 @@ local function observe(self,now,ps)
   local delta=safe(changes,self,old,state)
   level(old,state,1,0,delta)
   if not delta then return stop(self,"inconsistent local progress") end
+  balance(self,old,state,now)
   for i=0,8 do
     local n=delta[i]
     if n and types[i] then
@@ -1212,9 +1238,10 @@ function X:tick(now,pc,world,hands)
     if not self.game then return stop(self,"unsupported game API") end
   end
   local ps=safe(player,self,pc,world)
-  if not ps then D.add("xp","no_player");self.active,self.primed=nil,nil;return end
+  if not ps then D.add("xp","no_player");self.active,self.primed,self.balanceAt=nil,nil,nil;return end
   self.ready=now
   if not observe(self,now,ps) then return end
+  self.balanceAt=now
   if now>=self.nextAsk then
     self.probe=self.probe+1
     self.response=nil

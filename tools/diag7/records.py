@@ -1,8 +1,11 @@
 """Bounded, read-only parser for v1 of the local UE4SS diagnostic channel."""
 from __future__ import annotations
 
+from array import array
+from bisect import bisect_left
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 import re
 
 # Values are emitted by coop_diag.lua. Reject other text instead of showing
@@ -86,6 +89,32 @@ def metric_field(token):
     return key, Metric(n, total, lo, hi)
 
 
+PERF_SPLITS = {
+    "frame": "fr_span_us fr_cb_us fr_timer_us fr_out_us",
+    "timer": "tm_span_us tm_cb_us tm_wait_us",
+    "parts": "full_us extra_us setup_us reg_us rx_us actors_us swarm_us tail_us",
+}
+
+
+def perf_partition(metrics, kind):
+    """A complete partition, no evidence, or a damaged group (False)."""
+    names = PERF_SPLITS[kind].split()
+    values = [metrics.get(("perf", name)) for name in names]
+    if not any(values):
+        return
+    if not all(m and m.count and m.low is not None and 0 <= m.low <= m.high <= 10_000_000
+               and m.low*m.count <= m.total <= m.high*m.count for m in values):
+        return False
+    total, *parts = values
+    lo, hi = sum(m.low for m in parts), sum(m.high for m in parts)
+    if ((kind != "parts" and not total.low) or sum(m.total for m in parts) != total.total
+            or lo > total.low or hi < total.high
+            or any(m.count != total.count or lo-m.low+m.high > total.high
+                   or hi-m.high+m.low < total.low for m in parts)):
+        return False
+    return values
+
+
 def parse_body(e, body):
     if body == "open start" or body == "open resume":
         return "open", body[5:]
@@ -138,6 +167,11 @@ class Session:
     pending_span: int | None = None
     clock_breaks: list[int] = field(default_factory=list, repr=False)
     suspect: set[int] = field(default_factory=set, repr=False)
+    # Scan-only index. At MAX_RECORDS, 180,000 * (8+32) bytes before allocation slack.
+    _ordinals: array = field(default_factory=lambda: array("Q"), repr=False)
+    _hashes: bytearray = field(default_factory=bytearray, repr=False)
+    last_window: int = 0
+    perf_partial: set[str] = field(default_factory=set, repr=False)
     _day: str | None = field(default=None, repr=False)
     _clock: str | None = field(default=None, repr=False)
 
@@ -157,8 +191,66 @@ class Session:
         self.pending_limits.clear()
         self.pending_span, self.pending_events = None, 0
 
-    def observe(self, link, n, t, clock, b, size, date=None):
+    def check_timings(self):
+        # Reject individual damaged partitions before combining windows. Two
+        # complementary half-windows can otherwise look like one valid split.
+        data = self.pending_metrics
+        for kind, names in PERF_SPLITS.items():
+            samples = perf_partition(data, kind)
+            if samples is False:
+                self.perf_partial.add(kind)
+                for name in names.split():
+                    data.pop(("perf", name), None)
+                if kind == "frame":
+                    data.pop(("perf", "fr_late"), None)
+            elif kind == "parts" and samples:
+                loops = data.get(("perf", "play_loop_us"))
+                full = samples[0]
+                if (not loops or loops.low is None or loops.count < full.count
+                        or loops.total + full.count < full.total or loops.high + 1 < full.high
+                        or loops.low > full.low + 1 or loops.low < 0
+                        or loops.count == full.count and (loops.total > full.total + full.count
+                            or loops.low + 1 < full.low or loops.high > full.high + 1)):
+                    self.perf_partial.add("coverage")
+            elif kind == "frame":
+                late = data.get(("perf", "fr_late"))
+                if (late and (not samples or late.low is not None or not 1 <= late.total <= samples[0].count
+                              or samples[0].high < 80000
+                              or (late.total == samples[0].count) != (samples[0].low >= 80000))
+                        or samples and samples[0].high >= 80000 and not late):
+                    self.perf_partial.add("late")
+                    data.pop(("perf", "fr_late"), None)
+        # These existing clocks are sampled together only on accepted pairs.
+        # Keep their original range checks and display in weather._clocks.
+        for group in (("span_us", "level_loss_us", "water_loss_us"), ("sim_span_us", "sim_loss_us")):
+            samples = [data.get(("water", key)) for key in group]
+            if any(samples) and (not all(m and m.low is not None for m in samples)
+                                 or len({m.count for m in samples}) != 1):
+                self.perf_partial.add("water")
+                for key in group:
+                    data.pop(("water", key), None)
+
+    def observe(self, link, n, t, clock, b, size, date=None, digest=None):
         if n <= self.last:
+            # Never scan the whole run for one collision. Include the original
+            # date and sub-millisecond digits in exact replay checks.
+            index = bisect_left(self._ordinals, n)
+            recorded = index < len(self._ordinals) and self._ordinals[index] == n
+            if recorded and self._hashes[32*index:32*index+32] == digest:
+                self.flag("replay", n)
+                return
+            i = bisect_left(self.events, n, key=lambda e: e.n)
+            prev = self.events[i] if i < len(self.events) and self.events[i].n == n else None
+            if prev is not None:
+                self.events[i] = replace(prev, op="", args=())
+            elif recorded and n <= self.last_window and self.metrics:
+                # A late collision with a non-event may contradict a merged
+                # statistic or its closing window. Earlier sums cannot be split.
+                self.metrics.clear()
+                self.flag("withdrawn", n)
+            if ((prev is not None and (prev.domain, prev.op) == ("session", "version"))
+                    or b.startswith("event session version ")):
+                self.flag("version", n)
             self.flag("order", n)
             self.unreliable = True
             return
@@ -182,6 +274,10 @@ class Session:
         self.sizes += size
         self.records += 1
         self.last, self.time = n, t
+        if digest is not None:
+            check(len(self._ordinals) < MAX_RECORDS and len(digest) == 32)
+            self._ordinals.append(n)
+            self._hashes.extend(digest)
         kind, data = parse_body((self.role, self.run, link, n, t), b)
         if kind == "open":
             self.segments += 1
@@ -231,6 +327,8 @@ class Session:
                 # Metrics in a torn block must never leak into the next block.
                 self.pending_metrics.clear()
                 self.flag("incomplete", n)
+            if any(domain in ("perf", "water") for domain, _ in self.pending_metrics):
+                self.check_timings()
             check(len(self.metrics.keys() | self.pending_metrics.keys()) <= MAX_METRICS)
             for key, v in self.pending_metrics.items():
                 existing = self.metrics.get(key)
@@ -238,6 +336,7 @@ class Session:
             for key, v in self.pending_metrics.items():
                 self.metrics.setdefault(key, Metric()).merge(v)
             self.windows += 1
+            self.last_window = n
             self.final = reason in {"change", "stop"}
             self.link_pending = reason == "link"
             self.flag("clock", n, int(reason == "clock"))
@@ -276,7 +375,7 @@ class Journal:
                 previous.flag("switch", previous.last)
         self.current = run
         try:
-            s.observe(int(link), int(n), int(t), clock, body, size, date)
+            s.observe(int(link), int(n), int(t), clock, body, size, date, sha256(line.encode()).digest())
         except Invalid:
             s.flag("malformed", int(n))
             s.reset(damaged=True)
@@ -287,6 +386,8 @@ class Journal:
     def finish(self):
         for s in self.runs.values():
             s._day = s._clock = None
+            s._ordinals = array("Q")
+            s._hashes.clear()
             if s.pending_metrics or s.pending_limits or s.link_pending:
                 s.flag("incomplete", s.last)
             if s.records == 0:

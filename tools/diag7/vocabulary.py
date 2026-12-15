@@ -28,7 +28,7 @@ OPERATIONS = {
     "cable": frozenset("finish length length_fail pair".split()),
     "cargo": frozenset("""
         buffer claim deck delete early endplay grant grip intake interrupted map mapped motion
-        notice priority rekey release resample support weld_gap
+        notice parent_gap priority rekey release resample support weld_gap
     """.split()),
     "chest": frozenset("""
         blocked c_change e_begin e_done e_host e_recheck e_reply early_cancel early_wait
@@ -39,7 +39,7 @@ OPERATIONS = {
         claim damage focus lamp life offset_case offset_end offset_gate offset_run offset_sum
         offset_view scope
     """.split()),
-    "perf": frozenset("fault slow".split()),
+    "perf": frozenset("fault slow frame timer parts".split()),
     "phone": frozenset("""
         api_fail audio_seen baseline callback counter_mismatch day_ack day_attempt day_audit
         day_cancel day_denied day_entry day_input day_not_local day_paired day_result
@@ -62,7 +62,7 @@ OPERATIONS = {
     "session": frozenset("claim ended transition version".split()),
     "water": frozenset("deny gap loss step wx_ack wx_native wx_target".split()),
     "xp": frozenset("""
-        ambiguous applied attempt boundary covered defer delta halt hand_fx incoming interrupted level
+        ambiguous applied attempt balance boundary covered defer delta halt hand_fx incoming interrupted level
         no_receipt not_offered offer paired receipt skip uncertain
     """.split()),
 }

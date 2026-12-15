@@ -272,6 +272,8 @@ LoopInGameThreadWithDelay(40, function()
         local started=os.clock()
         D.pump()
         local inPlay=D.playing()
+        local span=inPlay and D.beginLoop(started)
+        local beforeTick,afterTick
         local gap=lastLoopAt and started>=lastLoopAt and math.floor((started-lastLoopAt)*1000+.5)
         if gap then
             D.sample("perf","gap_ms",gap)
@@ -309,9 +311,10 @@ LoopInGameThreadWithDelay(40, function()
             if not vehicle then lastChar = myPawn end
             State("active")
             W.controller = PC
-            local beforeTick=os.clock()
+            beforeTick=os.clock()
             W.tick(myPawn, World, onPeer, vehicle)
-            D.sample("perf","world_us",math.floor((os.clock()-beforeTick)*1000000+.5))
+            afterTick=os.clock()
+            D.sample("perf","world_us",math.floor((afterTick-beforeTick)*1000000+.5))
 
             local loc = myPawn:K2_GetActorLocation()
             local ctrlRot = PC:GetControlRotation()
@@ -426,7 +429,8 @@ LoopInGameThreadWithDelay(40, function()
                 RenderAvatar(now)
             end
         end)
-        local cost=math.floor((os.clock()-started)*1000000+.5)
+        local finished=os.clock()
+        local cost=math.floor((finished-started)*1000000+.5)
         D.sample("perf","loop_us",cost)
         if inPlay and D.playing() then
             D.sample("perf","play_loop_us",cost)
@@ -435,6 +439,7 @@ LoopInGameThreadWithDelay(40, function()
             end
         end
         wasPlaying=inPlay and D.playing()
+        if span then D.endLoop(span,finished,good,beforeTick,afterTick) end
         if not good then D.add("perf","loop_error");D.fault(1,fail) end
         if not good and fail ~= lastFail then
             lastFail = fail
@@ -466,6 +471,7 @@ W.start()
 LoopInGameThreadAfterFrames(1, function()
     if primeFrame then primeFrame("frame"); primeFrame=nil end
     local now=os.clock()
+    local span=D.beginFrame(now)
     local good,fail=pcall(RenderAvatar,now)
     if not good then D.add("avatar","frame_error");D.fault(4,fail) end
     if good then lastFrame=now
@@ -475,5 +481,6 @@ LoopInGameThreadAfterFrames(1, function()
         print("[Coop] avatar frame error: "..tostring(fail).."\n")
     end
     W.frame()
+    if span then D.endFrame(span,good) end
     return false
 end)

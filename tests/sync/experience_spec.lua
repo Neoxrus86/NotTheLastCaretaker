@@ -876,6 +876,78 @@ local function handJobs(h,g,both)
   h.hands=nil
   play(h,g,.15)
 end
+-- Track requests for local observations independently of the logger's
+-- once-per-window queue. No other side can provide a baseline or a tail.
+do
+  local d=require("coop_diag")
+  local function watch(s)
+    local run=s.tick
+    s.rows={}
+    s.tick=function(self)
+      local keep=d.balance
+      d.balance=function(...)self.rows[#self.rows+1]=table.concat({...},",")end
+      run(self)
+      d.balance=keep
+    end
+    return s
+  end
+  local function expect(s,expected)
+    local actual=table.concat(s.rows,"/")
+    assert(actual==expected,actual.." vs "..expected)
+  end
+  local initial,done="8,95,0","8,95,0/8,95,0,8,99,0"
+  local h,g=pair(watch(side("H")),watch(side("C")))
+  handJobs(h,g,true)
+  h:gain(1,2,"own-pawn","double");g:gain(1,2,"own-pawn","double")
+  play(h,g,4)
+  expect(h,initial);expect(g,initial) -- the two incoming grants are still waiting
+  play(h,g,12)
+  expect(h,done);expect(g,done);check(h,g,99,99,1,1)
+  h:connect();g:connect()
+  h:gain(9,7,nil,"hidden")
+  play(h,g,2)
+  expect(h,done.."/8,106,0");expect(g,done.."/8,99,0")
+  h,g=pair(watch(side("H",8,1249)),watch(side("C",49,15999)))
+  h:gain(1,2,nil,"hidden")
+  play(h,g,10)
+  expect(h,"8,1249,0/8,1249,0,9,1,0")
+  expect(g,"49,15999,0/49,15999,0,50,0,1")
+  g.d.LevelCapExp=0
+  play(h,g,2)
+  expect(g,"49,15999,0/49,15999,0,50,0,1/49,15999,0,50,0,0")
+  assert(not g:find("E"))
+  h,g=pair(watch(side("H")),side("C"))
+  h:gain(9,2,nil,"hidden");play(h,g,.25)
+  now=now+3;play(h,g,.2);expect(h,initial)
+  h.pc.PlayerState=nil;play(h,g,.5);h.pc.PlayerState=h.ps
+  play(h,g,.25);expect(h,initial)
+  play(h,g,2);expect(h,initial.."/8,95,0,8,97,0");assert(not h:find("E"))
+  local restart=watch(side("H"))
+  restart:tick();expect(restart,"")
+  restart.d.ExpHistory.refuse=true;now=now+.2;restart:tick()
+  expect(restart,"");assert(restart.x.stopped)
+  for _,bad in ipairs({"refuse","unchanged","false","throw","lost"})do
+    h,g=pair(watch(side("H")),side("C"))
+    h.mode=bad;g:gain(3,5);play(h,g,10)
+    expect(h,initial);assert(h.x.stopped and #h.writes==1)
+  end
+  for _,bad in ipairs({"history","level","points","bank","actor"})do
+    h,g=pair(watch(side("H")),side("C"))
+    if bad=="history" then h.d.exp=h.d.exp+1
+    elseif bad=="level" then h.d.Level=51
+    elseif bad=="points" then h.d.exp=2^31
+    elseif bad=="bank" then h.d.LevelCapExp=-1
+    else h.ps.id=h.ps.id+100000 end
+    play(h,g,2);expect(h,initial);assert(h.x.stopped)
+  end
+  local saved=d.balance
+  d.balance=nil
+  h,g=pair(side("H"),side("C"))
+  g:gain(1,2,nil,"hidden");play(h,g,10)
+  check(h,g,97,97,1,0)
+  d.balance=saved
+end
+print("PASS x7 local snapshots, quiet interval, cap, reconnect, stall, invalid history and uncertain grants")
 do
   local h,g=pair(side("H",8,95),side("C",8,95))
   local d=require("coop_diag")

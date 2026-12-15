@@ -8,6 +8,7 @@ local env=setmetatable({
         D.add("cargo","nested")
         D.pump()
         D.event("session","nested")
+        D.balance(1,2,3)
         D.finish()
     end,
     os={clock=function()return t end},
@@ -115,6 +116,79 @@ assert(has("event perf fault 1 0 0"))
 D.mark(true)
 D.finish()
 assert(not D.playing())
+do
+    local function snapshots()
+        local out={}
+        for _,v in ipairs(trace)do
+            if v:find(" event xp balance ",1,true)then out[#out+1]=v end
+        end
+        return out
+    end
+    D.balance(1,2,3) -- inactive
+    t=100
+    D.bind("C",run,1)
+    D.balance(8,95,0)
+    D.event("xp","paired",2,1,3,0)
+    D.balance(8,95,0,8,97,0)
+    D.event("xp","applied",3,1,2,0)
+    D.balance(8,95,0,8,99,0)
+    D.event("xp","receipt",4,1,2,1)
+    D.event("session","transition",3,4)
+    D.add("xp","hint")
+    assert(#snapshots()==0)
+    t=130;D.pump()
+    assert(#snapshots()==1 and snapshots()[1]:find("link=1 n=6 t=30000 event xp balance 3 8 95 0 8 99 0",1,true))
+    assert(trace[#trace-1]:find("stats xp span=30000 hint=1",1,true))
+    assert(trace[#trace]:find("events=5 skipped=0 invalid=0 failed=0",1,true))
+    t=160;D.pump();assert(#snapshots()==1)
+    D.balance(50,0,2147483647)
+    D.balance(0,0,0);D.balance(1001,0,0);D.balance(1,-1,0);D.balance(1,1,nil)
+    D.balance(1,bomb,0);D.balance(1,.5,0);D.balance(1,0,2147483648);D.balance(1,0)
+    D.balance(8,1,0,7,2,0);D.balance(8,20,0,8,19,0)
+    D.bind("C",run,2)
+    assert(#snapshots()==2 and snapshots()[2]:find("link=1 n=10 t=60000 event xp balance 9 50 0 2147483647",1,true))
+    assert(trace[#trace-1]:find("events=1 skipped=0 invalid=10 failed=0",1,true))
+    D.finish();assert(#snapshots()==2)
+    D.bind("H",run,1)
+    D.balance(9,0,0)
+    for i=1,63 do D.event("xp","incoming",i) end
+    D.event("xp","receipt",99,1,2,1)
+    D.event("session","ended")
+    D.finish()
+    assert(has("event xp receipt 99 1 2 1") and has("event session ended"))
+    assert(#snapshots()==2 and not has("limit xp skipped="))
+    assert(trace[#trace]:find("events=65 skipped=0 invalid=0 failed=0",1,true))
+    D.bind("H",run,1)
+    D.balance(8,95,0)
+    for i=1,120 do D.event("chest","hold",i);D.event("cargo","hold",i) end
+    for i=1,79 do D.event("build","hold",i) end
+    D.event("xp","receipt",100,1,2,1)
+    D.event("session","transition",3,5)
+    D.event("save","h_send",101,1)
+    D.finish()
+    assert(has("event xp receipt 100 1 2 1") and has("event session transition 3 5") and has("event save h_send 101 1"))
+    assert(#snapshots()==2 and trace[#trace]:find("events=322 skipped=0 invalid=0 failed=0",1,true))
+    D.bind("C",run,1);D.balance(8,95,0);D.finish()
+    assert(#snapshots()==3 and snapshots()[3]:find("link=1 n=2 t=0 event xp balance 1 8 95 0",1,true))
+    D.bind("C",run,1);D.balance(8,99,0);D.bind("C",("cd"):rep(16),1)
+    assert(#snapshots()==4 and snapshots()[4]:find("event xp balance 1 8 99 0",1,true))
+    D.finish();assert(#snapshots()==4)
+    D.bind("H",run,1)
+    D.balance(8,95,0,8,99,0)
+    for i=1,64 do D.event("xp","incoming",i) end
+    t=t+30;D.pump()
+    assert(#snapshots()==4 and trace[#trace]:find("events=64 skipped=0 invalid=0 failed=0",1,true))
+    D.event("xp","receipt",102,1,2,1)
+    D.finish()
+    assert(#snapshots()==5 and snapshots()[5]:find("event xp balance 1 8 95 0 8 99 0",1,true))
+    assert(trace[#trace]:find("events=2 skipped=0 invalid=0 failed=0",1,true))
+    D.bind("H",run,1)
+    D.balance(8,110,0)
+    for i=1,64 do D.event("xp","incoming",i) end
+    D.bind("H",run,2)
+    D.finish()
+    assert(#snapshots()==5 and not has("limit xp skipped="))
+end
 for _,line in ipairs(trace) do
     assert(#line<512 and line:match("^%[Coop%] diag7 v=1 [^\r\n]+\n$"))
     assert(not line:find(run,1,true) and not line:find("secret",1,true))

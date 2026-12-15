@@ -16,6 +16,7 @@ _SCHEMA = {
         "priority": (_I, _I, _Z, _Z, (1, 5)), "interrupted": (_I, _I, _Z),
         "support": (*_K, (3, 6), _S, (0, 8)), "deck": (*_K, (1, 4), (1, 18), (0, 32)),
         "weld_gap": (_I, _I, _Z, (1, 3), (2, 18), (0, 3600), (0, 1800), (-950, 950)),
+        "parent_gap": (_I, _I, (0, 0), (1, 3), (0, 3600), (0, 900)),
         "delete": (_I, _I, _Z, (1, 11), _Z), "intake": (*_K, _S),
         "notice": (_Z, _Z, _Z, (1, 59), (0, 11), (0, 2), _Z, (-1, 9999)),
         "map": (_I, _Z, (1, 5), _Z, (-1, 9999), _B),
@@ -78,6 +79,11 @@ def _records(events):
                 flags, _, gap, turn, height = a[3:]
                 if (abs(height) > gap or (gap < 9 if flags & 1 else gap > 9)
                         or (turn < 10 if flags & 2 else turn > 10)):
+                    continue
+            if e.op == "parent_gap":
+                phase, gap, span = a[3:]
+                if (e.role != "C" or (gap < 80 if phase == 1 else gap > 9)
+                        or (span != 0 if phase == 3 else span < 240)):
                     continue
             key = e.run, e.role, e.n
             prior = rows.setdefault(key, e)
@@ -224,7 +230,7 @@ def _gap_label(a):
             f"({a[5] / 10:.1f} см, {a[6] / 10:.1f}°, по высоте {a[7] / 10:+.1f} см, замер {a[4]})")
 
 
-def summarize(events) -> list[str]:
+def summarize(events, switched=False) -> list[str]:
     """Report observed stages only. Never subtract clocks or compare links across peers."""
     counts, examples, out = Counter(), {}, []
     turns, receipts, feeds = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -237,6 +243,7 @@ def summarize(events) -> list[str]:
 
     events = tuple(events)
     rows = tuple(_records(events))
+    split = switched or _reconnected(events)
     measured = {(e.run, e.role, e.link, e.n + 1, e.args[:2]): e.args[2]
                 for e in rows if e.op == "weld_gap"}
     for e in rows:
@@ -279,6 +286,8 @@ def summarize(events) -> list[str]:
             seen.add((local, op, a[:3]))
         elif op == "weld_gap":
             counts["gaps"] += 1
+        elif op == "parent_gap":
+            counts[f"parent{a[3]}"] += 1
         elif op == "notice":
             code = a[3]
             if code in (1, 2, 7, 8, 17, 18, 21, 27, 33, 34, 35, 36):
@@ -344,7 +353,7 @@ def summarize(events) -> list[str]:
         if not any(r.op == "motion" and r.args[4] == 2 for r in group):
             continue
         counts["release"] += 1
-        pair = _claims(group)
+        pair = None if split else _claims(group)
         if pair and len(pair) == 2:
             counts["both"] += 1
             counts["throw"] += bool(pair[2].args[7] & 2)
@@ -368,13 +377,19 @@ def summarize(events) -> list[str]:
     for group in receipts.values():
         if not any(e.args[2] for e in group):
             continue
-        result = _receipt(group)
+        # The link counters advance independently. Keep the host observation
+        # but never join both halves across a visible reconnect.
+        mixed = split and len({r.role for r in group}) > 1
+        local_rows = [r for r in group if r.role == "H"] if mixed else group
+        result = _receipt(local_rows) if local_rows else None
         counts["receipt"] += 1
         if result:
             counts["verified"] += bool(result[0])
             counts["units"] += result[0]
             counts["both_receipts"] += result[1]
-        if not result or not result[1]:
+        if mixed:
+            issue(3, "после смены соединения квитанции двух сторон не сопоставлены", *_examples(group))
+        elif not result or not result[1]:
             reason = next((e for e in group if e.args[5] >= 6), None)
             sample = next((e for e in group if e.role == "H"), group[0])
             other = next((e for e in group if e.args[2:5] != sample.args[2:5]), None)
@@ -391,7 +406,9 @@ def summarize(events) -> list[str]:
     mapping = _listed(c, ("map1", "публикаций"), ("map2", "созданных копий"),
                       ("map3", "сопоставлений с загрузкой"), ("mapped", "ответов на публикацию"),
                       ("rekey", "смен привязки"), ("buffer", "захватов с ожиданием движения"),
-                      ("resample", "запросов свежей позы"), ("endplay", "отметок выбытия"))
+                      ("resample", "запросов свежей позы"), ("endplay", "отметок выбытия"),
+                      ("parent1", "ранних расхождений с целью"), ("parent2", "серий близких целей"),
+                      ("parent3", "последующих подтверждений крепления"))
     if mapping:
         out.append(f"В записях о предметах {mapping}.")
     if c["release"]:
@@ -404,7 +421,7 @@ def summarize(events) -> list[str]:
         prefix = f"отметок расхождения — {c['gaps']}, максимальная дистанция, " if c["gaps"] > 1 else ""
         issue(0, prefix + _gap_label(worst.args), worst)
     if c["priority"] or c["deck"] or c["support"] or c["gaps"]:
-        pairs = _priority_pairs(rows) if c["priority"] >= 2 and not _reconnected(events) else {}
+        pairs = _priority_pairs(rows) if c["priority"] >= 2 and not split else {}
         note = (" Обе стороны отметили одну пару захватов." if c["priority"] == 2 and len(pairs) == 1
                 else f" Пар захватов с обеими отметками — {len(pairs)}." if pairs else "")
         out.append(f"Местных отметок о приоритете хоста — {c['priority']}.{note} Отметок о подтверждении крепления "
@@ -481,6 +498,11 @@ def _label(e):
         return ("конфликт опор", "сверка причала", "причал проверен", "причал подтверждён")[a[3] - 3]
     if op == "weld_gap":
         return _gap_label(a)
+    if op == "parent_gap":
+        if a[3] == 3:
+            return "местное крепление проверено, отправлено подтверждение"
+        label = "цель трижды в стороне" if a[3] == 1 else "цель трижды рядом"
+        return f"{label}, последняя дистанция {a[4] / 10:.1f} см, интервал {a[5]} мс"
     if op == "deck":
         return ("сверка палубы", "устойчивый замер", "крепление проверено", "палуба подтверждена")[a[3] - 1]
     if op == "map":
@@ -652,7 +674,7 @@ def _context(rows, focus):
     # --at selects a whole second. Multiple stages of one hand are usable.
     # Do not break a tie between different hands or different links by row order.
     keyed = {_key(e) for e in near if _key(e)[2]}
-    if keyed and any(e.op == "weld_gap" and not e.args[2] for e in near):
+    if keyed and any(e.op in ("weld_gap", "parent_gap") and not e.args[2] for e in near):
         return near
     if len(keyed) == 1 and len({e.link for e in near}) == 1:
         key = next(iter(keyed))
@@ -701,7 +723,7 @@ def _unmarked_removal(rows, shown, key):
             f"C#{c[5].n} движок отметил выбытие по команде.")
 
 
-def trace(events, focus) -> list[str]:
+def trace(events, focus, switched=False) -> list[str]:
     """One nearby action. Pass both journals only after report.paired accepts them."""
     if not isinstance(focus, tuple) or len(focus) != 2 or focus[0] not in ("H", "C"):
         return []
@@ -717,8 +739,10 @@ def trace(events, focus) -> list[str]:
     peer = [e for e in rows if e.role != pick.role and e.run == pick.run]
     # Even if a short identifier repeats, the two local link numbers need not
     # advance together. Never pair across a visible reconnect.
-    split = _reconnected(e for e in events if getattr(e, "run", None) == pick.run)
+    split = switched or _reconnected(e for e in events if getattr(e, "run", None) == pick.run)
     alone = [_steps([pick], pick)]
+    if pick.op == "parent_gap":
+        return alone + ["Наблюдение гостя без метки руки. Близость к цели сама по себе не доказывает совпадение креплений."]
     if pick.op == "weld_gap" and not pick.args[2]:
         return alone + ["Сверка без метки руки возможна и после переподключения. Поздние захваты не присоединены."]
     if pick.op == "out_receipt":

@@ -61,14 +61,14 @@ static class Diag7CollectorProbe
         Put("new log after restart without diagnostics\n");
         Check(Capture()==null && File.ReadAllText(first)==One("H",1).Replace(Stamp,Short),"prior survives");
         var good = new[]{
-            "open start","event boat helm 17 0 1","event cable pair 1 72 1 0 9 20 0 0","event chest reopened",
+            "open start","event save x1234567890123456","event boat helm 17 0 1","event cable pair 1 72 1 0 9 20 0 0","event chest reopened",
             "stats boat span=30001 error_mm=3/100/5/55 steer_rest=45 off=2/-6/-4/-2",
             "limit chest skipped=9","limit boat skipped=13 metrics=10","window period span=30001 events=320 skipped=20 invalid=1 failed=0",
             "window link span=170 events=0 skipped=0 invalid=0 failed=0","open resume",
             "window stop span=101 events=2 skipped=0 invalid=0 failed=0"
         };
         var bad = new[]{
-            "event boat op 11 private_name","event unknown note 3","event save id 98765432100123456",
+            "event save x12345678901234567","event boat op 11 private_name","event unknown note 3","event save id 98765432100123456",
             "event cargo 192.0.2.1","event build path X:\\sensitive","event boat helm 1 2 3 4 5 6 7 8 9",
             "window reason 0","open start trailing","stats boat span=0 a=2/invalid/0/3",
             "stats boat span=10 bad=98765432100123456","limit cargo skipped=0,extra","limit boat skipped=13 metrics=10 private","limit boat skipped=1 metrics=oops","event boat op +3",
@@ -128,15 +128,78 @@ static class Diag7CollectorProbe
         Check(File.ReadAllText(c)==expected,"other role retained");
         Console.WriteLine("PASS complete lines, identity, privacy, missing data, crash, repeat, rotation and two roles");
     }
+    static void LongCases()
+    {
+        dest=Directory.CreateDirectory(Path.Combine(root,"long")).FullName;
+        string old=Path.Combine(dest,"diag7-C-1.log");
+        string before=One("C",7).Replace(Stamp,Short);
+        File.WriteAllText(old,before);
+        Put(One("C",7));
+        Check(Capture()==old,"prior format reused");
+        string row=Stamp+Record("C",10,2,"stats boat span=1");
+        for(int k=0;row.Length<=505;k++) row+=" x"+k.ToString("00")+"=11";
+        row=row.PadRight(512,'1');
+        string open=Stamp+Record("C",10,1,"open start")+"\n";
+        string whole=open+row+"\r\n"+row+"1\n";
+        // Split at the BOM, prefix, payload, CR, LF and adjacent 513-byte row.
+        foreach(int split in new[]{-2,0,open.Length,open.Length+1,open.Length+512,open.Length+513,whole.Length-1})
+        {
+            File.WriteAllText(src,whole+new string('x',256*1024+split-whole.Length),new UTF8Encoding(true));
+            Check(File.ReadAllText(Capture())==(open+row+"\n").Replace(Stamp,Short),"512 limit and split rows");
+        }
+        Put(new string('x',300000)+row+"\n"+new string('x',300000));
+        Check(Capture()==null,"oversize with valid suffix");
+        Put(One("H",9));
+        using(var fs=File.OpenWrite(src)) fs.SetLength(32*MB+fs.Length);
+        Check(Capture()==null,"bounded reverse scan");
+        // About four hours at 1027 records per 12 minutes. The last write is torn.
+        var expected=new StringBuilder();
+        using(var writer=new StreamWriter(src,false,new UTF8Encoding(false)))
+        {
+            string noise=new string('x',615);
+            int count=0;
+            for(int n=1;n<=20540;n++)
+            {
+                int t=(int)((long)(n-1)*14400000/20539);
+                string body="open start";
+                if(n==20540 || n%43==0)
+                {
+                    body="window "+(n==20540?"stop":"period")+" span=30000 events="+count+" skipped=0 invalid=0 failed=0";
+                    count=0;
+                }
+                else if(n>1)
+                {
+                    body=n==2?"event session version 701":"event boat test 12345678 12345678 12345678 12345678 12345678 12345678";
+                    count++;
+                }
+                string r="[Coop] diag7 v=1 role=C run=00000011 link=1 n="+n+" t="+t+" "+body;
+                writer.WriteLine(noise);
+                writer.WriteLine(Stamp+r);
+                expected.Append(Short).Append(r).Append('\n');
+            }
+            writer.Write(Stamp+Record("C",17,20541,"event boat test 9"));
+        }
+        var watch=Stopwatch.StartNew();
+        string path=Capture();
+        long ms=watch.ElapsedMilliseconds, bytes=new FileInfo(src).Length;
+        Check(expected.Length>2*MB && expected.Length<4*MB && File.ReadAllText(path)==expected.ToString(),"4-hour snapshot");
+        Check(Capture()==path && File.ReadAllText(old)==before,"reuse large and preserve old");
+        File.WriteAllText(old,before.TrimEnd('\n'));
+        File.SetLastWriteTimeUtc(old,new DateTime(2010,1,1));
+        File.SetLastWriteTimeUtc(path,new DateTime(2011,1,1));
+        Put(One("C",18));
+        Check(Capture()==path && File.ReadAllText(old)==before.TrimEnd('\n'),"rotate large, leave torn old file");
+        Console.WriteLine("PASS old slots, split lines, 4 hours {0}B to {1}B in {2}ms",bytes,expected.Length,ms);
+    }
     static void Fill(int mb, int stride, int run)
     {
         using(var fs = File.Open(src,FileMode.Create,FileAccess.Write,FileShare.None))
         {
             // Outside the scan window only the length matters. Generate the entire inspected tail.
-            if (mb>8) fs.Position=(long)(mb-8)*MB;
+            if (mb>32) fs.Position=(long)(mb-32)*MB;
             byte[] row=Encoding.ASCII.GetBytes((Stamp+"ordinary synthetic status").PadRight(159,'x')+"\n");
             int n=0;
-            int bytes=Math.Min(8,mb)*MB;
+            int bytes=Math.Min(32,mb)*MB;
             for (int i=0;i<bytes/160;i++)
             {
                 if (stride>0 && i%stride==0)
@@ -166,7 +229,7 @@ static class Diag7CollectorProbe
             else
             {
                 length=new FileInfo(file).Length;
-                Check(length>0 && length<=MB && File.ReadAllText(file).Contains("run="+(i+1).ToString("x8")),"size");
+                Check(length>0 && length<=4*MB && File.ReadAllText(file).Contains("run="+(i+1).ToString("x8")),"size");
             }
         }
         Array.Sort(timings);
@@ -187,6 +250,7 @@ static class Diag7CollectorProbe
         {
             Cases();
             UiCheck();
+            LongCases();
             Bench(1,100,7);
             Bench(8,100,7);
             Bench(256,100,7);

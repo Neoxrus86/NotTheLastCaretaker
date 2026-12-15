@@ -1,5 +1,11 @@
 # Changelog
 
+## Sync Test 7 · E6FE824B
+
+- Report early cargo drift relative to a deck, the first and latest settled XP readings, and time spent in the frame and timer callbacks. The new observations use local data and add no network messages.
+- Preserve up to 4 MiB of the latest diagnostic run per launcher snapshot. The scan stops at the start of that run or a time or size limit. Three snapshots are retained per role.
+- [Read the diagnostic fields](docs/sync/diagnostics/README.md) and [check timing coverage](docs/sync/diagnostics/frame-timing.md).
+
 ## Sync Test 7 · BBA09860
 
 - Recheck the first building offer when a newly placed module settles onto a deck after registration. Cover both callback orders and reject conflicting attachments.

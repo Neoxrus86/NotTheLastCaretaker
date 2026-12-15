@@ -65,6 +65,14 @@ def lines(text):
 
 
 class MinuteTests(unittest.TestCase):
+    def test_xp_minute_is_the_delay_not_a_new_grant(self):
+        text, ok = render(content([("01:52:18.100", ("xp balance", 2, 8, 95, 0, 8, 99, 0))]))
+        self.assertTrue(ok)
+        self.assertIn("Опыт · отложенная запись замера", text)
+        self.assertNotIn("зачисление", text)
+        self.assertNotIn("опыт 99", text)
+        self.safe(text)
+
     def safe(self, text):
         for forbidden in (RUN, SECRET, "19777", "2026-", "t=", "link=", "run=", "private", "2147483647"):
             self.assertNotIn(forbidden, text)

@@ -50,6 +50,28 @@ def only(log):
 
 
 class ChannelTests(unittest.TestCase):
+    def test_deferred_local_xp_and_restart(self):
+        def sample(xp, last, version=701):
+            return data("open start", "event session version " + str(version),
+                        "event xp applied 1 1 2 0", "event session transition 3 4",
+                        f"event xp balance 3 8 {xp} 0 8 {last} 0", window(4, "stop"))
+        log = scan(sample(95, 99))
+        text = report.render([log])[0]
+        self.assertIn("зачислено по обмену 2", text)
+        self.assertIn("опыт 99", text)
+        self.assertNotIn("Неизвестных событий", text)
+        nearby = report.render([log], ("H", 5))[0]
+        self.assertIn("xp.balance · отложенная запись после #3", nearby)
+        self.assertIn("опыт 95", nearby)
+        self.assertIn("опыт 99", nearby)
+        self.assertNotIn("опыт 99", report.render([scan(sample(95, 99, 999))])[0])
+        self.assertNotIn("опыт 99", report.render([scan(sample(100, 99))], ("H", 5))[0])
+        other = scan(sample(111, 115).replace(ROLE_ID.encode(), b"77ad2301"))
+        both = report.render([log, other])[0]
+        self.assertEqual(both.count("первый замер отрезка"), 2)
+        self.assertEqual(both.count("зачислено по обмену 2"), 2)
+        self.assertNotIn("зачислено по обмену 4", both)
+
     def test_import_and_bag_are_different_observations(self):
         def entry(items, role="C", version=701):
             lines = ["event session version " + str(version), "event session claim 0"]

@@ -922,7 +922,8 @@ namespace NotTheLastCaretaker
         // This is independent of Save local logs and never reads a wire, save or settings file.
         static class Diagnostics
         {
-            const int Tail = 8 * 1024 * 1024, Limit = 1024 * 1024, Slots = 3;
+            const int Tail = 32 * 1024 * 1024, Limit = 4 * 1024 * 1024, Slots = 3;
+            const int Block = 256 * 1024, MaxLine = 512, ScanMs = 1200, TotalMs = 2000;
             const string Group = @"(?:session|save|chest|cargo|recycle|xp|night|water|boat|cable|build|net|avatar|phone|quest|perf)";
             const string Key = @"[a-z][a-z0-9_]{0,19}";
             const string Clock = @"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{3}";
@@ -935,64 +936,119 @@ namespace NotTheLastCaretaker
             static readonly Regex Raw = new Regex(@"\A\[[0-9]{4}-[0-9]{2}-[0-9]{2} (?<time>" + Clock +
                 @")[0-9]{0,4}\] \[Lua\] (?<data>" + Data + @")\z", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
             static readonly Regex Saved = new Regex(@"\A\[" + Clock + @"\] " + Data + @"\z", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
-            static readonly Regex LongNumber = new Regex(@"[0-9]{17}");
+            // Same privacy rule as [0-9]{17}, also for a long digit sequence inside a valid key.
+            static bool LongNumber(string raw)
+            {
+                int digits = 0;
+                foreach (char c in raw)
+                    if (c < '0' || c > '9') digits = 0;
+                    else if (++digits == 17) return true;
+                return false;
+            }
 
-            static string LastRun(string game, out string role)
+            // Carry only the start of a split line, including space for a BOM, CR and an overflow byte.
+            // A negative carry skips an incomplete final line, even across multiple blocks.
+            static IEnumerable<string> Lines(FileStream f, Stopwatch timer)
+            {
+                const int extra = MaxLine + 5;
+                var data = new byte[Block + extra];
+                int carry = -1;
+                long pos = f.Length, floor = Math.Max(0, pos - Tail);
+                while (pos > floor && timer.ElapsedMilliseconds < ScanMs)
+                {
+                    int size = (int)Math.Min(pos - floor, Block);
+                    pos -= size;
+                    f.Position = pos;
+                    for (int i = 0, n; i < size; i += n)
+                    {
+                        n = f.Read(data, i, size - i);
+                        if (n == 0) throw new EndOfStreamException();
+                    }
+                    if (carry > 0 && size < Block) Buffer.BlockCopy(data, Block, data, size, carry);
+                    int end = size + carry;
+                    if (carry < 0)
+                    {
+                        while (end >= 0 && data[end] != 10) end--;
+                        if (end < 0) continue;
+                    }
+                    carry = 0;
+                    for (int start; end > 0; end = start)
+                    {
+                        start = end - 1;
+                        while (start >= 0 && data[start] != 10) start--;
+                        if (start < 0 && pos > 0)
+                        {
+                            carry = Math.Min(end, extra);
+                            Buffer.BlockCopy(data, 0, data, Block, carry);
+                            break;
+                        }
+                        int p = start + 1, last = data[end-1] == 13 ? end-1 : end;
+                        if (p == 0 && last >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191) p += 3;
+                        if (last - p < 80 || last - p > MaxLine || data[p] != '[') continue;
+                        // With three to seven fractional digits, "[Coop]" starts at byte 32..36.
+                        int tag = Array.IndexOf(data, (byte)'[', p + 32, 5);
+                        if (tag < 0 || data[tag+1] != 'C' || data[tag+7] != 'd') continue;
+                        yield return Encoding.ASCII.GetString(data, p, last - p);
+                    }
+                }
+            }
+
+            static ArraySegment<byte> LastRun(string game, out string role, Stopwatch timer)
             {
                 role = null;
                 var folder = new DirectoryInfo(Path.Combine(game, "ue4ss"));
-                if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+                if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0) return default(ArraySegment<byte>);
                 var file = new FileInfo(Path.Combine(folder.FullName, "UE4SS.log"));
-                if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0) return null;
-                byte[] data;
-                bool cut;
-                using (var f = File.Open(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                {
-                    var end = f.Length;
-                    data = new byte[(int)Math.Min(end, Tail)];
-                    f.Position = end - data.Length;
-                    cut = f.Position != 0;
-                    for (int i = 0, n; i < data.Length; i += n)
-                    {
-                        n = f.Read(data, i, data.Length - i);
-                        if (n == 0) return null;
-                    }
-                }
-                // Require a completed line, even when a crash cut off the last write.
-                var lines = new List<string>();
+                if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0) return default(ArraySegment<byte>);
+                var bytes = new byte[16 * 1024];
                 string run = null;
                 long number = long.MaxValue;
                 int total = 0;
-                for (int end = Array.LastIndexOf(data, (byte)10), start; end > 0; end = start)
+                using (var f = File.Open(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                foreach (var raw in Lines(f, timer))
                 {
-                    start = end - 1;
-                    while (start >= 0 && data[start] != 10) start--;
-                    if (start < 0 && cut) break;
-                    int p = start + 1, last = data[end-1] == 13 ? end-1 : end;
-                    if (p == 0 && last >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191) p += 3;
-                    if (last - p < 80 || last - p > 512 || data[p] != '[') continue;
-                    // With three to seven fractional digits, "[Coop]" starts at byte 32..36.
-                    // Reject ordinary lines before allocating a string for them.
-                    if (Array.IndexOf(data, (byte)'[', p + 32, 5) < 0) continue;
-                    string raw = Encoding.ASCII.GetString(data, p, last - p);
+                    if (timer.ElapsedMilliseconds >= ScanMs) break;
                     var m = Raw.Match(raw);
-                    if (!m.Success || LongNumber.IsMatch(raw)) continue;
+                    if (!m.Success || LongNumber(raw)) continue;
                     string who = m.Groups["role"].Value, id = m.Groups["run"].Value;
                     long seq = long.Parse(m.Groups["number"].Value, System.Globalization.CultureInfo.InvariantCulture);
                     if (run != null && (who != role || id != run || seq >= number)) break;
-                    string clean = "[" + m.Groups["time"].Value + "] " + m.Groups["data"].Value;
-                    total += clean.Length + 1;
-                    if (total > Limit) break;
+                    string clean = "[" + m.Groups["time"].Value + "] " + m.Groups["data"].Value + "\n";
+                    if (total + clean.Length > Limit) break;
+                    // Prepend ASCII rows directly. No list of strings or full UTF-16 snapshot.
+                    if (total + clean.Length > bytes.Length)
+                    {
+                        var larger = new byte[bytes.Length * 2];
+                        Buffer.BlockCopy(bytes, bytes.Length-total, larger, larger.Length-total, total);
+                        bytes = larger;
+                    }
+                    total += clean.Length;
+                    Encoding.ASCII.GetBytes(clean, 0, clean.Length, bytes, bytes.Length-total);
                     role = who; run = id; number = seq;
-                    lines.Add(clean);
                     if (raw.EndsWith(" open start", StringComparison.Ordinal)) break;
                 }
-                if (lines.Count == 0) return null;
-                lines.Reverse();
-                return string.Join("\n", lines) + "\n";
+                return new ArraySegment<byte>(bytes, bytes.Length-total, total);
             }
 
-            static bool OurSlot(FileInfo file, string role)
+            static bool Same(FileInfo file, ArraySegment<byte> text, Stopwatch timer)
+            {
+                using (var input = file.OpenRead())
+                {
+                    var block = new byte[32768];
+                    if (input.Length != text.Count) return false;
+                    for (int pos = 0, size; pos < text.Count; pos += size)
+                    {
+                        if (timer.ElapsedMilliseconds >= TotalMs) return false;
+                        size = input.Read(block, 0, Math.Min(block.Length, text.Count-pos));
+                        if (size == 0) return false;
+                        for (int i = 0; i < size; i++)
+                            if (block[i] != text.Array[text.Offset + pos + i]) return false;
+                    }
+                    return true;
+                }
+            }
+
+            static bool OurSlot(FileInfo file, string role, Stopwatch timer)
             {
                 try
                 {
@@ -1000,14 +1056,25 @@ namespace NotTheLastCaretaker
                     using (var reader = new StreamReader(input))
                     {
                         if (input.Length == 0 || input.Length > Limit) return false;
+                        // Validate old snapshots to EOF before rotation, with bounded lines even in a damaged slot.
+                        var row = new char[MaxLine+1];
                         bool found = false;
-                        string line;
-                        while ((line = reader.ReadLine()) != null)
+                        int used = 0;
+                        for (int c; (c = reader.Read()) >= 0; )
                         {
-                            if (line.Length > 512 || Saved.Match(line).Groups["role"].Value != role) return false;
+                            if (c != '\n')
+                            {
+                                if (used == row.Length) return false;
+                                row[used++] = (char)c;
+                                continue;
+                            }
+                            if (used > 0 && row[used-1] == '\r') used--;
+                            if (used > MaxLine || timer.ElapsedMilliseconds >= TotalMs ||
+                                Saved.Match(new string(row, 0, used)).Groups["role"].Value != role) return false;
+                            used = 0;
                             found = true;
                         }
-                        return found;
+                        return found && used == 0;
                     }
                 }
                 catch (IOException) { return false; }
@@ -1017,8 +1084,9 @@ namespace NotTheLastCaretaker
             public static string Capture(string game, string dest)
             {
                 string role;
-                string text = LastRun(game, out role);
-                if (text == null) return null;
+                var timer = Stopwatch.StartNew();
+                var text = LastRun(game, out role, timer);
+                if (text.Count == 0) return null;
                 var folder = Directory.CreateDirectory(dest);
                 if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException();
                 var slots = new List<FileInfo>();
@@ -1029,7 +1097,7 @@ namespace NotTheLastCaretaker
                     if (file.Exists)
                     {
                         if ((file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) != 0 || file.Length > Limit) continue;
-                        try { if (file.Length == text.Length && File.ReadAllText(file.FullName) == text) return file.FullName; }
+                        try { if (file.Length == text.Count && Same(file, text, timer)) return file.FullName; }
                         catch (IOException) { continue; }
                         catch (UnauthorizedAccessException) { continue; }
                     }
@@ -1039,14 +1107,14 @@ namespace NotTheLastCaretaker
                 string temp = null;
                 foreach (var slot in slots.OrderBy(f => f.Exists).ThenBy(f => f.LastWriteTimeUtc))
                 {
-                    if (slot.Exists && !OurSlot(slot, role)) continue;
+                    if (timer.ElapsedMilliseconds >= TotalMs) break;
+                    if (slot.Exists && !OurSlot(slot, role, timer)) continue;
                     if (temp == null)
                     {
                         temp = slot.FullName + ".pending";
                         using (var f = File.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                         {
-                            var bytes = Encoding.ASCII.GetBytes(text);
-                            f.Write(bytes, 0, bytes.Length);
+                            f.Write(text.Array, text.Offset, text.Count);
                             f.Flush(true);
                         }
                     }

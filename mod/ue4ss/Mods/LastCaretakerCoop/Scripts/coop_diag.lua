@@ -68,6 +68,19 @@ local function emit(s,now,body)
 end
 local function closeWindow(s,now,reason)
   local span=math.max(0,now-s.begin)
+  -- Schedule an optional snapshot only if all normal events fit first.
+  -- A full period can defer it within this link. Do not fabricate a
+  -- skipped event (which would invalidate an otherwise complete pair).
+  if s.balance then
+    local row=s.balance
+    local g=s.stats.xp
+    if s.sent<BURST and (not g or g.sent<permit.xp) then
+      s.balance=nil
+      D.event("xp","balance",table.unpack(row))
+    elseif reason~="period" then
+      s.balance=nil
+    end
+  end
   for _,name in ipairs(s.order) do
     local g=s.stats[name]
     local prefix=("stats %s span=%d"):format(name,span)
@@ -104,6 +117,7 @@ local function bind(role,transfer,link)
   if s and s.id==id and s.role==role then
     if link>s.link then
       closeWindow(s,now,"link")
+      s.timing=nil
       s.link=link
       emit(s,now,"open resume")
     end
@@ -124,6 +138,7 @@ local function pump(stop)
     closeWindow(s,t,"stop")
     active=nil
   elseif t<s.begin then
+    s.timing=nil
     closeWindow(s,t,"clock")
   elseif t-s.begin>=INTERVAL then
     closeWindow(s,t,"period")
@@ -159,6 +174,23 @@ local function event(name,op,...)
   emit(s,now,table.concat(vals," "))
 end
 function D.event(...)protected(event,...) end
+-- Keep one local observation, never a snapshot object. The first field
+-- is the sequence reached at observation, not a cause or a peer key.
+local function balance(...)
+  local s=active
+  if not s or writing then return end
+  local n=select("#",...)
+  if n~=3 and n~=6 then return reject(s) end
+  local row={s.seq}
+  for i=1,n do
+    local x=int(select(i,...))
+    if not x or x<0 or i%3==1 and (x<1 or x>1000) then return reject(s) end
+    row[i+1]=x
+  end
+  if n==6 and (row[5]<row[2] or row[5]==row[2] and row[6]<row[3]) then return reject(s) end
+  s.balance=row
+end
+function D.balance(...)protected(balance,...) end
 local function metric(measure,name,k,x)
   local s=active
   if not s or writing then return end
@@ -208,6 +240,7 @@ end
 local function fault(area,why)
   local s=active
   if not s or writing or not int(area) or area<1 or area>4 then return end
+  if s.timing and s.timing.kind then s.timing.fault=true end
   local name,line
   if type(why)=="string" then
     local head=why:sub(1,240)
@@ -227,7 +260,116 @@ end
 function D.fault(...)protected(fault,...)end
 
 function D.mark(ready)
-  if active and not writing then active.playing=ready==true end
+  if active and not writing then
+    active.playing=ready==true
+    if not active.playing then active.timing=nil end
+  end
 end
 function D.playing()return active~=nil and active.playing==true end
+
+-- Only the timer and the actual AfterFrames callback open spans. W.frame
+-- can also be nested inside W.tick as a fallback. Do not count that twice.
+-- All stamps are local. Round endpoints once, so the partitions add exactly
+-- even on a clock with millisecond granularity.
+local function micros(t)
+  if type(t)=="number" and t>=0 and t<1e9 then return math.floor(t*1e6+.5) end
+end
+local MAX=10000000
+local function cut(s)
+  s.timing=nil
+  metric(false,"perf","split_drop",1)
+end
+local function begin(kind,now)
+  local s=active
+  if not s or not s.playing or writing then return end
+  local t=micros(now)
+  local p=s.timing or {}
+  if not t or p.kind or p.last and t<p.last then cut(s);return end
+  s.timing=p
+  p.kind,p.at,p.i,p.fault=kind,t,0,false
+  return p
+end
+local function phase(i)
+  local p=active and active.timing
+  if not p or p.kind~=1 or writing then return end
+  local t=micros(clock())
+  if not t or i~=p.i+1 or t<(p[p.i] or p.at) then p.i=-1;return end
+  p[i],p.i=t,i
+end
+local function sample(name,value) metric(true,"perf",name,value) end
+local function rare(s,key,t)
+  if s[key] and t>=s[key] and t-s[key]<10000000 then return false end
+  s[key]=t
+  return true
+end
+local function stages(s,p,total,a,b)
+  a,b=micros(a),micros(b)
+  if p.i~=5 or not a or not b or a<p.at or a>p[1] or b<p[5] or b>p.last then
+    metric(false,"perf","split_drop",1)
+    return
+  end
+  local init,queue,rx,actors,swarm,tail=p[1]-a,p[2]-p[1],p[3]-p[2],p[4]-p[3],p[5]-p[4],b-p[5]
+  sample("full_us",total)
+  sample("extra_us",total-(b-a))
+  sample("setup_us",init)
+  sample("reg_us",queue)
+  sample("rx_us",rx)
+  sample("actors_us",actors)
+  sample("swarm_us",swarm)
+  sample("tail_us",tail)
+  if total>=40000 and rare(s,"partsAt",p.last) then
+    D.event("perf","parts",total,b-a,init,queue,rx,actors,swarm,tail)
+  end
+end
+local function leave(p,kind,ok,now,a,b)
+  local s=active
+  if not p or not s or not s.playing or writing then return end
+  if s.timing~=p then return end
+  if p.kind~=kind or not ok or p.fault then cut(s);return end
+  if kind==2 then now=clock() end
+  local t=micros(now)
+  if not t or t<p.at or t-p.at>MAX then cut(s);return end
+  local at=p.at
+  p.kind,p.last=nil,t
+  if kind==1 then
+    if p.timerStart then
+      local span=at-p.timerStart
+      local wait=at-p.timerEnd
+      if span>0 and span<=MAX and wait>=0 then
+        sample("tm_span_us",span)
+        sample("tm_cb_us",span-wait)
+        sample("tm_wait_us",wait)
+        if span>=250000 and rare(s,"timerAt",t) then D.event("perf","timer",span,span-wait,wait) end
+      else metric(false,"perf","split_drop",1) end
+    end
+    p.timerStart,p.timerEnd=at,t
+    if p.frameEnd then
+      p.covered,p.loops=p.covered+t-at,p.loops+1
+    end
+    stages(s,p,t-at,a,b)
+  else
+    if p.frameStart then
+      local span=at-p.frameStart
+      local outside=at-p.frameEnd-p.covered
+      if span>0 and span<=MAX and outside>=0 then
+        sample("fr_span_us",span)
+        sample("fr_cb_us",p.frameEnd-p.frameStart)
+        sample("fr_timer_us",p.covered)
+        sample("fr_out_us",outside)
+        if span>=80000 then
+          metric(false,"perf","fr_late",1)
+          if rare(s,"frameAt",t) then
+            D.event("perf","frame",span,p.frameEnd-p.frameStart,p.covered,outside,p.loops)
+          end
+        end
+      else metric(false,"perf","split_drop",1) end
+    end
+    p.frameStart,p.frameEnd,p.covered,p.loops=at,t,0,0
+  end
+end
+function D.beginLoop(t)return protected(begin,1,t) end
+function D.beginFrame(t)return protected(begin,2,t) end
+function D.phase(i)protected(phase,i) end
+function D.endLoop(p,t,ok,a,b)protected(leave,p,1,ok,t,a,b) end
+function D.endFrame(p,ok)protected(leave,p,2,ok) end
 return D

@@ -7,8 +7,8 @@ from typing import NamedTuple
 import re
 
 from . import cargo_recycle as cargo
-from . import save_chest
-from .records import Event
+from . import progress, save_chest
+from .records import Event, PERF_SPLITS
 from .vocabulary import OPERATIONS
 
 MAX_ROWS = 12
@@ -25,12 +25,14 @@ _CUES = {
     "cargo": {"grip": "захват", "claim": "заявка", "grant": "ответ на заявку",
               "release": "отпускание", "intake": "извещение о приёме", "notice": "проверка",
               "delete": "удаление", "endplay": "выбытие", "weld_gap": "расхождение крепления",
+              "parent_gap": "дистанция до цели на палубе",
               "interrupted": "прерывание", "priority": "приоритет"},
     "recycle": {"in_ticket": "заявка", "in_buffer": "буфер", "in_confirm": "проверка приёма",
                 "in_lost": "прерванный приём", "in_ticket_refused": "отказ",
                 "out_receipt": "квитанция выхода", "out_birth": "появление материала"},
     "session": {"transition": "смена состояния", "ended": "завершение"},
-    "perf": {"fault": "ошибка", "slow": "задержка"},
+    "perf": {"fault": "ошибка", "slow": "задержка", "frame": "кадровый интервал",
+             "timer": "интервал таймера", "parts": "части вызова"},
     "save": {"selected": "выбор слота", "h_slot": "смена записи",
              "import_begin": "начало импорта", "import_end": "итог импорта",
              "restore": "итог проверки рюкзака", "h_expired": "истёк срок",
@@ -126,7 +128,7 @@ def _hands(rows, cuts):
     return groups
 
 
-def _index(rows, session, reliable, supported):
+def _index(rows, session, reliable, supported, perf_detail):
     """Collect candidate stages in sequence order. Return only literal captions."""
     verified, groups = set(), {}
     if supported:
@@ -140,9 +142,14 @@ def _index(rows, session, reliable, supported):
     for e in rows:
         known = (supported and e.op in OPERATIONS.get(e.domain, ())
                  and (e.domain != "save" or save_chest.valid_stage(e))
+                 and (e.domain != "perf" or e.op not in PERF_SPLITS or perf_detail and perf_detail(e))
+                 and ((e.domain, e.op) != ("xp", "applied") or progress.valid_applied(e.args))
+                 and ((e.domain, e.op) != ("xp", "balance") or bool(progress.balance(e)))
                  and (e.domain not in ("cargo", "recycle") or e.n in verified))
         cue = _CUES.get(e.domain, {}).get(e.op) if known else None
         label = _AREA.get(e.domain, "Событие")
+        if known and (e.domain, e.op) == ("xp", "balance"):
+            label += " · отложенная запись замера"
         if cue or not known:
             label += " · " + (cue or "без расшифровки")
         # Preserve a number suitable for --around. Never format e.args, e.op or run.
@@ -178,7 +185,8 @@ def _pick(table):
 def _brief(group):
     if len(group) <= 3:
         return " → ".join(x.text for x in group), len(group)
-    middle = min(group[1:-1], key=lambda x: (x.event.op != "release", x.priority))
+    middle = min(group[1:-1], key=lambda x: (x.event.op not in ("in_confirm", "in_lost"),
+                                              x.event.op != "release", x.priority))
     return " → ".join(x.text for x in (group[0], middle, group[-1])) + " …", 3
 
 
@@ -191,11 +199,14 @@ def _notes(journal, session, untimed, repeated, supported):
     if session.issues:
         issues = session.issues
         for k, text in (("missing", "пропущено строк"), ("skipped", "пропусков по лимиту"),
+                        ("replay", "одинаковых повторов строк"),
                         ("invalid", "отклонено модом"), ("failed", "ошибок записи")):
             if issues[k]:
                 warnings.append(f"{text} {issues[k]}")
-        if any(k not in ("missing", "skipped", "invalid", "failed") for k in issues):
+        if any(k not in ("missing", "skipped", "invalid", "failed", "replay") for k in issues):
             warnings.append("нарушены порядок, формат или границы окон")
+    if session.perf_partial - {"water"}:
+        warnings.append("неполная статистика времени вызовов")
     if not session.final:
         warnings.append("конец запуска не записан")
     if not supported:
@@ -205,7 +216,7 @@ def _notes(journal, session, untimed, repeated, supported):
     return ["Ограничения всего запуска — " + ", ".join(warnings) + "."] if warnings else []
 
 
-def render(journals, focus, version):
+def render(journals, focus, version, perf_detail=None):
     """Bounded minute report. Never consult the other side's event stream."""
     role, clock = focus
     heading = f"Sync Test 7 · {role} · {clock} · местная минута, только эта сторона."
@@ -215,7 +226,8 @@ def render(journals, focus, version):
     journal, session = choices[0]
     rows = [e for e in session.events if e.time and e.time[:5] == clock]
     untimed = sum(not e.time for e in session.events)
-    supported = version(session) is not None
+    build = version(session)
+    supported = build is not None
     repeated = bool(rows) and (rows[-1].t - rows[0].t >= 60_000 or any(
         rows[0].n < n <= rows[-1].n for n in session.clock_breaks))
     notes = _notes(journal, session, untimed, repeated, supported)
@@ -229,7 +241,7 @@ def render(journals, focus, version):
         return "\n".join([heading, result, *notes]), False
 
     reliable = not (repeated or journal.unreadable or session.issues)
-    table = _index(rows, session, reliable, supported)
+    table = _index(rows, session, reliable, supported, perf_detail if build else None)
     picks = sorted(_pick(table), key=lambda g: g[0].event.n)
     tip = f"Подробности по номеру — --around {role}#{picks[0][0].event.n}."
     # Reserve room for totals and line endings. Omitted anchors are counted,

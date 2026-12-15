@@ -7,6 +7,7 @@ import re
 
 from . import build_power, cargo_recycle, enemies, minute, progress, save_chest, weather
 from .vocabulary import OPERATIONS, SOURCES
+from .records import PERF_SPLITS, perf_partition
 
 STATES = ("START", "LOADING", "WAITING", "READY", "PAUSED", "BLOCKED",
           "BAD_SAVE", "WORLD_CHANGED", "PEER_CHANGED", "REUSED")
@@ -17,6 +18,8 @@ ISSUES = {
     "skipped": "пропусков по лимиту", "invalid": "отвергнуто модом",
     "failed": "сбоев записи", "switch": "смен запуска без корректной границы",
     "link": "разрывов учёта соединений", "clock": "сбросов таймера",
+    "replay": "одинаковых повторов строк", "version": "конфликтов версии",
+    "withdrawn": "сбросов накопленных метрик после конфликта строк",
 }
 AT = re.compile(r"([HC])@((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)", re.ASCII)
 AROUND = re.compile(r"([HC])#([1-9][0-9]{0,11})")
@@ -37,6 +40,8 @@ def stamp(e):
 
 
 def version(s):
+    if s.issues.get("version"):
+        return None
     markers = [e.args for e in s.events if (e.domain, e.op) == ("session", "version")]
     if not markers:
         return 0
@@ -69,10 +74,12 @@ def location(e):
     return ""
 
 
-def description(e):
+def description(e, *, timed=True):
     if e.op not in OPERATIONS.get(e.domain, ()):
         return "неизвестное событие"
     result = f"{e.domain}.{e.op}"
+    if timed and result == "xp.balance" and (value := progress.balance(e)):
+        return f"{result} · отложенная запись после #{e.args[0]} · {value}"
     if result == "session.transition" and len(e.args) == 2:
         a, b = e.args
         if 0 <= a < len(STATES) and 0 <= b < len(STATES):
@@ -87,6 +94,9 @@ def description(e):
     if (result == "save.h_slot" and e.role == "H" and len(e.args) == 2
             and 1 <= e.args[0] < 2**31 and 0 <= e.args[1] <= 10):
         return f"{result} {save_chest.slot_label(e.args[1])}"
+    if timed and e.domain == "perf" and e.op in PERF_SPLITS:
+        detail = _detail(e)
+        return f"{result} {detail}" if detail else result
     note = location(e)
     return f"{result} ({note})" if note else result
 
@@ -131,6 +141,89 @@ def overview(s):
     return lines
 
 
+_PARTS = ("подготовка и чтение", "регистрация", "обработка входящих", "объекты", "противники", "завершение")
+
+
+def _ms(us):
+    return f"{us/1000:.1f}".replace(".", ",")
+
+
+def _detail(e):
+    """One local observation. Never add the frame partition to the timer one."""
+    a = e.args
+    if not all(type(v) is int and 0 <= v <= 10_000_000 for v in a):
+        return
+    if (e.op == "frame" and len(a) == 5 and a[0] >= 80000 and a[0] == sum(a[1:4])
+            and (not a[2] or a[4]) and a[4] <= 10000):
+        return (f"интервал {_ms(a[0])} мс, прошлый кадр Lua {_ms(a[1])}, "
+                f"циклы {_ms(a[2])}, вне обоих {_ms(a[3])}")
+    if e.op == "timer" and len(a) == 3 and a[0] >= 250000 and a[0] == sum(a[1:]):
+        return f"интервал {_ms(a[0])} мс, прошлый вызов {_ms(a[1])}, ожидание {_ms(a[2])}"
+    if e.op == "parts" and len(a) == 8 and a[0] >= 40000 and a[0] >= a[1] == sum(a[2:]):
+        parts = ", ".join(f"{name} {_ms(v)}" for name, v in zip(_PARTS, a[2:]))
+        return f"вызов {_ms(a[0])} мс, W.tick {_ms(a[1])} ({parts}), остальное {_ms(a[0]-a[1])}"
+
+
+def _breakdown(s):
+    chunks = {kind: perf_partition(s.metrics, kind) for kind in PERF_SPLITS}
+    examples = {}
+    for e in s.events:
+        if e.domain == "perf" and e.op in chunks and _detail(e):
+            if e.op not in examples or examples[e.op].args[0] < e.args[0]:
+                examples[e.op] = e
+    cuts = s.metrics.get(("perf", "split_drop"))
+    if not (examples or cuts or s.perf_partial - {"water"} or any(v is not None for v in chunks.values())):
+        return []
+    lines, warnings = [], []
+    if s.perf_partial.intersection(PERF_SPLITS):
+        warnings.append("неполная или несогласованная разбивка, эти окна исключены")
+    if "late" in s.perf_partial:
+        warnings.append("нет проверенного числа интервалов от 80 мс")
+    for kind, data in chunks.items():
+        if data is None:
+            continue
+        if not data:
+            warnings.append("неполная или несогласованная разбивка")
+            continue
+        m = data[0]
+        avg = [_ms(x.total/m.count) for x in data]
+        if m.count < 3:
+            warnings.append("мало наблюдений")
+        seconds = f"{m.total/1e6:.2f}".replace(".", ",")
+        span = f"интервалов {m.count}, охват {seconds} с"
+        if kind == "frame":
+            late = s.metrics.get(("perf", "fr_late"))
+            detail = ""
+            if late and "late" not in s.perf_partial and late.low is None and 1 <= late.total <= m.count and m.high >= 80000:
+                detail = f", от 80 мс — {late.total}"
+            lines.append(f"Кадровые вызовы Lua, {span}{detail}. Максимум {m.high/1000:.0f} мс. "
+                         f"В среднем {avg[0]} мс — прошлый вызов {avg[1]}, циклы {avg[2]}, вне обоих {avg[3]}.")
+        elif kind == "timer":
+            lines.append(f"Таймер, {span}. В среднем между стартами {avg[0]} мс — "
+                         f"прошлый вызов {avg[1]}, ожидание {avg[2]} мс, включая плановые 40 мс.")
+        else:
+            loops = s.metrics.get(("perf", "play_loop_us"))
+            covered = "coverage" not in s.perf_partial and loops and loops.low is not None and loops.count >= m.count
+            coverage = f" из {loops.count}" if covered else ""
+            if not coverage:
+                warnings.append("нет сопоставимого числа вызовов")
+            parts = ", ".join(f"{name} {v}" for name, v in zip(_PARTS, avg[2:]))
+            world = _ms((m.total-data[1].total)/m.count)
+            lines.append(f"Полных замеров цикла {m.count}{coverage}. В среднем {avg[0]} мс — "
+                         f"W.tick {world} ({parts}), остальное {avg[1]}.")
+    if examples and not any(chunks.values()):
+        warnings.append("есть примеры без полной статистики")
+    if cuts and cuts.low is None and 0 < cuts.total <= 10_000_000*s.windows:
+        warnings.append(f"пропусков разбивки {cuts.total}")
+    if examples:
+        lines.append("Примеры для --around — " + ", ".join(stamp(e) for e in examples.values()) + ".")
+    if warnings:
+        lines.append("Ограничения замеров — " + ", ".join(dict.fromkeys(warnings)) + ".")
+    lines.append("Шаг часов около 1 мс. Охват у шкал разный, времена не складываются. "
+                 "Остаток вне двух вызовов не указывает на причину задержки.")
+    return lines
+
+
 def timing(s):
     lines = []
 
@@ -150,6 +243,10 @@ def timing(s):
         cost = sample("perf", "loop_us", "цикл", 1000)
         if cost:
             lines.append(f"Включая загрузку, среднее / максимум в мс (замеров) — {cost}.")
+    if version(s) == BUILD:
+        lines.extend(_breakdown(s))
+        if "water" in s.perf_partial:
+            lines.append("Для сравнения игровых часов с таймером исключены окна с неполными парами.")
     data = [sample("avatar", "pose_gap_ms", "интервал поз, мс"),
             sample("avatar", "pose_age_ms", "возраст позы, мс"),
             sample("avatar", "error_mm", "ошибка положения, мм")]
@@ -224,12 +321,13 @@ def nearby(groups, focus):
     if not brief:
         return [title + ". В этом диапазоне нет записанных событий."], False
     lines = [title + f". Показано {len(brief)} из {len(selected)}."]
+    timed = version(s) == BUILD
     for e in brief:
-        lines.append(f"  {stamp(e)} · {e.time or '—'} · +{e.t/1000:.3f} с · {description(e)}")
+        lines.append(f"  {stamp(e)} · {e.time or '—'} · +{e.t/1000:.3f} с · {description(e, timed=timed)}")
     return lines, True
 
 
-def section(sessions):
+def section(sessions, *, unreadable=False):
     events = tuple(chain.from_iterable(s.events for s in sessions))
     groups = {e.domain for e in events}
     metrics = {s.role: s.metrics for s in sessions}
@@ -247,13 +345,21 @@ def section(sessions):
     if any(version(s) is None for s in sessions):
         lines.append("Разбор игровых действий отключён из-за неизвестного выпуска.")
         return lines
+    switched = any(s.segments > 1 for s in sessions)
+    if switched and len(sessions) > 1 and groups & {"cargo", "recycle"}:
+        lines.append("Была смена соединения. Для всего запуска, включая начало, парные подтверждения "
+                     "переносов и выхода измельчителя не сверялись. Ноль пар не означает потерю.")
+    # A missing event can conceal a second offer in a boundary sequence.
+    # Individual applied observations remain usable with a gap elsewhere.
+    check_boundary = not unreadable and not any(
+        s.suspect or s.issues["clock"] or s.skipped["xp"] > s.lost_metrics["xp"] for s in sessions)
     # Domain readers interpret numeric field layouts only. Bound their output
     # independently. The CLI handles parse errors without echoing inputs.
     for domains, parser, extra in (
             ({"save", "chest"}, save_chest, ()),
-            ({"cargo", "recycle", "cable"}, cargo_recycle, ()),
+            ({"cargo", "recycle", "cable"}, cargo_recycle, (switched,)),
             ({"build"}, build_power, ()),
-            ({"phone", "quest", "xp"}, progress, ()),
+            ({"phone", "quest", "xp"}, progress, (check_boundary,)),
             ({"night"}, enemies, (metrics,)),
             ({"boat", "water"}, weather, (metrics,))):
         if groups & domains:
@@ -264,7 +370,7 @@ def section(sessions):
 def render(journals, focus=None):
     """Return (printable summary, successful lookup). Takes one or two journals."""
     if isinstance(focus, minute.Minute):
-        return minute.render(journals, focus, version)
+        return minute.render(journals, focus, version, _detail)
     lines = ["Sync Test 7 · H — хост, C — гость. # — номер записи diag7."]
     single = len(journals) == 1
     join = paired(journals)
@@ -281,7 +387,7 @@ def render(journals, focus=None):
         selected = sessions if join else [s for s in sessions if s.role == focus[0]]
         if found and all(version(s) is not None for s in selected):
             events = tuple(chain.from_iterable(s.events for s in selected))
-            trail = cargo_recycle.trace(events, focus)
+            trail = cargo_recycle.trace(events, focus, any(s.segments > 1 for s in selected))
             if trail:
                 lines += ["", "Предметы и измельчитель — ближайшие записи по каждой стороне."]
                 lines += trail[:5]
@@ -296,7 +402,7 @@ def render(journals, focus=None):
         for number, j in enumerate(journals, 1):
             for index, s in enumerate(j.runs.values(), 1):
                 lines.extend(("", f"Журнал {number} · запуск {index} · {s.role}"))
-                lines.extend(section([s]))
+                lines.extend(section([s], unreadable=bool(j.unreadable)))
     lines += ["", "Числа относятся только к записанным событиям и закрытым окнам метрик.",
               "Отсутствие финальной строки само по себе не доказывает вылет."]
     return "\n".join(lines), found

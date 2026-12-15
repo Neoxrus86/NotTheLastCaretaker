@@ -280,7 +280,7 @@ print(("ST7 build discovery: ST6 7/7, H+C 5-30 m 18/18, %d refused, retry and ea
 -- Use the shipping BeginPlay hook and queue, with synthetic actor handles.
 local function admission(s)
   local env=setmetatable({
-    core=s.c,byAddr=s.reg,allCables={},register=s.register,queue={},RF_WAS_LOADED=1,
+    D=require("coop_diag"),core=s.c,byAddr=s.reg,allCables={},register=s.register,queue={},RF_WAS_LOADED=1,
     os={clock=function()return s.now end},
     ok=function(a)return a and a:IsValid()end,
     try=function(f,...)return f(...)end,

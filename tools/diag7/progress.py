@@ -11,6 +11,27 @@ _SKIPS = ("", "неоднозначная группа", "запрет напа�
           "риск переполнения", "нет исходного замера", "истёк срок проверки")
 
 
+def balance(e):
+    """Each delayed row is self-contained. Never pair two rows by link, time or role."""
+    a = e.args
+    if (type(a) is not tuple or len(a) not in (4, 7)
+            or any(type(v) is not int or not 0 <= v <= 2147483647 for v in a)
+            or type(e.n) is not int or not 0 < a[0] < e.n or not 1 <= a[1] <= 1000):
+        return ""
+    start = f"первый замер отрезка — уровень {a[1]}, опыт {a[2]}, запас {a[3]}"
+    if len(a) == 4:
+        return start + ". Более поздний замер не указан"
+    if not a[1] <= a[4] <= 1000 or a[4] == a[1] and a[5] < a[2]:
+        return ""
+    return start + f". Последний устойчивый замер — уровень {a[4]}, опыт {a[5]}, запас {a[6]}"
+
+
+def valid_applied(a):
+    """The minute index and the aggregate use the same reward gate."""
+    return (len(a) == 4 and a[0] > 0 and a[1] in _SOURCES
+            and min(a[2:]) >= 0 and 0 < sum(a[2:]) <= 2500)
+
+
 def _xp(op, a, add):
     # У предложения, попытки и квитанции разные суммы. В выдачу попадает только applied.
     match op, a:
@@ -20,9 +41,7 @@ def _xp(op, a, add):
             add("остановок сигнала рук", priority=3)
         case "hand_fx", (3,):
             add("пропусков наблюдения за руками", priority=2)
-        case "applied", (i, s, regular, cap) if (
-            i > 0 and s in _SOURCES and min(regular, cap) >= 0 and 0 < regular + cap <= 2500
-        ):
+        case "applied", (_, _, regular, cap) if valid_applied(a):
             add("зачислено по обмену", regular + cap, priority=0)
             if cap:
                 add("из них в запас", cap, priority=1)
@@ -80,7 +99,7 @@ def _boundary_match(trail, e):
             or not trail[-1].t <= e.t <= first.t + 12_000):
         trail.clear()
         return False
-    if e.op == "level" or (e.op == "hand_fx" and e.args in ((1,), (2,), (3,))):
+    if e.op in ("level", "balance") or (e.op == "hand_fx" and e.args in ((1,), (2,), (3,))):
         return False
     if len(trail) == 8 or e.op not in ("paired", "incoming", "attempt", "applied"):
         trail.clear()
@@ -238,12 +257,13 @@ def _short(facts, ranks):
     return ", ".join(fields)
 
 
-def summarize(events: tuple) -> list[str]:
+def summarize(events: tuple, check_boundary=True) -> list[str]:
     """Отдельные свидетельства каждой роли без сведения часов, номеров связи и ссылок."""
     groups, examples, ranks = {}, {}, {}
     sections = {"xp": ("Опыт", _xp), "quest": ("Задания", _quest), "phone": ("Телефон", _phone)}
     last = {"H": 0, "C": 0}
     trails = {"H": [], "C": []}
+    snapshots = {}
     coincidence = False
     observed_hands = False
 
@@ -270,10 +290,16 @@ def summarize(events: tuple) -> list[str]:
             continue
         last[e.role] = e.n
         key = e.domain, e.role
+        if (e.domain, e.op) == ("xp", "balance"):
+            value = balance(e)
+            if not value:
+                trails[e.role].clear()
+                continue
+            snapshots[key] = value
         sections[e.domain][1](e.op, e.args, add)
         if (e.domain, e.op) == ("xp", "hand_fx") and e.args in ((1,), (2,), (3,)):
             observed_hands = True
-        if e.domain == "xp" and _boundary_match(trails[e.role], e):
+        if check_boundary and e.domain == "xp" and _boundary_match(trails[e.role], e):
             coincidence = True
             add("совпадений сумм при подключении", detail="выдача после подключения")
             trails[e.role].clear()
@@ -282,16 +308,26 @@ def summarize(events: tuple) -> list[str]:
     for domain, (title, _) in sections.items():
         for role, name in (("H", "хост"), ("C", "гость")):
             facts = groups.get((domain, role))
-            if facts:
-                lines.append(f"{title}, {name} — " + _short(facts, ranks[domain, role]) + ".")
+            snapshot = snapshots.get((domain, role))
+            if facts or snapshot:
+                fields = [_short(facts, ranks[domain, role])] if facts else []
+                if snapshot:
+                    fields.append(snapshot)
+                lines.append(f"{title}, {name} — " + ", ".join(fields) + ".")
     if examples:
         lines.append("Проверить в журнале — " + ", ".join(x for _, x in sorted(examples.values())[:3]) + ".")
     if lines:
         limits = ["Пропуск записи в журнале не доказывает потерю."]
-        if any(d == "xp" for d, _ in groups):
+        if snapshots:
+            limits.append("Показан последний записанный отрезок каждой стороны. Замеры записаны с задержкой "
+                          "и не подтверждают состояние при выходе или в сохранении. "
+                          "Номер в замере и время записи не определяют источник и момент начисления.")
+        if snapshots or any(d == "xp" for d, _ in groups):
             limits.append("Попытка не гарантирует выдачу. Общий опыт неизвестен.")
             if observed_hands:
                 limits.append("Остановка работы рук не доказывает изготовление или награду.")
+        if not check_boundary and any("вне обмена при подключении" in facts for facts in groups.values()):
+            limits.append("Проверка совпадения сумм при подключении пропущена из-за неполных данных.")
         if coincidence:
             limits.append("Сумма выдачи совпала с местной прибавкой при подключении. "
                           "Это не доказывает повтор. У разных действий суммы тоже могут совпасть.")

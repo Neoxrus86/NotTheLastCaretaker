@@ -3547,6 +3547,9 @@ function api.move(a, r)
     end
     require("deck_finish").observe(h,r,now)
     h.to, h.t = r,now
+    if Net and Net.role=="C" and reg and reg.pid and core.l2n[reg.pid] then
+      h.gapFrames=(h.gapFrames or 0)+1
+    end
   end)
 end
 local ZERO = { X = 0, Y = 0, Z = 0 }
@@ -3615,7 +3618,14 @@ local function moveHeld(now)
         local key=reg and (reg.pid or reg.mover)
         if not key or not core.connected then harden(h);return end
         local yawError=math.abs((Rot.w(r)-t.w+180)%360-180)
-        if ok(up) then
+        local attached=ok(up)
+        if h.gapFrames then
+          local frames,deck=h.gapFrames,core.cargo and core.cargo.deck
+          h.gapFrames=nil
+          if deck then pcall(deck.parentGap,deck,core,Net and Net.connected and Net.worldId,
+            key,h,on,t,attached,dx,dy,dz,d2,now,frames) end
+        end
+        if attached then
           -- Do not use generic scene detachment on a persistent weld. An
           -- automatic update (e.g. heave) must never break an existing weld.
           harden(h)
@@ -4467,6 +4477,7 @@ function W.tick(p, w, onPeer, vehicle)
     end
     return
   end
+  D.phase(1) -- through the input read and link checks
   local batch, keep = queue, {}
   queue = {}
   for i, e in ipairs(batch) do
@@ -4494,6 +4505,7 @@ function W.tick(p, w, onPeer, vehicle)
   for _, e in ipairs(queue) do keep[#keep + 1] = e end
   queue = keep
 
+  D.phase(2) -- pending registrations
   if Net.connected then Net.receive(function(l)
     if #l>65536 then return end
     local t = l:sub(1, 2)
@@ -4565,6 +4577,7 @@ function W.tick(p, w, onPeer, vehicle)
       try(core.receive, core, l)
     end
   end) end
+  D.phase(3) -- dispatch, including snapshot handling
   -- A handler can close the transport while attempting a reply. Do not
   -- run a deferred world update after that failure, even on this tick.
   if not Net.connected then core:setConnected(false); return end
@@ -4583,6 +4596,7 @@ function W.tick(p, w, onPeer, vehicle)
       if so and so.has then core:touch(sk) end
     end
   end
+  D.phase(4) -- actors, items, building and machines
   if core.connected and Net.connected then
     try(W.sharkHP.tick,W.sharkHP,os.clock(),mobs.host,enemies.epoch,world,mobs.npcs,W.peer4)
   end
@@ -4597,6 +4611,7 @@ function W.tick(p, w, onPeer, vehicle)
     try(enemies.tick, enemies, os.clock(), world, pawn, handler, mobs)
   end
   try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C",W.peer4.last or W.peer4.timerBeat)
+  D.phase(5) -- creatures and swarm
   try(W.extras, now)
   if core.connected then
     try(W.inputs6.tick,W.inputs6,now,world,pawn,W.fab4.actors)

@@ -92,6 +92,59 @@ local function weldGap(e,t,r)
     math.floor(Rot.angle(r,t.target)*10+.5),math.floor((r.z-t.target.z)*10+.5))
 end
 
+-- A passive M gives no proof of a remote weld. At this point the adapter
+-- has read only a local actor parent, not its attachment component. Report
+-- a gap in the barge frame, never a V/V verdict or permission to move.
+local weak={__mode="v"}
+local function gapEvent(e,code,d2,span)
+  local D=require("coop_diag")
+  D.event("cargo","parent_gap",D.ref(e.id),D.ref(e.pid),0,code,
+    math.floor(math.sqrt(d2)*10+.5),math.floor(span*1000+.5))
+end
+function D:parentGap(c,w,pid,h,on,p,attached,dx,dy,dz,d2,now,frames)
+  local e=self.entries[c.l2n[pid]]
+  local t=e and e.active
+  local s=t and t.parent
+  if not s then return end
+  local m,r=c.cargo,h.to
+  if c.tag~="C" or not c.connected or w~=e.w or not rawequal(e.a,h.a) or e.pid~=pid
+      or not rawequal(c.items[pid],e.a) or c.n2l[e.id]~=pid or c.spawned[e.id]~=pid
+      or t.n~=0 or e.hand or e.source or c.held==pid or c.tomb[e.id] or c.endQ[pid]
+      or c.newQ[pid] or c.remoteQ[e.id] or c.quietDestroy[pid] or c.uncertainSpawn[e.id]
+      or m.blocked[pid] or m.touched[pid] or m.turns[pid] or m.incoming[pid]
+      or m.yielding[pid] or m.localUntil[pid] or r.held or r.released or r.binding
+      or h.t<s.birth or now>t.untilT or s.at and h.t<s.at then t.parent=nil;return end
+  if not on or not on.a or r.f~=BARGE or not attached or h.soft then
+    if s.x then t.parent=nil end
+    return
+  end
+  if frames~=1 or not (now>=h.t and now-h.t<=.15 and d2>=0 and d2<=360^2) then s.n=0;return end
+  local x,y,z=require("boats").toDeck(on,p.x-dx,p.y-dy,p.z-dz,0)
+  local a,b,d=table.unpack(r.deck,1,3)
+  if not (limit(a,2100) and limit(b,690) and limit(d,840) and d>=-330 and math.abs(d-z)<=2) then
+    s.n=0;return
+  end
+  if not s.x then s.x,s.y,s.z,s.boat,s.queue=x,y,z,on.a,h end
+  if not rawequal(s.boat,on.a) or not rawequal(s.queue,h)
+      or not ((s.x-x)^2+(s.y-y)^2+(s.z-z)^2<.9^2) then t.parent=nil;return end
+  if s.at and (h.t-s.at<.12 or h.t-s.at>.45) then s.n=0 end
+  local duplicate=s.at and (s.a-a)^2+(s.b-b)^2+(s.d-d)^2<.05^2
+  s.at,s.a,s.b,s.d=h.t,a,b,d
+  if duplicate or not s.open and d2<8^2 or s.open and d2>=.9^2 then s.n=0;return end
+  if s.n==0 then s.since,s.u,s.v,s.h=h.t,a,b,d end
+  s.n=s.n+1
+  if s.n<3 then return end
+  s.n=0
+  if (s.u-a)^2+(s.v-b)^2+(s.h-d)^2<(s.open and .05^2 or 1) then return end
+  if s.open then t.parent=nil;gapEvent(e,2,d2,h.t-s.since);return end
+  -- One opening and one optional clearance per birth. Do not spend the
+  -- shared event budget on several objects in the same creation burst.
+  if now<(self.gapNext or 0) then t.parent=nil;return end
+  self.gapNext,t.parent=now+5,nil
+  gapEvent(e,1,d2,h.t-s.since)
+  t.parent,s.open=s,true
+end
+
 local function register(self,c,e,now)
   if self.count>=CAP then
     local old
@@ -122,7 +175,12 @@ function D:birth(c,id,pid,a,r,source)
   if not sameBody(c,e) then return end
   local pose=c.api.pose(a)
   if not pose or pose.f~=BARGE or not (pose.binding=="L" or pose.binding=="V") then return end
-  register(self,c,e,c.api.now())
+  local now=c.api.now()
+  register(self,c,e,now)
+  if e.active and not source and c.tag=="C" and pose.binding=="L"
+      and not (r.source or r.resolved or r.tries or r.stamp) then
+    e.active.parent=setmetatable({birth=now,n=0},weak)
+  end
 end
 -- G/A alone, an early release, a snapshot or another grip cannot grant
 -- this right. Require a real loose held M and the same hand's welded V.
@@ -242,6 +300,10 @@ local function target(self,c,e,t,now)
     elseif now-t.verify>=.055 and sameManifest(self,c,e) then
       c:send("m7","K",e.w,e.id,t.mark)
       observed(e,t,3)
+      if t.parent and t.parent.open then
+        pcall(gapEvent,e,3,diff(r,t.target),0)
+        t.parent=nil
+      end
       c.cargo:notice(c,e.hand and "native release weld verified" or "native deck weld verified",e.pid)
       -- Keep the same witness briefly to re-ack if the first K is lost.
       t.target,t.targetN,t.receiveAt,t.untilT=nil,nil,now+.29,math.min(t.untilT,now+1.25)

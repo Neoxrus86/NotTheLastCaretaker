@@ -42,6 +42,60 @@ def boundary_rows(role="H", split=False):
 
 
 class ProgressTest(unittest.TestCase):
+    def test_balance_is_local_and_is_not_a_grant(self):
+        h = event(9, "xp.balance", 4, 8, 95, 0, 8, 99, 0)
+        c = event(9, "xp.balance", 4, 9, 12, 0, role="C")
+        text = report(h, c)
+        self.assertEqual(text, report(c, h))
+        self.assertIn("хост — первый замер отрезка — уровень 8, опыт 95, запас 0", text)
+        self.assertIn("Последний устойчивый замер — уровень 8, опыт 99, запас 0", text)
+        self.assertIn("гость — первый замер отрезка — уровень 9, опыт 12, запас 0", text)
+        self.assertEqual(text.count("Последний устойчивый"), 1)
+        self.assertEqual(text.count("Более поздний замер не указан"), 1)
+        self.assertIn("записаны с задержкой", text)
+        self.assertIn("Общий опыт неизвестен", text)
+        self.assertNotIn("зачислено", text)
+        self.assertNotIn("проверенный переход", text)
+
+    def test_balance_uses_only_last_complete_row_never_joins_segments(self):
+        rows = (event(6, "xp.balance", 1, 49, 15999, 0, 50, 0, 1),
+                event(10, "xp.balance", 7, 50, 0, 9, 50, 0, 3, link=2))
+        text = report(*rows)
+        self.assertNotIn("15999", text)
+        self.assertIn("уровень 50, опыт 0, запас 9", text)
+        self.assertIn("уровень 50, опыт 0, запас 3", text)
+        again = report(*rows, event(18, "xp.balance", 12, 8, 100, 0, link=3))
+        self.assertNotIn("уровень 50", again)
+        self.assertNotIn("Последний устойчивый", again)
+        self.assertNotIn("зачислено", again)
+        self.assertIn("уровень 50, опыт 0, запас 1", report(rows[0]))
+
+    def test_deferred_balance_preserves_warning_and_does_not_hide_uncertainty(self):
+        rows = boundary_rows()
+        rows.insert(3, event(35, "xp.balance", 3, 8, 95, 0, 8, 100, 0, link=17, t=1320))
+        rows += [event(55, "xp.uncertain", 8, 1, 5, 1, 3, 5, link=17, t=7010),
+                 event(56, "xp.halt", 9, link=17, t=7010),
+                 event(58, "xp.balance", 53, 8, 95, 0, 8, 105, 0, link=17, t=8800)]
+        text = report(*rows)
+        self.assertIn("совпадений сумм при подключении 1", text)
+        self.assertIn("зачислено по обмену 5", text)
+        self.assertIn("опыт 105", text)
+        self.assertIn("H#55", text)
+        self.assertIn("не повторять вручную", text)
+        self.assertIn("остановок обмена 1", text)
+        self.assertNotIn("зачислено по обмену 10", text)
+        rows[3].args = (100, 8, 95, 0)
+        self.assertNotIn("совпадений сумм", report(*rows))
+
+    def test_malformed_balance_never_creates_output(self):
+        for fields in ((), (1, 8), (0, 8, 95, 0), (9, 8, 95, 0), (10, 8, 95, 0),
+                       (1, 0, 3, 0), (1, 1001, 0, 0), (1, 1, -1, 0), (1, 1, 2**31, 0),
+                       (1, 1, 0, -1), (1, 1, 0, True), (1, 1, 1.1, 0), (1, 1, 1, "name"),
+                       (1, 8, 9, 0, 8, 9), (1, 8, 9, 0, 8, 8, 0), (1, 8, 9, 0, 7, 0, 0),
+                       (1, 8, 9, 0, 1001, 0, 0), (1, 8, 9, 0, 9, 0, -1), (1, 8, 9, 0, 9, 0, 1, 2)):
+            with self.subTest(fields=fields):
+                self.assertEqual(report(event(9, "xp.balance", *fields)), "")
+
     def test_hand_signal_does_not_create_rewards(self):
         base = [event(1, "xp.hand_fx", 1), event(2, "xp.hand_fx", 2),
                 event(3, "xp.hand_fx", 3), event(4, "xp.hand_fx", 0)]
@@ -207,6 +261,7 @@ class ProgressTest(unittest.TestCase):
         rows = []
         for role in ("H", "C"):
             rows.extend(boundary_rows(role))
+            rows.append(event(51, "xp.balance", 40, 8, 95, 0, 8, 100, 0, role=role))
             rows.extend([event(56, "xp.uncertain", 10, 1, 4, 1, 3, 4, role=role),
                          event(57, "quest.expired", 1, 123456789, 0, role=role),
                          event(58, "phone.day_cancel", 3, 123456789, 2, 1, 0, 0, role=role)])

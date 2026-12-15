@@ -129,6 +129,24 @@ class CargoRecycleTests(unittest.TestCase):
         self.assertNotIn("потер", text)
         self.assertNotIn("C#", text)
 
+    def test_passive_parent_distance_is_not_a_hand_or_a_weld_disagreement(self):
+        def gap(n, phase, distance, ms, role="C", mark=0):
+            return row(role, n, "parent_gap", ID, CP, mark, phase, distance, ms)
+        far, near, ack = gap(41, 1, 108, 531), gap(44, 2, 9, 500), gap(48, 3, 1, 0)
+        report = self.report((far, far, near, ack))
+        self.assertIn("ранних расхождений с целью", report)
+        self.assertIn("серий близких целей", report)
+        self.assertIn("последующих подтверждений крепления", report)
+        self.assertNotIn("расхождением на палубе", report)
+        for item, cue in ((far, "10.8 см"), (near, "трижды рядом"), (ack, "отправлено подтверждение")):
+            text = "\n".join(trace([item, *toss()], ("C", item.n)))
+            self.assertIn(cue, text)
+            self.assertNotIn("H#", text)
+        for args in ((1, 79, 500), (2, 10, 600), (3, 0, 42), (2, 1, 239),
+                     (1, 100, 901), (1, 80, 450, "H"), (1, 80, 450, "C", MARK)):
+            self.assertEqual(self.report([gap(41, *args)]), "")
+        self.assertEqual(self.report([far, gap(41, 1, 400, 550)]), "")
+
     def test_relative_weld_conflicts_keep_the_worst_measurement_once(self):
         conflict = row("C", 125, "weld_gap", ID, CP, 0, 3, 2, 601, 85, -1)
         smaller = row("H", 90, "weld_gap", *H, 2, 18, 8, 1700, 3)
