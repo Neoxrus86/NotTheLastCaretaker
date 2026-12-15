@@ -81,6 +81,17 @@ local function close(a,b)
   return valid(a) and valid(b) and diff(a,b)<.9^2 and Rot.same(a,b)
 end
 
+-- One diagnostic per rejected V/V comparison, never an authority to move it.
+-- This uses the same samples and limits as close(), before rounding.
+local function weldGap(e,t,r)
+  local D=require("coop_diag")
+  local distance=diff(r,t.target)
+  local flags=(distance>=.9^2 and 1 or 0)+(Rot.same(r,t.target) and 0 or 2)
+  D.event("cargo","weld_gap",D.ref(e.id),D.ref(e.pid),e.hand and D.ref(e.hand.mark) or 0,
+    flags,t.targetN,math.floor(math.sqrt(distance)*10+.5),
+    math.floor(Rot.angle(r,t.target)*10+.5),math.floor((r.z-t.target.z)*10+.5))
+end
+
 local function register(self,c,e,now)
   if self.count>=CAP then
     local old
@@ -180,7 +191,8 @@ function D:control(c,f,w)
     e.active=nil
     return
   end
-  if t.sample and now-t.at>=.055 and now-t.at<=.85 then t.target=p end
+  -- A later arrival can wake the reader without replacing this reference.
+  if t.sample and now-t.at>=.055 and now-t.at<=.85 then t.target,t.targetN=p,n end
   t.sample,t.at,t.n,t.due=p,now,n,now
   if t.target and not t.verify then observed(e,t,2) end
 end
@@ -223,6 +235,7 @@ local function target(self,c,e,t,now)
   if r.mode=="V" then
     if not close(r,t.target) then
       -- Never detach a different native attachment to resolve disagreement.
+      pcall(weldGap,e,t,r)
       c.cargo:notice(c,"different existing deck weld",e.pid)
       e.active=nil
     elseif not t.verify then t.verify=now
@@ -231,7 +244,7 @@ local function target(self,c,e,t,now)
       observed(e,t,3)
       c.cargo:notice(c,e.hand and "native release weld verified" or "native deck weld verified",e.pid)
       -- Keep the same witness briefly to re-ack if the first K is lost.
-      t.target,t.receiveAt,t.untilT=nil,now+.29,math.min(t.untilT,now+1.25)
+      t.target,t.targetN,t.receiveAt,t.untilT=nil,nil,now+.29,math.min(t.untilT,now+1.25)
     end
     return
   end

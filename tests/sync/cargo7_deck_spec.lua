@@ -94,12 +94,86 @@ for _,tag in ipairs({"H","C"}) do
 end
 print("PASS fresh barge iron, both source roles, 0-315 cm correction, one lost W and K, no fake hand")
 
+-- Wrong native attachment. Keep the measurement local, never write or
+-- acknowledge a different weld. Angles must be spatial, including poles.
+local Rot,Diag=require("rot"),require("coop_diag")
+local function observeGaps(f,broken)
+  local old,records=Diag.event,{}
+  Diag.event=function(domain,key,...)
+    if domain=="cargo" and key=="weld_gap" then
+      records[#records+1]={...}
+      if broken then error("observer unavailable") end
+    end
+    return old(domain,key,...)
+  end
+  f()
+  Diag.event=old
+  return records
+end
+-- After four missing W messages, a new sample may
+-- wake the body reader without replacing the previous comparison target.
+for _,tag in ipairs({"H","C"}) do
+  local a,b,tick,x=run(tag,1.4)
+  local at,from
+  b.unavailable=true
+  local records=observeGaps(function()
+    x.mask=function(op,_,k)
+      if op~="W" then return true end
+      if k==2 then at,from=a.t,a.a.x;a.a.x=a.a.x+.7 end
+      if k==7 then
+        assert(a.t-at>.85 and math.abs(b.a.x-a.a.x)<.9 and math.abs(b.a.x-from)>.9)
+        b.unavailable=nil
+      end
+      return k<=2 or k>=7
+    end
+    for _=1,150 do
+      tick()
+      if b.a then b.a.mode="V" end
+    end
+  end)
+  assert(#records==1 and records[1][4]==1 and records[1][6]==14)
+  assert(b.writes==0 and x.K==0 and b.spawn==1 and x.N==1)
+  assert(records[1][5]==2,"weld_gap labelled a different target")
+end
+do
+  local pole,alias={p=90,w=-180,r=-180},{p=90,w=0,r=0}
+  assert(Rot.same(pole,alias) and Rot.angle(pole,alias)<.00001)
+  assert(math.abs(Rot.angle({p=0,w=-179,r=0},{p=0,w=179,r=0})-2)<.00001)
+  for _,tag in ipairs({"H","C"})do
+    for _,trial in ipairs({{60.12,8.51,0,3},{0,180,0,2},{0,0,-2.4,1},{.89,1.01,0,2},
+                           {.91,.99,0,1},{11,0,0,1,true},{0,.99,0,0},{0,0,0,0}})do
+      local dx,angle,height,flags,broken=table.unpack(trial)
+      local a,b,tick,x,n=run(tag,dx)
+      local records=observeGaps(function()
+        x.mask=function(op)return op~="W" end
+        tick(15)
+        assert(b.a and x.lastW and x.W<17)
+        b.a.mode,b.a.w,b.a.z="V",a.a.w+angle,a.a.z+height
+        x.mask=nil
+        tick(110)
+      end,broken)
+      assert(b.writes==0 and b.spawn==1 and x.N==1)
+      if flags==0 then
+        assert(x.K==1 and #records==0)
+      else
+        assert(x.K==0 and #records==1)
+        local r=records[1]
+        assert(#r==8 and r[1]==Diag.ref(n) and r[2]==Diag.ref(other) and r[3]==0)
+        assert(r[4]==flags and r[5]>=2 and r[5]<=18)
+        assert(r[6]==math.floor(math.sqrt(dx^2+height^2)*10+.5) and r[7]==math.floor(angle*10+.5))
+        assert(r[8]==math.floor(height*10+.5))
+      end
+    end
+  end
+end
+print("PASS native attachment gaps, position vs angle before rounding, both roles, no collision or body writes")
+
 -- Repeat a real G/A + held L + release V exchange. The ordinary pose
 -- adapter deliberately leaves a free, drifting body, as happened when
 -- the other native hand hid the older 0.72 s deck_finish token.
 for _,origin in ipairs({"H","C"})do
   for _,from in ipairs({"H","C"})do
-    for _,mode in ipairs({"mapped","raw","held","expired","early","stale","busy","contents","offline"})do
+    for _,mode in ipairs({"mapped","raw","held","expired","early","stale","busy","contents","offline","otherweld"})do
       local a,b,tick,x,n=run(origin,0)
       tick(44)
       assert(x.K==1 and b.go==1 and x.N==1)
@@ -151,7 +225,12 @@ for _,origin in ipairs({"H","C"})do
         tick(2)
         src.c:setConnected(false);dst.c:setConnected(false)
       end
-      tick(90)
+      if mode=="otherweld" then
+        dst.a.mode="V"
+        local log=observeGaps(function()tick(90)end)
+        assert(#log==1 and log[1][1]==Diag.ref(n) and log[1][2]==Diag.ref(dst.a.pid))
+        assert(log[1][3]==Diag.ref(src.tag.."1") and log[1][4]==1 and log[1][6]==630)
+      else tick(90) end
       if mode=="mapped" or mode=="raw" or mode=="expired" or mode=="stale" then
         assert(x.K==2 and dst.go==go+1 and dst.a.x==src.a.x and dst.a.mode=="V",mode)
         assert(x.lastW:find("\tR"..src.tag.."1\t",1,true))

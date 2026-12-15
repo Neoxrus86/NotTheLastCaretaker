@@ -26,13 +26,20 @@ local function stream(e)
   return t
 end
 -- Per-class quotas keep a sunrise burst from hiding a contact decision.
+local skipped={life="cut_life",gaps="cut_gap",damage="cut_damage",
+               claims="cut_claim",changes="cut_lamp",focus="cut_focus"}
 local function allowed(t,key,limit)
   local q=t[key]
   if not q or t.now<q.at or t.now-q.at>=30 then
     q={at=t.now,n=0}
     t[key]=q
   end
-  if q.n>=limit then D.add("night","suppressed");return false end
+  if q.n>=limit then
+    -- Count refused attempts, including retries. Nothing is queued or sent.
+    D.add("night","suppressed")
+    D.add("night",skipped[key])
+    return false
+  end
   q.n=q.n+1
   return true
 end

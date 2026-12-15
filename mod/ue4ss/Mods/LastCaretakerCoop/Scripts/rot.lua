@@ -26,9 +26,16 @@ local function orientation(v)
   return cr*sp*sy-sr*cp*cy, -cr*sp*cy-sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy
 end
 local limit=math.cos(math.pi/360)
-function R.same(a,b)
+local function dot(a,b)
   local x,y,z,w=orientation(a)
   local i,j,k,t=orientation(b)
-  return math.abs(x*i+y*j+z*k+w*t)>limit
+  return math.abs(x*i+y*j+z*k+w*t)
+end
+function R.same(a,b)
+  return dot(a,b)>limit
+end
+-- Degrees between the two full orientations, independent of representation.
+function R.angle(a,b)
+  return math.deg(2*math.acos(math.min(1,dot(a,b))))
 end
 return R

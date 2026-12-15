@@ -36,6 +36,14 @@ class NightReport(unittest.TestCase):
         self.assertLessEqual(len(re.findall(r"[HC]#\d+", value)), 3)
         return value
 
+    def test_host_gap_reference_does_not_describe_guest_summary_peak(self):
+        missing = event("H", 595, "scope", 8, 10, 5, -1, 100, 3, 2, 1)
+        stats_c = stats(gap_cm=Metric(13, 2176, 2, 1143))
+        text = self.output([missing], C=stats_c)
+        self.assertIn("(H#595). Наибольшее", text)
+        self.assertIn("до поправки — 1143 см.", text)
+        self.assertNotIn("1143 см (H#", text)
+
     def test_silent_on_unrelated_streams(self):
         other = event("H", 1, "lamp", 2, 1, 0)._replace(domain="avatar")
         unknown = event("H", 2, "private-name", 987654321)
@@ -191,8 +199,44 @@ class NightReport(unittest.TestCase):
         self.assertIn("H 83, C н/д", value)
         self.assertIn("H отправил 42, C принял н/д", value)
         self.assertIn("H отложил 2", value)
-        self.assertIn("Пропуски по лимиту 48, ошибки датчика 1", value)
+        self.assertIn("Пропуски по лимиту датчика 48, ошибки датчика 1", value)
         self.assertNotIn("подтвердил отсутствие", value)
+
+    def test_suppressed_attempts_have_a_separate_budget_per_role(self):
+        value = self.output(H=stats(suppressed=6, cut_life=2, cut_focus=4),
+                            C=stats(suppressed=16, cut_gap=3, cut_lamp=5, cut_damage=7, cut_claim=1))
+        self.assertIn("Пропуски по лимиту датчика 22, ошибки датчика 0", value)
+        self.assertIn("H — наблюдение 4, состояние 2", value)
+        self.assertIn("C — пауза 3, фонарь 5, урон 7, заявка 1", value)
+        mixed = self.output(H=stats(suppressed=5), C=stats(suppressed=2, cut_lamp=7))
+        self.assertNotIn("фонарь 7", mixed)
+        self.assertIn("разбивка неполна", mixed)
+        mixed = self.output(H=stats(suppressed=5, cut_focus=1), C=stats(suppressed=2, cut_lamp=2))
+        self.assertNotIn("наблюдение 1", mixed)
+        self.assertIn("C — фонарь 2", mixed)
+        self.assertNotIn("фонарь 25", self.output(H=stats(cut_lamp=25)))
+
+    def test_missing_or_contradictory_lamp_total_is_not_zero(self):
+        for part in (stats(cut_lamp=7), stats(cut_lamp=7, suppressed=2),
+                     stats(cut_lamp=7, suppressed=0), stats(cut_lamp=7, suppressed=Metric(1, 0, 0, 0))):
+            for host in ({}, stats(diag_guard=1), stats(suppressed=3, cut_life=3)):
+                value = self.output(H=host, C=part)
+                self.assertIn("точная сумма неизвестна", value)
+                self.assertIn("C — разбивка неполна", value)
+                self.assertNotIn("фонарь 7", value)
+                if ("night", "cut_life") in host:
+                    self.assertIn("H — состояние 3", value)
+        self.assertNotIn("неизвестна", self.output(C=stats(suppressed=5)))
+
+    def test_complete_summary_precedes_an_individual_run(self):
+        items = (event("C", 1, "offset_sum", 60, 0, 0, 0, 0, 0, 0, 0),
+                 event("C", 2, "offset_run", 1, 10, 2, 1, 1000, 0, 120, 177))
+        for other in ({}, {"H": stats(offer=4, death=1, resume=1, claim=1), "C": stats(gap_cm=Metric(1, 920, 920, 920))}):
+            value = self.output(items, **other)
+            self.assertIn("В полученных сводках", value)
+            self.assertIn("нет пригодных пар", value)
+            self.assertIn("у C 1", value)
+            self.assertIn("за пределы", value)
 
     def test_malformed_known_events_not_printed_or_counted(self):
         value = self.output((event("H", 1, "focus", 987654321),

@@ -242,10 +242,12 @@ def summarize(events, metrics) -> list[str]:
     if h["objects"] or c["objects"] or error is not None:
         text = (f"В 10 м от гостя без привязки по снимкам H {ratio('H', 'unlinked', 'objects')}, "
                 f"C {ratio('C', 'unlinked', 'objects')}")
-        if error is not None:
-            text += f". Наибольшее расхождение выбранной для наблюдения цели на C до поправки — {error} см"
         near_line = len(lines)
         add(text, "missing")
+        if error is not None:
+            # This is an aggregate over scans, including unlogged details.
+            # A nearby H# link is only an example of a missing attachment.
+            lines[near_line] += f" Наибольшее расхождение выбранной цели по сводкам C до поправки — {error} см."
 
     if has("death", "removed", "lost") or h["death"] or c["death"]:
         if has("death"):
@@ -307,21 +309,40 @@ def summarize(events, metrics) -> list[str]:
             detail += ". " + examples
         text = f"{prefix} ошибка привязанной копии свыше 7,2 м у {ratio_text}. {detail}"
         if label == "large" and not c["eligible"]:
-            text = f"Для сравнения положений на C нет пригодных пар. {detail}"
+            text = f"В полученных сводках положения на C нет пригодных пар. {detail}"
+            if c["runs"]:
+                text += ". Отдельная серия может выходить за пределы сводок"
         if len(lines) == 6 and near_line is not None:
-            lines[near_line] = (f"В 10 м без привязки H {ratio('H', 'unlinked', 'objects')}, "
-                                f"C {ratio('C', 'unlinked', 'objects')}. "
-                                f"Ошибка копии свыше 7,2 м у {ratio_text}. {detail}.")
+            compact = (text if label == "large" and not c["eligible"] else
+                       f"Ошибка копии свыше 7,2 м у {ratio_text}. {detail}")
+            lines[near_line] += " " + compact + "."
         else:
             add(text, label)
 
-    skipped = sum(metric(r, "suppressed") or 0 for r in ("H", "C"))
+    categories = (("cut_focus", "наблюдение"), ("cut_life", "состояние"),
+                  ("cut_gap", "пауза"), ("cut_lamp", "фонарь"),
+                  ("cut_damage", "урон"), ("cut_claim", "заявка"))
+    # Reconcile separately. An older version may have only an aggregate.
+    # A category cannot exceed its own total or borrow the other peer's.
+    skipped, uncertain, breakdown = 0, False, []
+    for role in ("H", "C"):
+        total = metric(role, "suppressed") or 0
+        skipped += total
+        parts = [(label, metric(role, key) or 0) for key, label in categories]
+        subtotal = sum(n for _, n in parts)
+        if subtotal and subtotal == total:
+            breakdown.append(f"{role} — " + ", ".join(f"{name} {n}" for name, n in parts if n))
+        elif subtotal:
+            breakdown.append(f"{role} — разбивка неполна")
+            uncertain |= subtotal > total
     errors = sum(metric(r, "diag_guard") or 0 for r in ("H", "C"))
-    if lines or skipped or errors or invalid:
+    if lines or skipped or uncertain or errors or invalid:
         note = "Снимки разновременны. Привязка не доказывает видимость, гибель не доказывает награду"
-        if skipped or errors or invalid:
-            note = f"Снимки разновременны. Пропуски по лимиту {skipped}, ошибки датчика {errors}"
+        if skipped or uncertain or errors or invalid:
+            total_text = "— точная сумма неизвестна" if uncertain else str(skipped)
+            note = f"Снимки разновременны. Пропуски по лимиту датчика {total_text}, ошибки датчика {errors}"
             if invalid:
                 note += f", некорректные события {invalid}"
+            note = ". ".join([note] + breakdown)
         add(note)
     return lines

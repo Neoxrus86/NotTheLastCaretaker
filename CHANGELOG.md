@@ -1,5 +1,12 @@
 # Changelog
 
+## Sync Test 7 · CC24A6E2
+
+- Measure the separation and angular difference of independently attached cargo in deck space. Preserve the refusal to move a conflicting native attachment. Distinguish the receiver's disagreement from a missing acknowledgement in older traces.
+- Record which reference sample supplied the comparison even if another packet woke the reader. A time query asks for the exact record when a deck check and a grab overlap.
+- Break down suppressed night observations by cause and keep local event references separate from aggregate peaks. The event limits and network packets are unchanged.
+- [Read the results of the paired trials](docs/sync/test-7.md). The alternate enemy velocity used during testing is excluded from the build.
+
 ## Sync Test 7 · 3CE42813
 
 - Capture bounded local diagnostics for both players. Inspect actions by local time or record number, including incomplete and mismatched sessions. The launcher retains up to three recent diagnostic files per role. Keep full logs private.

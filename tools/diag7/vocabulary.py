@@ -28,7 +28,7 @@ OPERATIONS = {
     "cable": frozenset("finish length length_fail pair".split()),
     "cargo": frozenset("""
         buffer claim deck delete early endplay grant grip intake interrupted map mapped motion
-        notice priority rekey release resample support
+        notice priority rekey release resample support weld_gap
     """.split()),
     "chest": frozenset("""
         blocked c_change e_begin e_done e_host e_recheck e_reply early_cancel early_wait

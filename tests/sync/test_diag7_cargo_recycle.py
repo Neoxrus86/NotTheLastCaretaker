@@ -129,6 +129,56 @@ class CargoRecycleTests(unittest.TestCase):
         self.assertNotIn("потер", text)
         self.assertNotIn("C#", text)
 
+    def test_relative_weld_conflicts_keep_the_worst_measurement_once(self):
+        conflict = row("C", 125, "weld_gap", ID, CP, 0, 3, 2, 601, 85, -1)
+        smaller = row("H", 90, "weld_gap", *H, 2, 18, 8, 1700, 3)
+        s = self.report([smaller, conflict, conflict])
+        self.assertIn("C#125", s)
+        self.assertIn("расхождения — 2,", s)
+        self.assertIn("60.1 см, 8.5°, по высоте -0.1 см", s)
+        self.assertIn("замер 2", s)
+        self.assertNotIn("H#90", s)
+        # Do not turn contradictory or impossible records into distances.
+        self.assertEqual(self.report([conflict, row("C", 125, "weld_gap", ID, CP, 0, 3, 2, 602, 85, 0)]), "")
+        for fields in [(0, 2, 20, 11, 0), (2, 2, 10, 11, 0), (1, 2, 8, 2, 0),
+                       (1, 2, 9, 11, 0), (2, 2, 2, 9, 0), (3, 1, 9, 10, 0),
+                       (3, 19, 9, 10, 0), (3, 2, 3601, 35, 0), (3, 2, 3600, 1801, 0),
+                       (3, 2, 1050, 10, -951), (3, 2, 21, 10, 22), (3, 2, 9, True, 0)]:
+            self.assertEqual(self.report([row("H", 2, "weld_gap", *H, *fields)]), "")
+
+    def test_legacy_disagreement_and_receipt_timeout_are_distinct(self):
+        note = row("C", 102, "notice", ID, CP, 0, 49, 5, 1, 0, 0)
+        later = row("H", 114, "notice", ID, HP, 0, 47, 5, 1, 0, 0)
+        old = self.report([later, note])
+        self.assertIn("C#102 — уже существующее крепление", old)
+        self.assertIn("H#114 — отправитель", old)
+        rec = row("C", 101, "weld_gap", ID, CP, 0, 3, 2, 601, 85, 0)
+        current = self.report([later, note, rec])
+        self.assertNotIn("C#102", current)
+        self.assertIn("C#101", current)
+        self.assertIn("H#114", current)
+        rec.time = note.time = "16:55:43.412"
+        self.assertIn("60.1 см", "\n".join(trace([note, rec], ("C", "16:55:43"))))
+        rec.link += 1
+        self.assertIn("C#102", self.report([later, note, rec]))
+        self.assertNotIn("60.1 см", "\n".join(trace([note, rec], ("C", "16:55:43"))))
+
+    def test_weld_query_does_not_pick_a_later_hand_in_the_same_second(self):
+        gap = row("C", 101, "weld_gap", ID, CP, 0, 3, 2, 601, 85, 0)
+        note = row("C", 102, "notice", ID, CP, 0, 49, 5, 1, 0, 0)
+        other = row("C", 103, "grip", *C, 0, 2)
+        second = row("C", 104, "weld_gap", ID, CP, 0, 1, 5, 420, 0, 0)
+        for event in (gap, note, other, second):
+            event.time = "16:55:43.120"
+        for data in ([gap, note, other], [gap, other], [gap, other, second]):
+            self.assertIn("Уточните номер", "\n".join(trace(data, ("C", "16:55:43"))))
+            exact = "\n".join(trace(data, ("C", 101)))
+            self.assertIn("60.1 см", exact)
+            self.assertNotIn("C#103", exact)
+            self.assertNotIn("при создании", exact)
+        marked = row("C", 102, "notice", *C, 49, 5, 1, 0, 0)
+        self.assertIn("C#102", self.report([gap, marked]))
+
     def test_three_relevant_examples_max(self):
         events = [row("H", 1, "notice", *H, 27, 1, 1, ITEM, 1),
                   row("H", 2, "support", *H, 3, 2, 1), row("H", 3, "interrupted", *H),
@@ -140,6 +190,16 @@ class CargoRecycleTests(unittest.TestCase):
         self.assertIn("C#50", text)
         self.assertIn("на палубе — 1", text)
         self.assertIn("приоритете хоста — 1", text)
+
+    def test_deck_count_survives_the_example_limit(self):
+        data = [row("H", 1, "support", *H, 3, 1, 2), row("C", 1, "delete", *C, 6, 8000),
+                row("C", 3, "out_origin", MACHINE, 1, CP, ITEM, 3, 2, domain="recycle"),
+                row("C", 8, "weld_gap", ID, CP, 0, 3, 2, 601, 85, 0),
+                row("C", 9, "notice", ID, CP, 0, 49, 5, 1, 0, 0)]
+        text = self.report(data)
+        self.assertIn("Сверок с расхождением на палубе — 1", text)
+        self.assertNotIn("C#8", text)
+        self.assertIn("60.1 см", "\n".join(trace(data, ("C", 8))))
 
     def test_machine_receipts_deduplicate_and_handle_missing_peer(self):
         events = receipts()
@@ -238,6 +298,19 @@ class TraceTests(unittest.TestCase):
         for raw in ("1730000", "never-print", "private", "/Game/", "0xdeadbeef", "потерян"):
             self.assertNotIn(raw, text)
         return text
+
+    def test_deck_comparison_is_not_a_held_action(self):
+        initial = row("C", 20, "weld_gap", ID, CP, 0, 1, 2, 9, 10, -9)
+        s = self.trail([initial] + toss(), ("C", 20))
+        self.assertIn("вне допуска положение (0.9 см", s)
+        self.assertIn("без метки руки", s)
+        self.assertNotIn("H#", s)
+        for kind in (1, 2, 3):
+            held = row("C", 26, "weld_gap", *C, kind, 2, 9, 10, -9)
+            t = self.trail(toss() + [held], ("C", 26))
+            self.assertIn("после отпускания", t)
+            self.assertIn("1.0°", t)
+            self.assertIn("H#2", t)
 
     def test_vocabulary(self):
         for group in ("cargo", "recycle", "cable"):
