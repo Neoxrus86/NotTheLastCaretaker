@@ -107,6 +107,14 @@ To verify the main archive against the Git index, place the ZIP and its
     python tools/package.py --out PATH_TO_ARCHIVES --expect DEC1DA35 --verify
     python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect DEC1DA35
 
+To produce the single file for both players, use the approved launcher executable
+and its full SHA-256. The packager rebuilds both inner ZIPs in memory from the
+staged mod files and the supplied executable. It does not gather files from
+the output folder. Repeat the command with `--verify` to compare the ZIP and
+its checksum without writing.
+
+    python tools/package_launcher.py --share --exe PATH_TO_EXE --sha256 EXE_SHA256 --expect DEC1DA35 --out PATH_TO_ARCHIVES
+
 The wider check starts two hidden WPF windows and two loopback-only
 bridge processes. Its Lua fixture uses a separate temporary home for each
 player. The simulated game resolves only its synthetic save names with

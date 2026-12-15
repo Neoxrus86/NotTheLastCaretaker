@@ -2,6 +2,7 @@
 
 ## Sync Test 7 · DEC1DA35
 
+- Add a single optional For-Two bundle with the two original packages and Russian setup guides. The main ZIP now clarifies the single-save check. Its updated checksum is listed in the [README](README.md). Game files are unchanged by this guide revision.
 - Preserve unambiguous paths for Lua when importing a save from a Cyrillic profile under PowerShell 7. The launcher still uses Windows PowerShell.
 - Distinguish a closed mooring request window from a failed repair. The guest log says whether the original length matched.
 - Add a bounded comparison of roll and water clocks to [local diagnostics](docs/sync/diagnostics/README.md). The summary uses one complete host interval and omits ambiguous evidence.

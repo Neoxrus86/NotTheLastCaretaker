@@ -85,13 +85,12 @@ def checked_exe(path: Path, expected: str) -> bytes:
     return data
 
 
-def build(files: dict, exe: Path, expected: str, code: str) -> dict:
+def build(files: dict, exe: Path, expected: str, code: str, *, share: bool = False) -> dict:
     if not re.fullmatch(r"(?:[a-fA-F0-9]{8}|[a-fA-F0-9]{64})", code):
         raise ValueError("Expected a Lua fingerprint of 8 or 64 hex digits")
     data = checked_exe(exe, expected)
-    # Apply the main packager's complete index checks in memory. Never call
-    # its output routine with the main package or open a previous release ZIP.
-    version, _ = mod.build(files, expect=code)
+    # Build both archives in memory. Ignore any files in the output directory.
+    version, update = mod.build(files, expect=code)
     digest = mod.sha(data)
     name = f"NTLC-Sync-Test-7-Launcher-{version[:8]}-{digest[:8].upper()}.zip"
     if mod.PRIVATE.search(TEXT):
@@ -99,20 +98,82 @@ def build(files: dict, exe: Path, expected: str, code: str) -> dict:
     guide = TEXT.format(name=name, code=version[:8], digest=digest).encode("utf-8")
     payload = {EXE: data, "LICENSE": files["LICENSE"], GUIDE: guide}
     payload["SHA256SUMS"] = mod.sums(payload)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        for key, value in sorted(payload.items()):
-            entry = zipfile.ZipInfo(key, (1980, 1, 1, 0, 0, 0))
-            entry.create_system = 3
-            entry.external_attr = 0o100644 << 16
-            archive.writestr(entry, value)
-    with zipfile.ZipFile(buf) as archive:
-        if archive.namelist() != sorted(payload) or any(
-                archive.read(k) != v for k, v in payload.items()):
-            raise ValueError("Launcher ZIP verification failed")
-    result = {name: buf.getvalue()}
-    result[name + ".sha256"] = mod.sums(result)
-    return result
+    launcher = mod.zip_bundle(name, payload)
+    if share:
+        return share_bundle(update, launcher, version[:8], digest[:8].upper())
+    return launcher
+
+
+START = """Sync Test 7 · {code} · один хост и один гость на Windows
+
+Для обновления установленного NotTheLastCaretaker с Sync Test 6.
+Оба игрока используют одинаковую версию игры и один комплект.
+Для проверки возьмите копию мира. Подробности в INSTALL-RU.txt.
+
+1. Закройте игру, мост и лаунчер. Дождитесь синхронизации Steam.
+   Сделайте и проверьте резервные копии на обоих ПК по INSTALL-RU.txt.
+   Сохраните личные миры и профили гостя. При первом импорте или
+   несовпадении записи гостю нужен свободный ручной слот от 0 до 9.
+
+2. Сверьте контрольные суммы с опубликованными хостом. Каждый вложенный
+   ZIP распакуйте в отдельную папку вне игры. Не копируйте эту папку
+   целиком в игру. Настройки соединения остаются прежними.
+
+   Основное обновление для обоих игроков
+   {main}
+   SHA-256 {main_sum}
+
+   Замените Scripts целиком и CoopBridge.ps1 по INSTALL-RU.txt.
+   Гость может передать Codex текст CODEX-RU.txt и два файла основного
+   обновления, ZIP и его .sha256. Эта команда устанавливает только мод.
+
+   Дополнительный лаунчер
+   {addon}
+   SHA-256 {addon_sum}
+
+   После обновления мода следуйте INSTALL-LAUNCHER-RU.txt.
+   Штатный лаунчер сохраните. При блокировке нового используйте старый.
+   Пропускайте Update и Update now. Используйте доверенную сеть.
+
+3. Хост выбирает проверенную копию мира и нажимает Host. Гость нажимает
+   Join. Дождитесь Shared world verified у обоих или проверьте свежий
+   статус по INSTALL-RU.txt. После появления напарника подождите 20 с.
+   Сверьте содержимое одного ящика и проверьте свои рюкзаки. При разных
+   мирах прекратите обмен, сохраните журналы и не перезаписывайте мир.
+
+4. Перед выходом завершите обмен и печать, отпустите вещи, сверьте ящик.
+   Пять секунд ничего не трогайте. Хост сохраняет один раз в отдельном
+   ручном слоте. Оба остаются в игре до подтверждения профиля и минимум
+   пять секунд после записи. Если идёт проверка Check-Coop.ps1, дождитесь
+   её результата. В одном окне проверки нужна одна запись.
+
+   В журнале хоста ищите новую строку с номером этого слота вместо N
+   profile6 guest checkpoint confirmed for slot N
+
+   Без подтверждения прежнюю надёжную копию особенно важно сохранить.
+   Логи обоих игроков соберите до следующего запуска. Рюкзак гостя
+   можно проверить при следующей игре с тем же файлом мира хоста.
+"""
+
+
+def share_bundle(update, launcher, code, exe_code):
+    """Ship only freshly built archives, their checksums and the four guides."""
+    main, = (key for key in update if key.endswith(".zip"))
+    addon, = (key for key in launcher if key.endswith(".zip"))
+    guide = START.format(code=code, main=main, addon=addon, main_sum=mod.sha(update[main]),
+                         addon_sum=mod.sha(launcher[addon]))
+    if mod.PRIVATE.search(START):
+        raise ValueError("Unexpected private data in start guide")
+    payload = {"START-RU.txt": guide.encode("utf-8")}
+    for name, pair, docs in ((main, update, ("INSTALL-RU.txt", "CODEX-RU.txt")),
+                             (addon, launcher, (GUIDE,))):
+        if set(pair) != {name, name + ".sha256"} or pair[name + ".sha256"] != mod.sums({name: pair[name]}):
+            raise ValueError("Unexpected inner package contents")
+        payload.update(pair)
+        with zipfile.ZipFile(io.BytesIO(pair[name])) as archive:
+            for doc in docs:
+                payload[doc] = archive.read(doc)
+    return mod.zip_bundle(f"NTLC-Sync-Test-7-For-Two-{code}-{exe_code}.zip", payload)
 
 
 def main(argv=None):
@@ -122,8 +183,10 @@ def main(argv=None):
     parser.add_argument("--expect", required=True, help="Expected 8- or 64-digit Lua fingerprint")
     parser.add_argument("--out", type=Path, default=mod.ROOT / "dist", help="Destination directory")
     parser.add_argument("--verify", action="store_true", help="Check existing ZIP and checksum without writing")
+    parser.add_argument("--share", action="store_true",
+                        help="Package both updates and instructions in a single outer ZIP")
     args = parser.parse_args(argv)
-    result = build(mod.indexed(), args.exe, args.sha256, args.expect)
+    result = build(mod.indexed(), args.exe, args.sha256, args.expect, share=args.share)
     mod.output(args.out, result, args.verify)
     name = next(iter(result))
     print("Verified", name, "SHA256", mod.sha(result[name]))

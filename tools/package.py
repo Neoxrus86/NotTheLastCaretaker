@@ -137,6 +137,11 @@ def build(files, expect=None, trial=False):
             raise ValueError("Unresolved or missing instruction fields")
         payload[Path(doc).name] = text.encode()
     payload["SHA256SUMS"] = sums(payload)
+    return version, zip_bundle(name, payload)
+
+
+def zip_bundle(name, payload):
+    """Return deterministic archive bytes and their checksum for a vetted file set."""
     # Stored entries are identical across Python/zlib versions. No host metadata.
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
@@ -151,7 +156,7 @@ def build(files, expect=None, trial=False):
             raise ValueError("ZIP verification failed")
     result = {name: buf.getvalue()}
     result[name + ".sha256"] = sums(result)
-    return version, result
+    return result
 
 
 def output(folder, result, verify=False):

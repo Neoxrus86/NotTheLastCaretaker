@@ -100,6 +100,61 @@ class LauncherPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             pkg.build(self.files, self.exe, self.sha, self.code)
 
+    def test_share_keeps_exact_standalone_files(self):
+        ordinary = pkg.mod.build(self.files, self.code)[1]
+        addon = pkg.build(self.files, self.exe, self.sha, self.code)
+        combined = pkg.build(self.files, self.exe, self.sha, self.code, share=True)
+        self.assertEqual(combined, pkg.build(dict(reversed(list(self.files.items()))),
+                                             self.exe, self.sha.upper(), self.code[:8], share=True))
+        name = f"NTLC-Sync-Test-7-For-Two-{self.code[:8]}-{self.sha[:8].upper()}.zip"
+        self.assertEqual(set(combined), {name, name + ".sha256"})
+        self.assertEqual(combined[name + ".sha256"], pkg.mod.sums({name: combined[name]}))
+        guides = {"START-RU.txt", "INSTALL-RU.txt", "CODEX-RU.txt", pkg.GUIDE}
+        with zipfile.ZipFile(io.BytesIO(combined[name])) as share:
+            self.assertIsNone(share.testzip())
+            self.assertEqual(share.namelist(), sorted(set(ordinary) | set(addon) | guides))
+            start = share.read("START-RU.txt").decode("utf-8")
+            self.assertIn(self.code[:8], start)
+            for key, value in {**ordinary, **addon}.items():
+                self.assertEqual(share.read(key), value)
+                if key.endswith(".zip"):
+                    self.assertIn(key, start)
+                    self.assertIn(digest(value), start)
+                    with zipfile.ZipFile(io.BytesIO(value)) as inner:
+                        for doc in guides.intersection(inner.namelist()):
+                            self.assertEqual(share.read(doc), inner.read(doc))
+
+    def test_share_ignores_output_neighbors_and_verifies(self):
+        self.out.mkdir()
+        companion = self.out / "unrelated.log"
+        companion.write_bytes(b"leave this file alone")
+        args = self.args + ["--share"]
+        with patch.object(pkg.mod, "indexed", return_value=self.files), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                pkg.main(args + ["--verify"])
+            pkg.main(args)
+            pkg.main(args + ["--verify"])
+            archive, = self.out.glob("*.zip")
+            self.assertEqual(len(list(self.out.iterdir())), 3)
+            with zipfile.ZipFile(archive) as content:
+                self.assertNotIn(companion.name, content.namelist())
+            archive.write_bytes(b"changed")
+            for extra in ([], ["--verify"]):
+                with self.assertRaises(ValueError):
+                    pkg.main(args + extra)
+            self.assertEqual(companion.read_bytes(), b"leave this file alone")
+            self.assertEqual(archive.read_bytes(), b"changed")
+
+    def test_share_rejects_extra_files_and_inconsistent_checksum(self):
+        update = pkg.mod.build(self.files, self.code)[1]
+        addon = pkg.build(self.files, self.exe, self.sha, self.code)
+        bad = dict(update)
+        bad[next(k for k in bad if k.endswith(".sha256"))] = b"unknown"
+        for changed in (bad, {**update, "unrelated.txt": b"unknown"}):
+            with self.assertRaises(ValueError):
+                pkg.share_bundle(changed, addon, self.code[:8], self.sha[:8])
+
     def test_verify_and_no_overwrites(self):
         with patch.object(pkg.mod, "indexed", return_value=self.files), \
                 contextlib.redirect_stdout(io.StringIO()):

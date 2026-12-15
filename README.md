@@ -14,8 +14,11 @@ The guest imports a copy of the host world. The two local slot numbers may diffe
 
 | Archive | SHA-256 |
 |---|---|
-| `NTLC-Sync-Test-7-DEC1DA35.zip` for both players | `daf7d429d19ecdfaa001acc2a863fd432d3cedc445737d017a1624c89dc42df1` |
+| `NTLC-Sync-Test-7-For-Two-DEC1DA35-E02C52D1.zip` · both archives and Russian guides | `079d82b787aff4f2b423874265e08a4f0b901ef1333ddd3345bfb1023ab24e99` |
+| `NTLC-Sync-Test-7-DEC1DA35.zip` for both players | `6e7b98da56cc1e0faccd9f7cea60af04e69c219ad12e9dae611582f1bd88ee31` |
 | `NTLC-Sync-Test-7-Launcher-DEC1DA35-E02C52D1.zip` with optional launcher 1.1.0-sync7 | `9069dc227ba564751d09c6d96c34ef4756031405e2375287146f682ff0ee65cf` |
+
+For a single download, use the **For-Two** bundle. Read `START-RU.txt`, then unpack each inner ZIP in its own directory. Keep the original launcher. The second launcher is optional.
 
 These checksums refer to the tested packages. The [packager](tools/package.py) builds from the Git index. Reproducing the [launcher archive](tools/package_launcher.py) requires the same executable. Recompiling the Windows application can change its checksum.
 
