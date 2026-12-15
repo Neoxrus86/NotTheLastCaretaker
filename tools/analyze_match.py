@@ -93,6 +93,10 @@ HEADER = re.compile(r"\[[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) "
                     r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{7}\] \[Lua\] \[Coop\] ")
 TRAVEL = re.compile(r"autoload: loading ([0-9]{17}|<account>)/\1_(?:AutoSave_0|[0-9]): (true|false|nil)")
 ACK = re.compile(r"profile6 guest checkpoint (confirmed|skipped)(?: for slot (?:AutoSave_0|[0-9]))?")
+LEVEL = r"[0-9]{1,8}\.[0-9]{3}"
+ALIGNED = re.compile(rf"water5 guest aligned once delta=({LEVEL})s before=({LEVEL}) after=({LEVEL})")
+WIDE = re.compile(r"water7 guest wide step_ms=(?:1[2-9]|[23][0-9]|4[0-5])")
+PROBE = re.compile(rf"water5 guest level=({LEVEL}) hostEstimate={LEVEL} difference=-?{LEVEL}s rtt=0\.[0-9]{{3}}s")
 END = re.compile(r"session7 (BLOCKED|BAD_SAVE|REUSED|WORLD_CHANGED|PEER_CHANGED) (.+)"
                  r"\. Close both games and bridges, then share the save again\.")
 EXACT = {
@@ -174,7 +178,9 @@ PREFIXES = {
     "recycler": ("recycler7 unexpected guest output retained locally,", "recycler7 readback expired ",
                  "recycler7 guest menu input is local,", "recycler7 output observer unavailable,"),
     "quest": ("quests unconfirmed ",),
-    "cable": ("cable7 length unconfirmed,", "cable7 mooring final sockets not confirmed", "cable error: "),
+    "cable_stop": ("cable7 stopped: ",),
+    "cable": ("cable7 length unconfirmed,", "cable7 length final readback unconfirmed,",
+              "cable7 mooring final sockets not confirmed", "cable7 socket requires a physical cable", "cable error: "),
     "clock": ("clock guest write failed ", "clock tick failed:", "water5 guest level change not verified,"),
     "record": ("skipped record ",),
     "snapshot": ("snapshot failed: ",),
@@ -186,7 +192,8 @@ for key, variants in PREFIXES.items():
         BY_MODULE.setdefault(prefix.partition(" ")[0], []).append((prefix, key))
 PAUSES = {"no_reply", "offline", "recheck", "pause", "guest_pause"}
 HOST = {"hull_host", "host_wait", "host_clock", "offer", "offer_issue", "confirmed", "skipped"}
-GUEST = {"guest_wait", "guest_pause", "import", "slot", "written", "not_written", "restored", "absent", "restore_issue"}
+GUEST = {"guest_wait", "guest_pause", "import", "slot", "written", "not_written", "restored", "absent", "restore_issue",
+         "wave_aligned", "wave_wide"}
 STATES = {
     "start": "проверка выбранного сохранения", "menu": "ожидание меню",
     "guest_wait": "ожидание хоста", "import": "проверка импорта", "local": "ожидание второй игры",
@@ -199,6 +206,15 @@ STATES = {
 def category(message):
     if message in EXACT:
         return EXACT[message]
+    # The throttled water5 drift log can describe the very same wide step.
+    if message.startswith("water7 guest wide ") and WIDE.fullmatch(message):
+        return "wave_wide"
+    if message.startswith("water5 guest aligned once ") and (m := ALIGNED.fullmatch(message)):
+        delta, before, after = map(float, m.groups())
+        # The readback tolerance in wave_clock.lua plus rounding to three decimals.
+        if (.075 <= delta <= 300 and before < after <= 1e7
+                and abs(after - before - delta) <= min(.035, delta * .25) + .0016):
+            return "wave_aligned"
     if message.startswith("cargo7 "):
         reason, _, details = message[7:].partition(" id=")
         if reason in GRIP_NOTICES and GRIP_DETAILS.fullmatch(details):
@@ -334,15 +350,40 @@ class HullWindows:
 
     def __init__(self, counts):
         self.counts = counts
-        self.ready = None
+        self.ready = self.latest = None
+        self.sparse_blocked = False
         self.cut()
 
     def cut(self):
         self.previous = None
         self.roll_run = self.phase_run = 0
+        self.sparse_anchor = False
+        self.sparse_high = set()
+
+    def sparse(self, gap, pairs, phase, roll):
+        # Count whole summaries, never extrapolate across their gaps.
+        c = self.counts
+        c["sparse_windows"] += 1
+        c["sparse_pairs"] += pairs
+        c["sparse_late"] += gap > 15
+        for key, high in (("sparse_phase", phase >= .5), ("sparse_roll", roll >= 1)):
+            if high:
+                c[key] += 1
+                c[key + "_pairs"] += pairs
+                c[key + "_groups"] += key not in self.sparse_high
+                self.sparse_high.add(key)
+            else:
+                self.sparse_high.discard(key)
 
     def observe(self, line, message, event):
         if event != "ready" and not message.startswith("hull7 pairs="):
+            if event in ("start", "menu", "host_clock"):
+                self.sparse_blocked = False
+            elif event in GUEST or message == "world session closed":
+                self.sparse_blocked = True
+            if self.sparse_blocked or message == "hull7" or message.startswith("hull7 "):
+                self.sparse_anchor = False
+                self.sparse_high.clear()
             if message.startswith("session7 ") or event in ("travel", "import", "local", "load_failed"):
                 self.ready = None
                 self.cut()
@@ -369,14 +410,26 @@ class HullWindows:
         pairs, opposite, tilted, grid, phase, roll = sample
         previous = self.previous
         self.previous = now
+        # A copied block may include READY itself. Keep the latest eligible
+        # timestamp in this file across cuts, without comparing two files.
+        prior_ok = self.sparse_anchor and previous == self.latest
+        self.sparse_anchor = self.ready is not None and not self.sparse_blocked
+        if self.sparse_anchor and (self.latest is None or now > self.latest):
+            self.latest = now
         # After READY the first report may contain a single pair. The next
         # can still include the initial one-time alignment. Require a prior
         # report on the same link and normal cadence for each counted window.
-        if (self.ready is None or previous is None or pairs < 5
-                or (now - self.ready).total_seconds() < 20 or (previous - self.ready).total_seconds() < 9
-                or not 9 <= (now - previous).total_seconds() <= 15):
+        warm = (self.ready is not None and previous is not None
+                and (now - self.ready).total_seconds() >= 20 and (previous - self.ready).total_seconds() >= 9)
+        gap = (now - previous).total_seconds() if warm else 0
+        if pairs < 5 or not 9 <= gap <= 15:
             self.roll_run = self.phase_run = 0
+            if prior_ok and self.sparse_anchor and 9 <= gap <= 30:
+                self.sparse(gap, pairs, phase, roll)
+            else:
+                self.sparse_high.clear()
             return
+        self.sparse_high.clear()
         counts["hull_windows"] += 1
         if grid and grid[0] >= 5:
             meters, amount, capacity = grid
@@ -413,6 +466,17 @@ def hull_report(counts):
             + series("phase") + ".\n  Направление крена — " + signs + ".")
 
 
+def sparse_report(counts):
+    parts = [f"  Вне строгой выборки корпуса — поздних сводок {counts['sparse_windows']}, "
+             f"пар {counts['sparse_pairs']}"]
+    if counts["sparse_late"]:
+        parts[0] += f", промежутков свыше 15 с — {counts['sparse_late']}"
+    for key, label in (("sparse_phase", "Разница времени волн от 0,5 с"), ("sparse_roll", "Разница крена от 1°")):
+        if counts[key]:
+            parts.append(f"{label} — сводок {counts[key]}, пар {counts[key + '_pairs']}, групп {counts[key + '_groups']}")
+    return ". ".join(parts) + "."
+
+
 def grid_report(counts):
     pairs = counts["grid_pairs"]
     if not pairs:
@@ -440,7 +504,16 @@ def scan(stream, size):
     counts = Counter()
     hull = HullWindows(counts)
     last = None
-    confirmed = paused = False
+    confirmed = paused = waiting_snapshot = False
+    probe_level = None
+
+    def partial():
+        nonlocal confirmed, paused, waiting_snapshot, probe_level
+        confirmed = paused = waiting_snapshot = False
+        probe_level = None
+        counts["partial"] += 1
+        hull.cut()
+
     used = rows = 0
     while used < size:
         rows += 1
@@ -451,45 +524,63 @@ def scan(stream, size):
             raise Unsupported
         used += len(raw)
         if len(raw) > LINE_LIMIT:
-            counts["partial"] += 1
-            hull.cut()
+            partial()
             while raw and not raw.endswith(b"\n") and used < size:
                 raw = stream.readline(LINE_LIMIT + 1)
                 used += len(raw)
             continue
         if not raw.endswith(b"\n"):
-            counts["partial"] += 1
-            hull.cut()
+            partial()
             continue
         if b"[Coop]" not in raw:
             continue
         try:
             line = raw.decode("utf-8-sig" if rows == 1 else "utf-8").rstrip("\r\n")
         except UnicodeError:
-            counts["partial"] += 1
-            hull.cut()
+            partial()
             continue
         match = HEADER.match(line)
         if not match or "\x00" in line:
-            counts["partial"] += 1
-            hull.cut()
+            partial()
             continue
         message = line[match.end():]
         event = category(message)
         hull.observe(line, message, event)
+        if message.startswith("session7 ") or event in ("travel", "import", "local", "load_failed"):
+            waiting_snapshot = False
+            probe_level = None
+        if waiting_snapshot and message == "snapshot: peer responded":
+            counts["resume_snapshot"] += 1
+            waiting_snapshot = False
+        if event in ("wave_aligned", "wave_wide"):
+            probe_level, counts["wave_follow"] = -1, 0
+            if event == "wave_wide":
+                counts["wide_ms"] += int(message.rpartition("=")[2])
+        elif event == "clock":
+            probe_level = None
+        elif probe_level is not None and (m := PROBE.fullmatch(message)) and float(m[1]) > probe_level:
+            counts["wave_follow"] += 1
+            probe_level = float(m[1]) if counts["wave_follow"] < 2 else None
         if not event:
             if message.startswith("session7 "):
+                confirmed = paused = False
+                counts["unknown"] += 1
+            elif message.startswith(("water7 guest wide ", "water5 guest aligned once ")):
+                probe_level = None
                 counts["unknown"] += 1
             continue
         counts["recognized"] += 1
         counts[event] += 1
-        if message.startswith(("session7 ", "slot7 ", "cargo7 ", "xp7 ", "build7 ", "phone7 ", "recycler7 ", "cable7 ", "enemy7 ")):
+        if event == "confirmed" and " for slot " in message:
+            counts["ack_auto" if message.endswith("AutoSave_0") else "ack_manual"] += 1
+        if message.startswith(("session7 ", "slot7 ", "cargo7 ", "xp7 ", "build7 ", "phone7 ", "recycler7 ",
+                               "cable7 ", "enemy7 ", "water7 ")):
             counts["version"] += 1
         if event in ("start", "menu", "travel", "guest_wait", "import", "local"):
             if counts["ready"]:
                 counts["multiple"] = 1
             confirmed = paused = False
-        if event in ("closed", "changed", "blocked", "bad_save", "reused"):
+        if event in ("closed", "changed", "blocked", "bad_save", "reused", "load_failed"):
             confirmed = paused = False
         if event in PAUSES:
             paused = True
@@ -500,6 +591,7 @@ def scan(stream, size):
         if event == "ready":
             if confirmed and paused:
                 counts["resumed"] += 1
+                waiting_snapshot = True
             confirmed, paused = True, False
     if used != size or stream.read(1) or not counts["recognized"]:
         raise Unsupported
@@ -507,7 +599,8 @@ def scan(stream, size):
 
 
 SAVES = {
-    "offer": "запросы от хоста", "confirmed": "ответы гостя с подтверждением", "written": "местные записи",
+    "offer": "запросы от хоста", "confirmed": "ответы гостя с подтверждением",
+    "ack_manual": "из них для ручных сохранений", "ack_auto": "из них для автосохранений", "written": "местные записи",
     "restored": "восстановления", "absent": "нет точки для этого сохранения",
     "skipped": "гость пропустил запись", "not_written": "местная запись пропущена",
     "offer_issue": "проблемы при проверке сохранения хоста", "restore_issue": "восстановление не подтверждено",
@@ -515,6 +608,7 @@ SAVES = {
 LINK = {
     "pauses": "паузы", "offline": "мост вне связи", "no_reply": "нет живого ответа",
     "recheck": "проверки после переподключения", "resumed": "повторные подтверждения после паузы",
+    "resume_snapshot": "из них с ответом на запрос снимка",
     "closed": "выгрузка мира", "snapshot": "проблемы с получением снимка",
 }
 XP = {
@@ -570,6 +664,7 @@ ALERTS = {
     "chest": "обмен с ящиком приостановлен", "transfer": "ошибка переноса вещей",
     "inventory": "возврат инвентаря не подтверждён", "build": "проверка постройки не пройдена",
     "recycler": "требуется проверка измельчителя", "cable": "проблема со сверкой троса или кабеля",
+    "cable_stop": "управление тросом остановлено",
     "enemy_contact": "контакт не подтверждён сверкой противников",
     "enemy_kill": "гибель противника не подтверждена",
     "quest": "задание не подтверждено", "clock": "ошибка синхронизации времени или воды",
@@ -610,6 +705,16 @@ def report(number, counts, last):
     lines.append("  Связь — " + (items(LINK) or "отметки о паузе или разрыве не найдены") + ".")
     lines.append("  Контрольные точки рюкзака гостя — " + (items(SAVES) or "нет отметок") + ".")
     lines.append(hull_report(counts))
+    if counts["sparse_windows"]:
+        lines.append(sparse_report(counts))
+    if counts["wave_aligned"] or counts["wave_wide"]:
+        parts = []
+        if counts["wave_aligned"]:
+            parts.append(f"первичное выравнивание подтверждено ({counts['wave_aligned']})")
+        if counts["wave_wide"]:
+            parts.append(f"шаги при повышенной задержке ({counts['wave_wide']}), суммарно {counts['wide_ms']} мс")
+        note = " Для оценки пока мало последующих замеров." if counts["wave_follow"] < 2 else ""
+        lines.append("  Время волн у гостя — " + ", ".join(parts) + "." + note)
     if counts["hull_windows"]:
         lines.append(grid_report(counts))
     if counts["night_pause"]:

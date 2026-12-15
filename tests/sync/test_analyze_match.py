@@ -509,6 +509,164 @@ class AnalyzeMatchTests(unittest.TestCase):
         self.assertIn("сверка отменена (1)", text)
         self.assertNotIn("получено подтверждение", text)
 
+    def test_guest_wave_steps_do_not_include_initial_drift_or_verified(self):
+        probe = "water5 guest level=91.232 hostEstimate=91.243 difference=-0.011s rtt=0.274s"
+        self.raw.write_bytes(log(HOST, READY, probe.replace("guest ", "guest seq=4 ")))
+        self.archive(log(READY, "water5 guest aligned once delta=6.765s before=41.233 after=47.998",
+                         "water7 guest wide step_ms=12", "water7 guest wide step_ms=45",
+                         "water5 guest drift delta=0.045s before=81.105 after=81.150",
+                         "water7 guest verified step_ms=45 local_loss_ms=951", probe, probe.replace("91.", "99.")))
+        host, guest = self.run_tool(self.raw, self.zip).split("Журнал 2")
+        self.assertNotIn("Время волн у гостя", host)
+        self.assertIn("признаки гостя", guest)
+        self.assertIn("первичное выравнивание подтверждено (1)", guest)
+        self.assertIn("шаги при повышенной задержке (2), суммарно 57 мс", guest)
+        for hidden in ("мало последующих", "Требуют внимания", "91.232", "6.765", "951", "water7"):
+            self.assertNotIn(hidden, guest)
+
+    def test_wave_follow_does_not_cross_a_pause_bad_line_or_new_step(self):
+        step = "water7 guest wide step_ms=19"
+        probe = "water5 guest level=60.112 hostEstimate=60.126 difference=-0.014s rtt=0.305s"
+        later = probe.replace("60.", "68.")
+        for tail in (log(OFFLINE, RECHECK, READY, later), log(step, later), log(probe),
+                     log("bad", later).replace(b"bad", b"\xff")):
+            self.raw.write_bytes(log(READY, step, probe) + tail)
+            text = self.run_tool(self.raw)
+            self.assertIn("мало последующих замеров", text)
+            self.assertNotIn("первичное выравнивание подтверждено", text)
+
+    def test_initial_alignment_and_ordinary_path_without_wide_steps(self):
+        ordinary = ("water5 guest drift delta=0.045s before=81.105 after=81.150",
+                    "water7 guest verified step_ms=45 local_loss_ms=951")
+        self.raw.write_bytes(log(GUEST, READY, *ordinary))
+        self.assertNotIn("Время волн у гостя", self.run_tool(self.raw))
+        self.raw.write_bytes(log(READY, "water5 guest aligned once delta=0.125s before=12.331 after=12.456", *ordinary))
+        text = self.run_tool(self.raw)
+        self.assertIn("первичное выравнивание подтверждено (1)", text)
+        self.assertNotIn("шаги при повышенной задержке", text)
+        self.assertNotIn("суммарно", text)
+
+    def test_wave_invalid_steps_and_error_do_not_imply_alignment(self):
+        fake = "water5 guest aligned once delta=1.203s before=72.005 after=72.005"
+        step = "water7 guest wide step_ms="
+        self.raw.write_bytes(log(READY, fake, "water5 guest level change not verified, further corrections disabled",
+                                 *(step + x for x in ("11", "46", "012", "-12", "45 " + MARKER, "4" * 1000)),
+                                 "name tag: " + step + "34") + log(step + "26").rstrip(b"\n"))
+        text = self.run_tool(self.raw)
+        self.assertNotIn("Время волн у гостя", text)
+        self.assertIn("ошибка синхронизации времени или воды (1)", text)
+        self.assertIn("неполные", text)
+
+    def test_resume_counts_at_most_one_response_before_next_boundary(self):
+        reply = "snapshot: peer responded"
+        self.raw.write_bytes(log(READY, reply, OFFLINE, reply, READY, reply, reply, OFFLINE, READY, OFFLINE, reply))
+        text = self.run_tool(self.raw)
+        self.assertIn("повторные подтверждения после паузы (2)", text)
+        self.assertIn("из них с ответом на запрос снимка (1)", text)
+        self.raw.write_bytes(log(READY, OFFLINE, READY, START, reply))
+        self.assertNotIn("с ответом на запрос снимка", self.run_tool(self.raw))
+
+    def test_ack_types_hide_slots_and_ignore_rejections(self):
+        ack = "profile6 guest checkpoint confirmed"
+        self.raw.write_bytes(log(READY, ack, ack + " for slot 8", ack + " for slot AutoSave_0",
+                                 "profile6 guest checkpoint skipped for slot 8", ack + " for slot 8 " + MARKER))
+        text = self.run_tool(self.raw)
+        self.assertIn("ответы гостя с подтверждением (3)", text)
+        self.assertIn("из них для ручных сохранений (1)", text)
+        self.assertIn("из них для автосохранений (1)", text)
+        self.assertNotIn("8", text)
+        self.assertNotIn("AutoSave", text)
+
+    def test_stopped_cable_is_not_the_same_as_missing_length_confirmation(self):
+        self.raw.write_bytes(log(READY, "cable7 stopped: " + MARKER, "cable7 mooring final unchanged",
+                                 "cable7 length final readback unconfirmed, no retry"))
+        text = self.run_tool(self.raw)
+        self.assertIn("управление тросом остановлено (1)", text)
+        self.assertIn("проблема со сверкой троса или кабеля (1)", text)
+
+    def test_sparse_coverage_template_keeps_the_strict_sample_intact(self):
+        # Synthetic timings and values. Match aggregate coverage only.
+        rows = at(0, HOST) + at(0, READY) + at(1, hull(n=1, opposite="0/0")) + at(11, hull(n=8))
+        regular = [(10, 6)] * 9 + [(10, 5)]
+        sparse = [(10, 3)] * 17 + [(10, 2)] * 4 + [(18, 3)] * 4 + [(18, 2)]
+        raised = [(10, 3), (17, 2), (10, 4), (18, 2), (28, 6), (11, 3), (12, 3), (10, 4), (10, 3)]
+        second = 11
+        for group, phase in ((regular, "0.250"), (sparse, "0.250"), (raised, "0.675")):
+            for delay, n in group:
+                second += delay
+                rows += at(second, hull("0.300", phase, "0/0", n))
+        self.archive(rows)
+        counts, _ = reader.analyze(self.zip)
+        self.assertEqual((counts["hull_host"], counts["hull_windows"], counts["grid_pairs"]), (47, 10, 59))
+        text = self.run_tool(self.zip)
+        self.assertIn("разница времени волн от 0,5 с — 0 из 10", text)
+        self.assertIn("поздних сводок 35, пар 103, промежутков свыше 15 с — 8", text)
+        self.assertIn("Разница времени волн от 0,5 с — сводок 9, пар 30, групп 1", text)
+        self.assertNotIn("Разница крена от 1° — сводок", text)
+        self.assertNotIn("0.675", text)
+
+    def test_sparse_thresholds_count_pairs_once_and_split_groups_independently(self):
+        rows = at(0, READY) + at(10, hull())
+        for t, n, roll, phase in ((20, 2, "1.000", "0.500"), (30, 4, "0.999", "0.500"),
+                                  (40, 7, "1.000", "0.500"), (50, 1, "1.000", "0.500"),
+                                  (60, 3, "1.000", "0.499"), (70, 2, "1.000", "0.500")):
+            rows += at(t, hull(roll, phase, "0/0", n))
+        self.raw.write_bytes(rows)
+        text = self.run_tool(self.raw)
+        self.assertIn("разница времени волн от 0,5 с — 1 из 1", text)
+        self.assertIn("поздних сводок 5, пар 12", text)
+        self.assertIn("Разница времени волн от 0,5 с — сводок 4, пар 9, групп 3", text)
+        self.assertIn("Разница крена от 1° — сводок 4, пар 8, групп 2", text)
+
+    def test_sparse_boundaries_and_long_holes(self):
+        sample = hull(n=4, opposite="0/0")
+        self.raw.write_bytes(at(0, READY) + at(11, hull()) + at(20, sample) + at(35, hull())
+                             + at(51, hull()) + at(81, hull()) + at(112, sample) + at(122, sample))
+        text = self.run_tool(self.raw)
+        self.assertIn("разница крена от 1° — 1 из 1", text)
+        self.assertIn("поздних сводок 4, пар 28, промежутков свыше 15 с — 2", text)
+        self.assertIn("Разница крена от 1° — сводок 4, пар 28, групп 3", text)
+
+    def test_sparse_pause_reconnect_and_damaged_records_never_join_groups(self):
+        sample = hull(n=3, opposite="0/0")
+        first = at(0, READY) + at(10, hull()) + at(20, sample)
+        for boundary in (at(21, OFFLINE) + at(31, sample) + at(32, READY),
+                         at(22, START) + at(32, READY), at(32, sample + " " + MARKER), at(32, "hull7 pai"),
+                         at(32, sample).replace(b"[Coop]", b"[Coop]\xff")):
+            self.raw.write_bytes(first + boundary + at(42, sample) + at(52, sample))
+            text = self.run_tool(self.raw)
+            self.assertIn("Разница времени волн от 0,5 с — сводок 2, пар 6, групп 2", text)
+            self.assertIn("недостаточно данных для сравнения", text)
+
+    def test_sparse_does_not_use_unanchored_old_or_foreign_reports(self):
+        sample = hull(n=3, opposite="0/0")
+        header = at(0, READY) + at(10, hull())
+        for rows in (at(10, hull()) + at(20, sample), at(0, READY) + at(30, sample),
+                     at(0, READY) + at(8, hull()) + at(20, sample), header + at(19, sample),
+                     header + at(20, hull()), header + at(41, sample),
+                     header + at(11, OFFLINE) + at(20, sample) + at(30, sample),
+                     at(0, GUEST) + header + at(20, sample), header + at(20, sample + " " + MARKER),
+                     header + at(11, "world session closed") + at(20, sample) + at(30, sample)):
+            self.raw.write_bytes(rows)
+            self.assertNotIn("Вне строгой выборки", self.run_tool(self.raw))
+        self.raw.write_bytes(header + at(20, sample) + at(20, sample) + at(10, hull()) + at(20, sample))
+        self.assertIn("поздних сводок 1, пар 3", self.run_tool(self.raw))
+
+    def test_sparse_copied_block_and_separate_files_do_not_combine(self):
+        block = at(0, READY) + at(10, hull()) + at(20, hull(n=3, opposite="0/0"))
+        self.raw.write_bytes(block + block)
+        self.archive(block)
+        text = self.run_tool(self.raw, self.zip)
+        self.assertEqual(text.count("поздних сводок 1, пар 3"), 2)
+        self.assertEqual(text.count("Разница крена от 1° — сводок 1, пар 3, групп 1"), 2)
+
+    def test_sparse_low_values_show_coverage_only(self):
+        self.raw.write_bytes(at(0, READY) + at(10, hull()) + at(20, hull("0.999", "0.499", "0/0", 1)))
+        text = self.run_tool(self.raw)
+        self.assertIn("поздних сводок 1, пар 1", text)
+        self.assertNotIn("— сводок", text)
+        self.assertNotIn("Бортовая сеть", text)
+
     def test_only_archive_root_log_is_read(self):
         self.archive(log(START), zipfile.ZIP_STORED)
         calls = []

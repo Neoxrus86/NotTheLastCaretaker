@@ -43,7 +43,7 @@ Never commit personal saves, credentials or runtime logs.
 Use Python 3 and Lua 5.4 through Lupa. From the repository root, the following
 commands select the release and run individual regressions or the entire set.
 
-    python tests/sync/run.py --expect 872020B5
+    python tests/sync/run.py --expect C523951E
     python tests/sync/run.py --suite startup_chest_spec.lua
     python tests/sync/run.py --suite cargo7_spec.lua
     python tests/sync/run.py --suite night_sparse_spec.lua
@@ -67,8 +67,8 @@ clean checkout. Use Windows PowerShell 5.1 and PowerShell 7 for the last two che
 To verify the main archive against the Git index, place the ZIP and its
 `.sha256` file in a separate folder, then run these commands with your paths.
 
-    python tools/package.py --out PATH_TO_ARCHIVES --expect 872020B5 --verify
-    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 872020B5
+    python tools/package.py --out PATH_TO_ARCHIVES --expect C523951E --verify
+    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect C523951E
 
 The wider check starts two hidden WPF windows and two loopback-only
 bridge processes. It simulates game state in Lua. A successful result

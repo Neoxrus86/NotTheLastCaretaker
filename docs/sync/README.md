@@ -14,8 +14,8 @@
 
 | Файл | SHA-256 архива |
 |---|---|
-| `NTLC-Sync-Test-7-872020B5.zip` для обоих | `0a095c975e3e7c966c287e5a005fdd965910297370f813aaec46bee56cc2ea08` |
-| `NTLC-Sync-Test-7-Launcher-872020B5-F4A3AA0A.zip` с лаунчером 1.1.0-sync7 | `8662e1cfdfa073204288946820ab6f3fed5fe1777f582fbc0a0a76758e6dfe31` |
+| `NTLC-Sync-Test-7-C523951E.zip` для обоих | `02286f91f16b987a770e0a2f176d73cc20d740382d40cb3c5a7ff063bfffa323` |
+| `NTLC-Sync-Test-7-Launcher-C523951E-F4A3AA0A.zip` с лаунчером 1.1.0-sync7 | `b228f4de1eb7e8be403f991bfb535270adde1eef99d50d6d473c6aec84453d06` |
 
 Здесь указаны контрольные суммы проверенных комплектов. Исходники можно собрать [из индекса Git](../../tools/package.py). Для воспроизведения [архива лаунчера](../../tools/package_launcher.py) нужен тот же EXE. При самостоятельной компиляции его SHA-256 может измениться.
 

@@ -48,6 +48,7 @@ end
 function T:reset(net,w,p,now)
  local d=self.debt
  if not (d and net and proved(d.transition,d,self,now,w,p,net)) then self.debt=nil end
+ self.slowSeq=nil
  self.vNext=0
  if self.meter then self.meter:reset() end
  self.start,self.role,self.wid,self.water,self.lib=nil,nil,nil,nil,nil
@@ -100,8 +101,9 @@ function T:receive(f,role,now)
      and now>=self.asked.t and now-self.asked.t<.15 and now>=self.vNext then
    self.asked.check=true
   elseif op=="waterV" and role=="C" and self.probe and self.probe.ask and self.probe.seq==seq
-     and now>=self.probe.t and now-self.probe.t<=.25 then
-   self.probe.health=true
+     and now>=self.probe.t then
+   if now-self.probe.t<=.25 then self.probe.health=true end
+   if self.probe.wideAsk and now-self.probe.t<=.45 then self.probe.wide=true end
   end
   return true
  end
@@ -121,7 +123,7 @@ function T:receive(f,role,now)
   local remote,latency=decimal(f[3]),now-self.probe.t
   if remote and latency>=0 and latency<.65 then
    sample(self,now,latency)
-   self.reply={seq=seq,value=remote,t=now,rtt=latency,health=self.probe.health,approved=f[4]=="1",denied=f[4]=="0"}
+   self.reply={seq=seq,value=remote,t=now,rtt=latency,health=self.probe.health,wide=self.probe.wide,approved=f[4]=="1",denied=f[4]=="0"}
    self.probe=nil
   end
  elseif op=="waterA" and role=="H" and #f==5 and seq<=self.latest and seq>(self.lastAck or 0) then
@@ -144,6 +146,10 @@ local function accept(self,x,now,w,p,seconds,send,net)
  local host=x.value+x.rtt*.5+(now-x.t)
  local err=host-seconds
  local prev=self.last
+ -- A single fast reply can inherit the bias of up to four slower ones.
+ -- Keep useful samples on links fluctuating around 250 ms, but do not
+ -- let that mixed estimate advance beyond the current raw host reading.
+ if self.guarded and self.locked and x.rtt>.25 then self.slowSeq=x.seq end
  self.last={value=x.value,own=seconds,at=now,seq=x.seq}
  -- Acknowledge every measured probe so the host can also maintain a fresh
  -- estimate. Diagnostic output remains rate-limited as before.
@@ -167,7 +173,7 @@ local function accept(self,x,now,w,p,seconds,send,net)
   return
  end
  local extra=d and self.locked and self.verified==self.wid and proved(d.evaluate,d,now,seconds,x)
- local extended=false
+ local extended,wide=false,false
  if not self.locked and (self.adjusted==self.wid or now-(self.initialAt or self.start)>35 or seconds>95) then return end
  if not prev or x.seq~=prev.seq+1 or x.value<=prev.value or seconds<=prev.own or now-prev.at>2.5 or now-prev.at<.2
      or math.abs(x.value-prev.value-(now-prev.at))>.18 or math.abs(seconds-prev.own-(now-prev.at))>.18 then
@@ -185,11 +191,16 @@ local function accept(self,x,now,w,p,seconds,send,net)
  if self.locked then
   -- A slow host frame can erase the deficit seen in the previous probes.
   -- The newest measurement must still support this forward-only step.
-  extended=shift>.85
-  if shift<.040 or (extended and extra~=.045) or now<self.throttle or x.rtt>.25 or err<=.025 then return end
+  if x.rtt>.25 then
+   wide=self.guarded and x.wide and x.rtt<=.45 and type(extra)=="number" and extra>=.012 and extra<=.045
+       and d and d.wide and d.wide.pass==now
+   if not wide then return end
+  end
+  extended=not wide and shift>.85
+  if shift<.040 or (extended and extra~=.045) or now<self.throttle or err<=.025 then return end
   while self.trims[1] and now-self.trims[1]>=60 do table.remove(self.trims,1) end
   if #self.trims>=8 then return end
-  shift=math.min(shift-.013,err-.010,.045)
+  shift=math.min(shift-.013,err-.010,wide and extra or .045)
  elseif math.abs(shift)<.075 then
   self.adjusted,self.locked,self.history=self.wid,true,{}
   self.verified=self.wid
@@ -210,9 +221,14 @@ local function accept(self,x,now,w,p,seconds,send,net)
  local lib=self.lib
  local t0=lib:GetWorldTimeSeconds(w)
  if not time(t0) or math.abs(t0-seconds)>.065 or shift<0 or shift>MAX_FORWARD then return end
+ local mixed=self.locked and self.slowSeq and x.seq-self.slowSeq<5
+ if wide or mixed then
+  shift=math.min(shift,x.value-t0-.012)
+  if shift<.012 then return end
+ end
  -- Recheck immediately before every write, including ordinary trims
  -- after an extended step and the initial one-time alignment.
- if self.guarded and not (d and proved(d.current,d,now,w,p,net,t0,seconds,extended)) then
+ if self.guarded and not (d and proved(d.current,d,now,w,p,net,t0,seconds,extended,wide)) then
   discard(self);return
  end
  local trim=self.locked
@@ -227,7 +243,14 @@ local function accept(self,x,now,w,p,seconds,send,net)
   self.log("water5 guest level change not verified, further corrections disabled")
  else
   self.verified,self.skip=self.wid,nil
-  if extended then
+  if not trim and d and self.guarded and (self:lead(now) or 0)>.125 and x.rtt<=.45 then
+   proved(d.anchor,d,now,after)
+  end
+  if wide then
+   d.wide.pass=nil
+   d.q,d.near={},0
+   pcall(self.log,"water7 guest wide step_ms="..math.floor((after-t0)*1000+.5))
+  elseif extended then
    d.accepted=math.max(0,d.accepted-(after-t0))
    d.q,d.near={},0
    pcall(self.log,"water7 guest verified step_ms="..math.floor((after-t0)*1000+.5)
@@ -315,7 +338,10 @@ function T:tick(now,w,p,role,online,send,net)
   self.next=now+(now-self.start<12 and .38 or .85)
   send("h\twaterQ\t"..self.serial)
   local d=self.debt
-  if d and self.verified==self.wid and now>=self.vNext and proved(d.request,d,now) then
+  local ask=d and self.verified==self.wid and now>=self.vNext
+      and proved(d.request,d,now,(self:lead(now) or 0)>.125)
+  if ask then
+   self.probe.wideAsk=ask=="wide"
    self.vNext=now+.32
    self.probe.ask=true
    pcall(send,"h\twaterP\t"..self.serial)

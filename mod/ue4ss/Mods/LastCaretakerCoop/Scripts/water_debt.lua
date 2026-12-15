@@ -7,7 +7,7 @@ local function probes(self,reason)
 end
 local function clear(self,reason)
  self.at,self.level,self.loss,self.accepted,self.held,self.pace=nil,nil,nil,nil,nil,{}
- self.confirmedAt,self.deniedAt=nil,nil
+ self.confirmedAt,self.deniedAt,self.wide=nil,nil,nil
  self.epoch=(self.epoch or 0)+1
  probes(self,reason)
 end
@@ -17,11 +17,30 @@ function G.new(gap,carry)
  clear(self,"new")
  return self
 end
+-- A slow but stable link can lose the usual three near samples during
+-- start-up. Begin at a locally verified alignment, with zero credit.
+-- Subsequent writes automatically reduce the signed local deficit.
+function G:anchor(now,level)
+ if self.at~=now or not number(level) then return end
+ clear(self,"aligned")
+ self.at,self.level=now,level
+ self.pace={{t=now,level=level}}
+ self.wide={t=now,level=level}
+end
+local function wideLoss(self)
+ local s=self.wide
+ if s and self.at then return self.at-s.t-(self.level-s.level) end
+end
 -- An explicit remote refusal cannot carry authorization across the gap.
 -- Keep just measured local debt while the same client clock advances.
 -- Reproof has a hard deadline including the host's post-save cooldown.
 function G:withhold(now)
- if self.held or self.at~=now or not self.loss or self.loss<.70 or self.loss>8.4 then return false end
+ if self.held or self.at~=now then return false end
+ local deficit=wideLoss(self)
+ if self.wide then self.wide.pass,self.wide.offered=nil,nil end
+ if not (deficit and deficit>=.14 and deficit<=8.4)
+    and not (self.loss and self.loss>=.70 and self.loss<=8.4) then return false end
+ if self.loss and (self.loss<.70 or self.loss>8.4) then self.loss=nil end
  self.deniedAt=self.deniedAt or now
  self.accepted,self.confirmedAt,self.pace=nil,nil,{}
  probes(self,"denied")
@@ -40,6 +59,7 @@ function G:sample(now,level,role,transfer,world,pawn,state)
   clear(self,"identity")
   self.key,self.w,self.p=transfer,world,pawn
  end
+ if state~="playing" then self.wide=nil end
  if state=="offline" and self.carry and self.accepted and self.accepted>.7 then
   if not self.at or now<=self.at or now-self.at>self.maxGap or level<=self.level
      or level-self.level>now-self.at+.12 or self.held and now-self.held>5.2
@@ -87,7 +107,38 @@ local function slope(q)
  local m=(5*xy-x*y)/den
  return math.abs(m-1)<=.035
 end
-function G:probe(now,level,seq,host,rtt,rest,healthy)
+-- Every slow-link step needs a new five-sample series. Even if an entire
+-- RTT were on one path, the raw host clock must already lead the guest.
+local function verifyWide(self,q,now)
+ local s=self.wide
+ local latest=q[5]
+ if not latest or latest.rtt<=.25 then return end
+ -- Refresh the zero reference only from a complete near series.
+ -- On long sessions this avoids counting machine-clock drift as a stall.
+ if not s or now-s.t>=30 then
+  local near=true
+  for _,v in ipairs(q)do if v.rtt<=.25 or math.abs(v.err)>.075 then near=false end end
+  if near and slope(q) then self.wide={t=now,level=self.level};return end
+  if not s then return end
+ end
+ local loss=wideLoss(self)
+ if not loss or loss<.14 or loss>8.4 or not s.active then return end
+ local e,raw={},{}
+ for i,v in ipairs(q)do
+  if not v.wide or v.rtt<=.25 or v.rtt>.45 then return end
+  e[i],raw[i]=v.err,v.raw-v.own
+ end
+ table.sort(e)
+ table.sort(raw)
+ if e[1]<=.08 or e[5]>8 or e[5]-e[1]>.12 or math.abs(e[3]-latest.err)>.075
+     or not slope(q) or math.abs(loss-e[3])>math.min(.18,.10+.04*e[3]) then return end
+ if raw[3]<.035 then s.active=false;return end
+ local amount=math.min(.045,loss-.065,e[1]-.035,latest.raw-latest.own-.012)
+ if amount<.012 then return end
+ s.pass,self.deniedAt=now,nil
+ return amount
+end
+function G:probe(now,level,seq,host,rtt,rest,healthy,wide)
  local begin=self.pace[1]
  if self.held or not self.at or not number(now) or not number(level)
      or not number(host) or not number(rtt) or not number(rest) or not number(seq) or seq<1 or seq%1~=0
@@ -96,7 +147,7 @@ function G:probe(now,level,seq,host,rtt,rest,healthy)
   probes(self,"untrusted");return
  end
  local err=host+rtt*.5+rest-level
- local x={at=now,t=now-rtt*.5-rest,seq=seq,raw=host,err=err,own=level,healthy=healthy==true,rtt=rtt}
+ local x={at=now,t=now-rtt*.5-rest,seq=seq,raw=host,err=err,own=level,healthy=healthy==true,wide=wide==true,rtt=rtt}
  local a=self.q[#self.q]
  if a and (seq~=a.seq+1 or now-a.at<.2 or now-a.at>2.5 or host<=a.raw or level<=a.own
      or x.t<=a.t or math.abs(host-a.raw-(x.t-a.t))>.14 or math.abs(level-a.own-(now-a.at))>.12) then
@@ -109,6 +160,28 @@ function G:probe(now,level,seq,host,rtt,rest,healthy)
   self.near=self.near+1
   if self.near>=3 then self.loss,self.accepted,self.deniedAt=0,nil,nil end
  else self.near=0 end
+ -- Equal progress after a shared stall cannot leave future credit.
+ -- This cancellation also applies on a fast or mixed path. Creating a
+ -- slow-path reference still requires the full slow near series above.
+ if #q==5 and self.wide and math.abs(wideLoss(self))>=.14 then
+  local close=true
+  for _,v in ipairs(q)do if math.abs(v.err)>.075 then close=false end end
+  if close and slope(q) then
+   self.wide,self.accepted,self.confirmedAt=nil,nil,nil
+   -- Preserve a continuous fast-path reference only if one existed.
+   if self.loss and math.abs(self.loss)>=.14 then self.loss=0 end
+  end
+ end
+ if rtt>.25 then
+  local s=self.wide
+  if s then
+   local loss=wideLoss(self)
+   if loss and loss>=.14 and err>=.11 and err<=8 and math.abs(loss-err)<=.22
+       and host>level+.012 then s.offered=now end
+  end
+  local step=verifyWide(self,q,now)
+  if step then self.reason="wide";return step end
+ end
  if #q<5 or not self.loss then self.reason="baseline";return end
  local e={}
  for i,v in ipairs(q) do
@@ -186,20 +259,28 @@ function G:evaluate(now,level,reply)
   clear(self,"water")
   return
  end
- if self.loss and self.loss>=.70 and reply.health~=true then
+ if self.loss and self.loss>=.70 and reply.health~=true and not reply.wide
+    and not (self.wide and reply.rtt>.25) then
   probes(self,"host")
   return
  end
- return self:probe(now,level,reply.seq,reply.value,reply.rtt,now-reply.t,reply.health)
+ return self:probe(now,level,reply.seq,reply.value,reply.rtt,now-reply.t,reply.health,reply.wide)
 end
-function G:current(now,w,p,net,level,measured,extended)
+function G:current(now,w,p,net,level,measured,extended,wide)
  local wid,pid=status(self,w,p,net,"C",false)
  return wid and self.key==net.worldId and self.w==wid and self.p==pid
     and self.at==now and not self.held
+    and (not wide or self.wide and self.wide.pass==now and self.at==now and not self.deniedAt)
     and (not extended or self.confirmedAt==now and self.accepted and self.accepted>=.7)
     and math.abs(level-measured)<=.060 and math.abs(level-self.level)<=.060
 end
-function G:request(now)
+function G:request(now,slow)
+ local s=self.wide
+ if slow and self.at and not self.held and now>=self.at and now-self.at<=.20 and s then
+  local loss=wideLoss(self)
+  if loss>=.30 then s.active=true elseif loss<.14 then s.active=false end
+  if s.active and loss<=8.4 and s.offered and now>=s.offered and now-s.offered<=2.5 then return "wide" end
+ end
  return self.at and not self.held and now>=self.at and now-self.at<=.20
     and self.loss and self.loss>=.70 and self.loss<=8.4
 end
