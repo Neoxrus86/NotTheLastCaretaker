@@ -331,6 +331,154 @@ class AnalyzeMatchTests(unittest.TestCase):
             self.assertNotIn("Бортовая сеть", text)
             self.assertNotIn(MARKER, text)
 
+    def test_save_offers_need_distinct_visible_answers(self):
+        offer = "profile6 checkpoint offered"
+        ok = "profile6 guest checkpoint confirmed for slot 8"
+        skip = "profile6 guest checkpoint skipped for slot AutoSave_0"
+        self.raw.write_bytes(log(READY, offer, ok, offer, skip))
+        text = self.run_tool(self.raw)
+        self.assertNotIn("без видимого", text)
+        self.assertIn("гость пропустил запись (1)", text)
+        self.raw.write_bytes(log(READY, offer, offer, ok, ok, skip, offer))
+        text = self.run_tool(self.raw)
+        self.assertIn("запросов без видимого ответа (2)", text)
+        self.assertIn("ответов без видимого запроса (2)", text)
+        self.assertIn("ответы гостя с подтверждением (2)", text)
+
+    def test_save_offers_do_not_pair_across_a_pause_or_incomplete_record(self):
+        offer = "profile6 checkpoint offered"
+        ok = "profile6 guest checkpoint confirmed"
+        for cut in (log(OFFLINE, READY), log(START), log("session7 ignored"),
+                    log("world session closed"), log("hull7 pairs=1"),
+                    log("profile6 guest checkpoint confirmed for slot " + MARKER),
+                    log("profile6 skipped busy save"), log("invalid").replace(b"invalid", b"bad\xff")):
+            self.raw.write_bytes(log(READY, offer) + cut + log(ok))
+            text = self.run_tool(self.raw)
+            self.assertIn("запросов без видимого ответа (1)", text)
+            self.assertIn("ответов без видимого запроса (1)", text)
+            self.assertNotIn(MARKER, text)
+
+    def test_an_offer_does_not_need_a_local_write_in_the_same_log(self):
+        self.raw.write_bytes(log(READY, "profile6 checkpoint offered",
+                                 "cable7 mooring final unchanged",
+                                 "profile6 guest checkpoint confirmed for slot AutoSave_0"))
+        text = self.run_tool(self.raw)
+        self.assertIn("из них для автосохранений (1)", text)
+        self.assertNotIn("без видимого", text)
+        self.raw.write_bytes(log(READY, "profile6 saved local checkpoint"))
+        self.assertNotIn("без видимого", self.run_tool(self.raw))
+
+    def test_incomplete_window_or_world_close_stops_snapshot_matching(self):
+        reply = "snapshot: peer responded"
+        for cut in ("world session closed", "hull7 pairs=1"):
+            self.raw.write_bytes(log(READY, OFFLINE, READY, cut, reply))
+            self.assertNotIn("с ответом на запрос снимка", self.run_tool(self.raw))
+            self.raw.write_bytes(log(READY, OFFLINE, cut, READY, reply))
+            self.assertNotIn("повторные подтверждения после паузы", self.run_tool(self.raw))
+
+    def test_prior_hull_format_does_not_cut_checkpoints_or_supply_wave_coverage(self):
+        offer = "profile6 checkpoint offered"
+        reply = "profile6 guest checkpoint confirmed"
+        legacy = hull().split(" waveSamples=")[0]
+        self.raw.write_bytes(log(READY, OFFLINE, READY, offer, legacy, reply, "snapshot: peer responded"))
+        text = self.run_tool(self.raw)
+        self.assertIn("с ответом на запрос снимка (1)", text)
+        self.assertNotIn("без видимого", text)
+        self.assertIn("недостаточно данных", text)
+        for invalid in (legacy + "!", legacy[:-3], legacy.replace("2/6", "7/6")):
+            self.raw.write_bytes(log(READY, offer, invalid, reply))
+            self.assertIn("запросов без видимого ответа (1)", self.run_tool(self.raw))
+
+    def test_foreign_guest_events_break_host_receipts_only(self):
+        start = "cable7 mooring waiting for final sockets"
+        back = "cable7 mooring final unchanged"
+        offer = "profile6 checkpoint offered"
+        reply = "profile6 guest checkpoint confirmed"
+        for guest in ("water7 guest wide step_ms=20", "profile6 saved local checkpoint"):
+            self.raw.write_bytes(log(READY, start, offer, guest, reply, back))
+            text = self.run_tool(self.raw)
+            self.assertIn("запросов без видимого ответа (1)", text)
+            self.assertIn("ожиданий без итоговой отметки (1)", text)
+            self.raw.write_bytes(log(READY, start, guest, back))
+            self.assertNotIn("ожиданий без итоговой отметки", self.run_tool(self.raw))
+
+    def test_a_guest_observation_before_a_host_offer_breaks_only_that_interval(self):
+        wait = "cable7 mooring waiting for final sockets"
+        back = "cable7 mooring final unchanged"
+        offer = "profile6 checkpoint offered"
+        reply = "profile6 guest checkpoint confirmed"
+        self.raw.write_bytes(log(READY, wait, "profile6 saved local checkpoint", offer,
+                                 reply, back, wait, offer, reply, back))
+        text = self.run_tool(self.raw)
+        self.assertIn("ожиданий без итоговой отметки (1)", text)
+        self.assertIn("предложений записать профиль от начала ожидания до итога (1)", text)
+        self.assertNotIn("без видимого", text)
+
+    def test_mooring_receipts_are_separate_from_checkpoint_receipts(self):
+        wait = "cable7 mooring waiting for final sockets"
+        offer = "profile6 checkpoint offered"
+        back = "cable7 mooring final unchanged"
+        confirmed = "profile6 guest checkpoint confirmed for slot 8"
+        self.raw.write_bytes(log(READY, wait, offer, confirmed, back, wait, back, offer,
+                                 "cable7 length host confirmed original pair"))
+        text = self.run_tool(self.raw)
+        self.assertIn("Швартовка — ожидание (2), прежние крепления (2)", text)
+        self.assertIn("длина исходной пары подтверждена хостом (1)", text)
+        self.assertIn("предложений записать профиль от начала ожидания до итога (1)", text)
+        self.assertNotIn("ожиданий без итоговой отметки", text)
+        self.assertIn("ответы гостя с подтверждением (1)", text)
+
+    def test_mooring_does_not_pair_across_a_cut_or_claim_a_save(self):
+        wait = "cable7 mooring waiting for final sockets"
+        suffix = log("cable7 mooring final connected")
+        for cut in (log(OFFLINE, READY), log(START), log("session7 ignored"),
+                    log("world session closed"), log("hull7 pairs=1"),
+                    log("cable7 stopped: " + MARKER), log("invalid").replace(b"invalid", b"bad\xff")):
+            self.raw.write_bytes(log(READY, wait, "profile6 checkpoint offered") + cut + suffix)
+            text = self.run_tool(self.raw)
+            self.assertIn("новое соединение (1)", text)
+            self.assertIn("ожиданий без итоговой отметки (1)", text)
+            self.assertNotIn("предложений записать профиль", text)
+            self.assertNotIn(MARKER, text)
+
+    def test_mooring_closure_needs_complete_messages(self):
+        wait = "cable7 mooring waiting for final sockets"
+        end = "cable7 mooring final removed"
+        self.raw.write_bytes(log(READY, end, wait, wait, end + MARKER, wait + MARKER))
+        text = self.run_tool(self.raw)
+        self.assertIn("ожидание (2), снятие (1)", text)
+        self.assertIn("ожиданий без итоговой отметки (2)", text)
+        self.assertNotIn(MARKER, text)
+
+    def test_mooring_events_do_not_pair_across_incomplete_state(self):
+        wait = "cable7 mooring waiting for final sockets"
+        offer = "profile6 checkpoint offered"
+        end = "cable7 mooring final connected"
+        for damaged in ("cable7 mooring final", "cable7 mooring waiting", "cable7 mooring " + MARKER):
+            self.raw.write_bytes(log(READY, wait, offer, damaged, end))
+            text = self.run_tool(self.raw)
+            self.assertIn("ожиданий без итоговой отметки (1)", text)
+            self.assertNotIn("предложений записать профиль", text)
+            self.assertNotIn(MARKER, text)
+
+    def test_mooring_repeated_wait_and_a_free_final_do_not_reuse_an_offer(self):
+        wait = "cable7 mooring waiting for final sockets"
+        offer = "profile6 checkpoint offered"
+        end = "cable7 mooring final unchanged"
+        self.raw.write_bytes(log(READY, wait, offer, wait, end, offer, end, wait, offer, offer, end))
+        text = self.run_tool(self.raw)
+        self.assertIn("ожиданий без итоговой отметки (1)", text)
+        self.assertIn("предложений записать профиль от начала ожидания до итога (2)", text)
+        self.assertNotIn("с подтверждением", text)
+
+    def test_unconfirmed_final_is_a_cable_warning_and_not_a_success(self):
+        self.raw.write_bytes(log(READY, "cable7 mooring waiting for final sockets",
+                                 "cable7 mooring final sockets not confirmed", "cable7 mooring final unchanged"))
+        text = self.run_tool(self.raw)
+        self.assertIn("крепления не подтверждены (1)", text)
+        self.assertIn("проблема со сверкой троса или кабеля (1)", text)
+        self.assertNotIn("ожиданий без итоговой отметки", text)
+
     def test_hull_grid_and_bias_ignore_a_whole_replayed_segment(self):
         sample = hull().replace("-0.123", "0.500")
         run = at(0, READY) + at(10, sample) + at(20, sample)
