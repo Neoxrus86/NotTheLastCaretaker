@@ -14,8 +14,15 @@ ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT.parents[1] / "tools" / "Check-Coop.ps1"
 UID = "1"*17
 SECRET = "private_fixture_8123"
+SID = "7"*18
+TRANSFER = "e"*32
+IMAGE = "f"*32
+SESSION = f"{SID} H 1\n{SECRET}\nST7 {TRANSFER} {IMAGE} 5\nL7 1\n".encode("ascii")
+READY = f"{SID} H READY\n".encode("ascii")
+CLAIM = f"s7\tB\tH\t{TRANSFER}\t{'d'*16}\n".encode("ascii")
 MODULES = "main world_sync guest_profile network autoload save_import swarm_match".split()
 EVENTS = {"a":"checkpoint offered","b":"guest checkpoint confirmed for slot 3",
+          "t":"guest checkpoint confirmed for slot AutoSave_0",
           "z":"guest checkpoint confirmed for slot 0","w":"guest checkpoint confirmed for slot 4",
           "d":"guest checkpoint skipped for slot 3","g":"restored verified guest bag",
           "s":"skipped busy save","u":"guest checkpoint confirmed"}
@@ -66,6 +73,13 @@ def fixture(name,engine):
         original=event("a",False)+event("b",False)+secret
         if name=="large":original=secret*170000+original
         log.write_bytes(original)
+        session=win/"coop_session.txt"
+        world=win/"coop_world.txt"
+        claim=win/f"coop_out_{SID}.log"
+        if name not in ("match","guest"):
+            session.write_bytes(SESSION)
+            world.write_bytes(READY)
+            claim.write_bytes(CLAIM+secret)
         args=[engine,"-NoProfile","-NonInteractive","-File",str(update/SCRIPT.name),"-Win64",str(win)]
         want=1
         watch=False
@@ -73,6 +87,8 @@ def fixture(name,engine):
         elif name=="guest":args.extend(["-Role","Guest"]);want=0
         elif name=="guest_slot":args.extend(["-Role","Guest","-Slot","3"])
         elif name=="invalid_slot":args.extend(["-Slot","10"])
+        elif name=="invalid_auto":args.extend(["-Slot","AutoSave_1"])
+        elif name=="guest_auto":args.extend(["-Role","Guest","-Slot","A"])
         elif name=="extra":(scripts/"old.lua").write_bytes(secret)
         elif name=="nested":(scripts/"Scripts").mkdir()
         elif name=="mismatch":(scripts/"guest_profile.lua").write_bytes(secret)
@@ -88,21 +104,46 @@ def fixture(name,engine):
         elif name=="package":(update/"Scripts/autoload.lua").write_bytes(secret)
         elif name=="no_log":log.rename(base/"gone");args.extend(["-Slot","3"]);want=2
         elif name=="partial_start":log.write_bytes(original[:-1]);args.extend(["-Slot","3"]);want=2
+        elif name.startswith("guard_"):
+            args.extend(["-Role","Host","-Slot","A","-Seconds","1"])
+            want=2
+            if name=="guard_legacy":session.write_bytes(SESSION.split(b"ST7")[0])
+            elif name=="guard_missing_link":session.write_bytes(SESSION.split(b"L7")[0])
+            elif name=="guard_zero_link":session.write_bytes(SESSION.replace(b"L7 1",b"L7 0"))
+            elif name=="guard_guest":session.write_bytes(SESSION.replace(b" H 1",b" C 1"))
+            elif name=="guard_cut":session.write_bytes(SESSION[:-1])
+            elif name=="guard_offline":session.write_bytes(SESSION.replace(b" H 1",b" H 0"))
+            elif name=="guard_extra":session.write_bytes(SESSION+secret)
+            elif name=="guard_wait":world.write_bytes(READY.replace(b"READY",b"WAITING"))
+            elif name=="guard_sid":world.write_bytes(READY.replace(b"7",b"8"))
+            elif name=="guard_old":world.rename(base/"old-world")
+            elif name=="guard_old_link":
+                session.write_bytes(SESSION.replace(b"L7 1", b"L7 2"))
+                stamp=session.stat().st_mtime-5
+                os.utime(world,(stamp,stamp))
+            elif name=="guard_stale":os.utime(world,(1,1))
+            elif name=="guard_instance":claim.write_bytes(CLAIM.replace(b"e",b"f"))
+            else:raise AssertionError(name)
         else:
             watch=True
-            args.extend(["-Role","Host","-Slot","0" if name=="zero" else "3","-Seconds","3"])
-            want=0 if name in ("valid","large","zero","crlf") else 2
+            slot={"zero":"0","auto":"A","auto_full":"AutoSave_0","auto_wrong":"A"}.get(name,"3")
+            if name=="auto_source":
+                session.write_bytes(SESSION.replace(b" 5\n",b" A\n"))
+                world.write_bytes(READY)
+            args.extend(["-Role","Host","-Slot",slot,"-Seconds","3"])
+            want=0 if name in ("valid","large","zero","crlf","auto","auto_full","auto_source") else 2
         manifest.write_bytes("".join(rows).encode())
         before=state(base)
         proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,cwd=base)
         out=b""
         if watch:
+            prompt="Хост, дождитесь" if slot in ("A","AutoSave_0") else "Хост, сохраните"
             for _ in range(4):
                 line=proc.stdout.readline()
                 out+=line
-                if not line or "Хост, сохраните" in choose_text(line):
+                if not line or prompt in choose_text(line):
                     break
-            if "Хост, сохраните" not in choose_text(out):
+            if prompt not in choose_text(out):
                 out+=proc.communicate(timeout=15)[0]
                 raise AssertionError((name,"readiness marker missing",proc.returncode))
             # The checker samples the .NET clock before printing this prompt.
@@ -112,7 +153,12 @@ def fixture(name,engine):
                 log.rename(base/"previous")
                 log.write_bytes(original)
             if name=="truncated":log.write_bytes(b"x"*(len(original)-1)+b"\n")
+            if name=="link_changed":session.write_bytes(SESSION.replace(b"L7 1",b"L7 2"))
+            if name=="pair_changed":session.write_bytes(SESSION.replace(IMAGE.encode("ascii"),b"c"*32))
+            if name=="paused":world.write_bytes(READY.replace(b"READY",b"PAUSED"))
+            if name=="restarted":claim.write_bytes(CLAIM.replace(b"d"*16,b"c"*16))
             spec={"old":"","old_ack":"b","wrong_slot":"aw","guest_line":"ag","no_number":"au",
+                  "auto":"at","auto_full":"at","manual_wrong":"at",
                   "zero":"az","denied":"ad","later_failure":"abd","busy":"abs","duplicate":"abab",
                   "failure_first":"sab","reversed":"ba"}.get(name,"ab")
             tail=b"".join(event(letter,name!="stale") for letter in spec)
@@ -121,6 +167,7 @@ def fixture(name,engine):
             if name=="binary":tail+=b"\xff\xfe\n"
             if name=="nul":tail=tail.replace(b"confirmed",b"con\x00firmed")
             if name=="state":tail+=b"[Lua] [Coop] state: inactive\n"
+            if name=="reconnected":tail+=b"[Lua] [Coop] session7 PAUSED reconnect\n"
             if name=="crlf":tail=tail.replace(b"\n",b"\r\n")
             with log.open("ab") as f:f.write(secret+tail)
             before=state(base)
@@ -128,7 +175,8 @@ def fixture(name,engine):
         assert proc.returncode==want,(name,want,proc.returncode)
         assert state(base)==before,name
         s=choose_text(out)
-        assert all(k not in s for k in (UID,SECRET,str(base),"profile6","\\Win64",os.sep + "Users" + os.sep)),name
+        assert all(k not in s for k in (UID,SECRET,SID,TRANSFER,IMAGE,str(base),"profile6","\\Win64",os.sep + "Users" + os.sep)),name
+        if name.startswith("guard_"):assert "Хост," not in s,name
         assert ("Журнал хоста подтвердил" in s)==(watch and want==0),name
         assert ("Гость, подтверждение" in s)==(name=="guest"),name
         return name
@@ -143,7 +191,9 @@ if __name__=="__main__":
     cases=options.only or ("match guest guest_slot invalid_slot extra nested mismatch missing bridge marker "
         "incomplete duplicated self_hash self_absent docs traversal package no_log partial_start valid large zero crlf old old_ack wrong_slot "
         "guest_line no_number denied later_failure busy duplicate failure_first reversed rotated truncated "
-        "partial fake stale state binary nul").split()
+        "partial fake stale state binary nul invalid_auto guest_auto auto auto_full auto_wrong manual_wrong auto_source "
+        "guard_legacy guard_missing_link guard_zero_link guard_guest guard_cut guard_offline guard_extra guard_wait guard_sid guard_old guard_old_link guard_stale guard_instance "
+        "reconnected pair_changed link_changed paused restarted").split()
     with ThreadPoolExecutor(max_workers=4) as pool:
         results=list(pool.map(lambda k:fixture(k,options.engine),cases))
     print("PASS",len(results),"read-only fixtures on",options.engine)

@@ -5,9 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Not the Last Caretaker is a fan-made beta and it is not finished yet.** It was tested by two people, so there are surely bugs we never met. Every report helps. Thank you!
-
-        Already known and not shared yet: backpacks, quests, building, the fabricator animation.
+        **This is a public issue for the Windows co-op mod.** One clear example usually suffices. Include what each player saw and whether they had already reached Shared world verified.
+        Keep save files, logs, diagnostic ZIPs, settings, IP addresses, passwords and personal account identifiers private.
   - type: textarea
     id: what
     attributes:
@@ -33,22 +32,19 @@ body:
     id: media
     attributes:
       label: Screenshots or video
-      description: Drag the files here. One picture from each player is perfect.
+      description: Optional. Crop private details, account names and connection information first.
   - type: textarea
     id: logs
     attributes:
-      label: Log
+      label: Timing and observations
       description: |
-        Easiest: in the launcher press **Save logs for a bug report** and drag the zip from your desktop here, from both PCs if you can.
-        Without the launcher, drag `UE4SS.log` here. You find it in:
-        `<game folder>\Voyage\Binaries\Win64\ue4ss\UE4SS.log`
-        Copy it BEFORE you start the game again: every start erases the old one.
-        Reports are public. The launcher's zip hides IP addresses; do not upload `coop_settings.txt`, `coop_launcher.txt` or `coop_session.txt` (name, password, addresses).
+        State the local time and time zone of the event on each PC, the role, the affected object and the last launcher status.
+        Before restarting, save both logs privately. Give only a short, redacted description of any error, and say whether the game was loading, saving or reconnecting.
   - type: input
     id: version
     attributes:
       label: Game version and mod version
-      placeholder: "0.8.5.651027, mod 0.2.0-beta"
+      placeholder: "0.11.0.655540, Sync Test 7, eight-character code, launcher version"
     validations:
       required: true
   - type: textarea

@@ -8,18 +8,9 @@ require("autoload")
 local DummyActor = nil
 local peerPose,peerAt = nil,0
 local function onPeer(kind, data)
-    if kind=="P" and type(data)=="string" and #data<=500 then
-        local n=0
-        for field in (data..","):gmatch("([^,]*),") do
-            n=n+1
-            if n==9 then
-                if not field:match("^[%w_]+$") then return end
-            else
-                local v=tonumber(field)
-                if not v or not (math.abs(v)<1e8) then return end
-            end
-        end
-        if n==8 or n==13 then peerPose,peerAt=data,os.clock() end
+    if kind=="P" then
+        local pose=Avatar.parsePose(data)
+        if pose then peerPose,peerAt=pose,os.clock() end
     end
 end
 local lastChar, lastPoseSent = nil, 0
@@ -27,12 +18,16 @@ W.avatar = function() if DummyActor and DummyActor:IsValid() then return DummyAc
 
 local lastSentX, lastSentY, lastSentZ, lastSentYaw, lastSentPitch = 0, 0, 0, 0, 0
 local lastSentJumping, lastSentCrouched = false, false
-local targetX, targetY, targetZ, targetYaw, targetPitch = 0, 0, 0, 0, 0
-local targetJumping, targetCrouched, targetSpeed = false, false, 0.0
-local curX, curY, curZ, curYaw, curPitch = 0, 0, 0, 0, 0
-local hasReceivedInitial = false
+local lastSentDeck, lastSentSpeed, deckSample = nil,0,nil
 local lastSpawnAttempt = 0
-local frame = nil
+local track, consumed, frame, parentId = Avatar.track(),nil,nil,nil
+local standing, crouched, acceleration = 90,90,2000
+local shape
+local lastFrame, lastCrouch = nil,nil
+local nextFrameError = 0
+W.avatarInWorld = function(ship,x,y,z,crouch)
+    return Avatar.inWorld(ship,x,y,z,0,crouch and crouched or standing)
+end
 
 local function NormalizePitch(rawPitch)
     local p = rawPitch or 0.0
@@ -73,8 +68,27 @@ local function State(s)
     end
 end
 
-local function SetupCloneActor(clone, myPawn, initialLoc, initialRot)
-    if not clone or not clone:IsValid() then return end
+local function CapsuleHeight(actor)
+    local good,h=pcall(function() return actor.CapsuleComponent:GetScaledCapsuleHalfHeight() end)
+    if good and type(h)=="number" and h>0 and h<500 then return h end
+end
+
+local function GroundSpeed(actor)
+    local v=actor:GetVelocity()
+    return v and math.sqrt(v.X*v.X+v.Y*v.Y) or 0
+end
+
+local function Replica(actor, pawn)
+    if not actor or not actor:IsValid() or actor:IsActorBeingDestroyed() or not pawn or not pawn:IsValid()
+        or actor:GetAddress()==pawn:GetAddress() then return false end
+    local controller=actor:GetController()
+    return not (controller and controller:IsValid())
+end
+
+local function SetupCloneActor(clone,source)
+    standing=CapsuleHeight(clone) or 90
+    crouched,acceleration,lastCrouch=standing,2000,nil
+    shape={height=standing,scale=1,offset=0}
     pcall(function()
         clone.AutoPossessPlayer = 0
         clone.AutoPossessAI = 0
@@ -85,93 +99,162 @@ local function SetupCloneActor(clone, myPawn, initialLoc, initialRot)
         clone:SetActorEnableCollision(false)
         Avatar.prepare(clone)
 
-        local halfHeight = 90.0
         local cap = clone.CapsuleComponent
         if cap and cap:IsValid() then
             cap:SetCollisionEnabled(0)
             cap:SetGenerateOverlapEvents(false)
-            pcall(function() halfHeight = cap:GetScaledCapsuleHalfHeight() end)
+            pcall(function()
+                local scale=standing/cap:GetUnscaledCapsuleHalfHeight()
+                if scale>.1 and scale<10 then shape.scale=scale end
+            end)
         end
-        if not halfHeight or halfHeight <= 0 then halfHeight = 90.0 end
 
         local mesh = clone.Mesh
         if mesh and mesh:IsValid() then
 
-            mesh:K2_SetRelativeLocationAndRotation({ X = 0.0, Y = 0.0, Z = -halfHeight }, Rot.make(0.0, -90.0, 0.0), false, {}, false)
+            pcall(function()
+                local dz=source.Mesh.RelativeLocation.Z+source.CapsuleComponent:GetUnscaledCapsuleHalfHeight()
+                if math.abs(dz)<15 then shape.offset=dz end
+            end)
+            pcall(function()
+                local z=shape.offset-standing/shape.scale
+                mesh:K2_SetRelativeLocationAndRotation({ X = 0.0, Y = 0.0, Z = z }, Rot.make(0.0, -90.0, 0.0), false, {}, false)
+            end)
         end
 
         local mov = clone.CharacterMovement
         if mov and mov:IsValid() then
-            mov.bRunPhysicsWithNoController = true
+            -- Movement state feeds the animation graph. Letting native
+            -- physics integrate it would move this same clone twice.
+            mov.bRunPhysicsWithNoController = false
+            pcall(function() mov:SetComponentTickEnabled(false) end)
             mov.bOrientRotationToMovement = false
             mov.bUseControllerDesiredRotation = false
+            pcall(function()
+                local h=shape.scale*mov.CrouchedHalfHeight
+                if h>0 and h<standing then crouched=h end
+            end)
+            pcall(function()
+                local max=mov.MaxAcceleration
+                if max>0 and max<1e5 then acceleration=max end
+            end)
             mov.MaxWalkSpeedCrouched = 300.0
             mov.NavAgentProps.bCanCrouch = true
         end
     end)
 end
 
-local function ApplyActorState(actor, myPawn, x, y, z, yaw, normPitch, velX, velY, velZ, isJumping, isCrouching, speed)
-    if not actor or not actor:IsValid() then return end
+-- With the clone's movement tick off, Crouch alone only records intent.
+-- Keep the capsule and the mesh base aligned while the centre lowers.
+local function MatchHeight(actor,height)
+    if math.abs(height-shape.height)<.001 or actor:GetActorEnableCollision()~=false then return end
+    local cap,mesh=actor.CapsuleComponent,actor.Mesh
+    if not cap or not cap:IsValid() or not mesh or not mesh:IsValid() then return end
+    local h=height/shape.scale
+    cap:SetCapsuleHalfHeight(h,false)
+    local v=mesh.RelativeLocation
+    mesh.RelativeLocation={X=v.X,Y=v.Y,Z=shape.offset-h}
+    shape.height=height
+end
 
-    if myPawn and actor == myPawn then return end
-
-    local rot = Rot.make(0.0, yaw, 0.0)
-    pcall(function()
-
-        actor:K2_TeleportTo({ X = x, Y = y, Z = z }, rot)
-        actor:FaceRotation(rot, 0.0)
-    end)
-
+local function ApplyActorState(actor, x, y, z, yaw, s, velX, velY)
+    local normPitch,velZ,isJumping,isCrouching,speed=s.pitch,s.vz,s.jump,s.crouch,s.speed
+    pcall(MatchHeight,actor,standing+(crouched-standing)*s.lowering)
+    actor:K2_TeleportTo({ X = x, Y = y, Z = z }, Rot.make(0.0, yaw, 0.0))
     pcall(function()
         local mov = actor.CharacterMovement
         if mov and mov:IsValid() then
             mov.Velocity = { X = velX, Y = velY, Z = velZ }
-            mov.Acceleration = { X = velX, Y = velY, Z = velZ }
-            if isJumping then
-                mov.MovementMode = 3
-            else
-                mov.MovementMode = 1
-            end
+            -- Approximate horizontal input for animation only. No vertical
+            -- drive or nonzero acceleration while standing still.
+            local drive=s.moving and not isJumping and math.min(acceleration/speed,10) or 0
+            mov.Acceleration = { X = velX*drive, Y = velY*drive, Z = 0 }
+            mov.MovementMode = isJumping and 3 or 1
             mov.bWantsToCrouch = isCrouching
         end
     end)
 
-    pcall(function()
-        if isCrouching then
-            actor:Crouch(true)
-        else
-            actor:UnCrouch(true)
-        end
-    end)
+    if lastCrouch~=isCrouching then
+        pcall(function()
+            if isCrouching then actor:Crouch(true) else actor:UnCrouch(true) end
+            actor.bIsCrouched=isCrouching
+            lastCrouch=isCrouching
+        end)
+    end
 
     pcall(function()
         local mesh = actor.Mesh
         if mesh and mesh:IsValid() then
             local anim = mesh:GetAnimInstance()
-            if anim and anim:IsValid() then
-                anim.Speed = speed
-                anim.GroundSpeed = speed
-                anim.Velocity = { X = velX, Y = velY, Z = velZ }
-                anim.IsMoving = (speed > 15.0)
-                anim.bIsMoving = (speed > 15.0)
-                anim.bIsFalling = isJumping
+            if anim and anim:IsValid() and anim:GetClass():GetFName():ToString()=="ABP_Manny_New_C" then
+                -- Actual fields on the Voyage animation blueprint.
+                anim.ShouldMove = s.moving
                 anim.IsFalling = isJumping
-                anim.bIsJumping = isJumping
-
-                anim.bIsCrouched = isCrouching
-                anim.IsCrouched = isCrouching
-                anim.bIsCrouching = isCrouching
-                anim.bCrouch = isCrouching
-
-                anim.AimPitch = normPitch
+                anim.IsCrouching = isCrouching
                 anim.Pitch = normPitch
+                anim.Velocity = { X = velX, Y = velY, Z = velZ }
+                anim.CharacterVelocity = { X = velX, Y = velY, Z = velZ }
+                local w=math.rad(yaw)
+                local c,r=math.cos(w),math.sin(w)
+                -- Measured on this graph during a walk and a jump.
+                anim.GroundSpeedForward = (velX*c+velY*r)*.5
+                anim.GroundSpeedRight = (velY*c-velX*r)*.5
+                anim.GroundSpeedUp = velZ*.5
             end
         end
     end)
 end
 
+-- Aggregate visual transitions, not packets. No names or positions.
+local motionLog={next=0,n=0,changes=0}
+local function ObservePose(now,s,x,y,z)
+    local d=motionLog
+    d.n=d.n+1
+    if d.moving~=nil and s.moving~=d.moving then d.changes=d.changes+1 end
+    d.moving=s.moving
+    if now<d.next then return end
+    d.next=now+3
+    local actual,tick,err,gait=-1,"?",-1,"?"
+    pcall(function()
+        local m=DummyActor.CharacterMovement
+        local v=m.Velocity
+        actual=math.sqrt(v.X*v.X+v.Y*v.Y)
+        tick=tostring(m:IsComponentTickEnabled())
+    end)
+    pcall(function()
+        local p=DummyActor:K2_GetActorLocation()
+        err=math.sqrt((x-p.X)^2+(y-p.Y)^2+(z-p.Z)^2)
+    end)
+    pcall(function() gait=tostring(DummyActor.Mesh:GetAnimInstance().ShouldMove) end)
+    local q=track.latest
+    print(("[Coop] avatar7 deck=%s frames=%d switches=%d move=%s gait=%s source=%.1f measured=%.1f applied=%.1f read=%.1f tick=%s err=%.2f h=%.1f/%.1f\n")
+        :format(tostring(s.frame~=nil),d.n,d.changes,tostring(s.moving),gait,q.source,q.measured,s.speed,actual,tick,err,standing,crouched))
+    d.n,d.changes=0,0
+end
+
+local function RenderAvatar(now)
+    if not peerPose or now-peerAt>6 or not Replica(DummyActor,lastChar) then return end
+    local s=track:read(now)
+    if not s then return end
+    local x,y,z,yaw,vx,vy=s.x,s.y,s.z,s.yaw,s.vx,s.vy
+    if s.frame then
+        local ship=W.boatPose(s.frame)
+        if not ship or ship.a:GetAddress()~=parentId then return end
+        local h=standing+(crouched-standing)*s.lowering
+        x,y,z,yaw=Avatar.inWorld(ship,x,y,z,yaw,h)
+        vx,vy=W.deck.turn(ship,vx,vy)
+    end
+    W.aim={yaw=yaw,pitch=s.pitch}
+    ApplyActorState(DummyActor,x,y,z,yaw,s,vx,vy)
+    ObservePose(now,s,x,y,z)
+    if W.fab4 and W.fab4.playing then W.fab4:frame(now,lastChar,DummyActor) end
+end
+
+-- Prime once per existing game-thread loop. Neither pass grants an entry.
+local primeTimer = require("phone_journal").prime
+local primeFrame = primeTimer
 LoopInGameThreadWithDelay(40, function()
+    if primeTimer then primeTimer("timer"); primeTimer=nil end
     do
         local good, fail = pcall(function()
             local PC = GetSafePlayerController()
@@ -195,10 +278,8 @@ LoopInGameThreadWithDelay(40, function()
                 end
             end
             if not vehicle and not className:find("BP_FirstPersonCharacter") then
-                if DummyActor and DummyActor:IsValid() then
-                    pcall(function() DummyActor:K2_DestroyActor() end)
-                    DummyActor = nil
-                end
+                if Replica(DummyActor,myPawn) then pcall(function() DummyActor:K2_DestroyActor() end) end
+                DummyActor = nil
                 State("waiting: " .. className)
                 return
             end
@@ -220,37 +301,42 @@ LoopInGameThreadWithDelay(40, function()
             local rawPitch = (ctrlRot and Rot.p(ctrlRot)) or 0
             local normPitch = NormalizePitch(rawPitch)
 
-            local deck = W.deckOf(myPawn, vehicle, os.clock())
-            local deckAt = deck and W.boatPose(deck)
-            local dk = ""
-            if deckAt then
-                local a, b, c, d = W.deck.toDeck(deckAt, x, y, z, yaw)
-                dk = string.format(",%s,%.2f,%.2f,%.2f,%.2f", deck, a, b, c, d)
-            end
-
-            local myVel = myPawn:GetVelocity()
-            if deckAt and myVel then
-                local bv = W.boatVelocity(deckAt.a)
-                if bv then myVel = { X = myVel.X - bv.X, Y = myVel.Y - bv.Y, Z = myVel.Z } end
-            end
-            local velX = (myVel and myVel.X) or 0
-            local velY = (myVel and myVel.Y) or 0
-            local velZ = (myVel and myVel.Z) or 0
-            local speed = math.sqrt(velX * velX + velY * velY)
-
             local myMov = myPawn.CharacterMovement
             local isJumping = (myMov and myMov:IsValid() and myMov:IsFalling()) or false
-            local isCrouching = (myPawn.bIsCrouched == true) or (myMov and myMov:IsValid() and (myMov:IsCrouching() or myMov.bWantsToCrouch)) or false
+            -- A pending crouch can be denied, or precede the capsule
+            -- change by a tick. Send the state that matches this pose.
+            local isCrouching = myPawn.bIsCrouched==true or (myMov and myMov:IsValid() and myMov:IsCrouching()) or false
+
+            local now=os.clock()
+            local deck = W.deckOf(myPawn, vehicle, now)
+            local deckAt = deck and W.boatPose(deck)
+            local dk,speed="",0
+            if deckAt then
+                local h=CapsuleHeight(myPawn) or 90
+                local a,b,c,d=Avatar.onDeck(deckAt,x,y,z,yaw,h)
+                local boarding=not vehicle and not deckSample and lastSentSpeed>10
+                    and not lastSentDeck and now-lastPoseSent<=.30
+                local sample={deck=deckAt.a:GetAddress(),x=a,y=b,z=c-h,at=now,jump=isJumping}
+                speed,deckSample=Avatar.deckSpeed(deckSample,sample,deckAt),sample
+                -- No previous point in this frame yet. A stride already
+                -- in progress can use the pawn's own speed for one tick.
+                if boarding then speed=GroundSpeed(myPawn) end
+                dk=string.format(",%s,%.2f,%.2f,%.2f,%.2f",deck,a,b,c,d)
+            else
+                deck,deckSample=nil,nil
+                speed=GroundSpeed(myPawn)
+            end
 
             local dx = math.abs(x - lastSentX)
             local dy = math.abs(y - lastSentY)
             local dz = math.abs(z - lastSentZ)
             local dyaw = math.abs(yaw - lastSentYaw)
             local dpitch = math.abs(normPitch - lastSentPitch)
-            local stateChanged = (isJumping ~= lastSentJumping) or (isCrouching ~= lastSentCrouched)
+            local stateChanged = isJumping~=lastSentJumping or isCrouching~=lastSentCrouched
+                or deck~=lastSentDeck or (lastSentSpeed>10 and speed<=10)
 
-            if dk ~= "" and os.clock() - lastPoseSent > 0.1 or dx > 0.5 or dy > 0.5 or dz > 0.5 or dyaw > 0.3 or dpitch > 0.5 or stateChanged or os.clock() - lastPoseSent > 1 then
-                lastPoseSent = os.clock()
+            if dk ~= "" and now-lastPoseSent>.1 or dx>.5 or dy>.5 or dz>.5 or dyaw>.3 or dpitch>.5 or stateChanged or now-lastPoseSent>1 then
+                lastPoseSent,lastSentDeck,lastSentSpeed=now,deck,speed
                 lastSentX, lastSentY, lastSentZ, lastSentYaw, lastSentPitch = x, y, z, yaw, normPitch
                 lastSentJumping = isJumping
                 lastSentCrouched = isCrouching
@@ -260,131 +346,57 @@ LoopInGameThreadWithDelay(40, function()
             end
 
             if peerPose and os.clock()-peerAt>6 then W.onPeerGone() end
-            if peerPose then
-                local data = peerPose
-                if data and data ~= "" then
-                    local sx, sy, sz, syaw, spitch, sjump, scrouch, sspeed = string.match(
-                        data,
-                        "([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),?([^,]*),?([^,]*),?([^,\r\n]*)"
-                    )
-                    if sx and sy and sz and syaw then
-                        local nx = tonumber(sx) or 0
-                        local ny = tonumber(sy) or 0
-                        local nz = tonumber(sz) or 0
-                        local nyaw = tonumber(syaw) or 0
-                        local npitch = NormalizePitch(tonumber(spitch) or 0)
-
-                        local distToSelf = math.sqrt((nx - x)^2 + (ny - y)^2 + (nz - z)^2)
-                        if true then
-                            targetJumping = (tonumber(sjump) == 1)
-                            targetCrouched = (tonumber(scrouch) == 1)
-                            targetSpeed = tonumber(sspeed) or 0.0
-
-                            local fk, fx, fy, fz, fw = data:match("^[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]*,[^,]*,[^,]*,([%w_]+),([^,]+),([^,]+),([^,]+),([^,\r\n]+)")
-                            fx, fy, fz, fw = tonumber(fx), tonumber(fy), tonumber(fz), tonumber(fw)
-                            local at = fk and fx and fy and fz and fw and W.boatPose(fk) or nil
-                            if not at then fk = nil end
-                            if fk ~= frame then
-
-                                local old = frame and W.boatPose(frame)
-                                if old then curX, curY, curZ, curYaw = W.deck.toWorld(old, curX, curY, curZ, curYaw) end
-                                if at then curX, curY, curZ, curYaw = W.deck.toDeck(at, curX, curY, curZ, curYaw) end
-                                frame = fk
-                                if DummyActor and DummyActor:IsValid() then
-                                    DummyActor:K2_DetachFromActor(1, 1, 1)
-                                    if at then DummyActor:K2_AttachToActor(at.a, FName("None"), 1, 1, 1, false) end
-                                end
-                            end
-                            if at then nx, ny, nz, nyaw = fx, fy, fz, fw end
-                            targetX, targetY, targetZ, targetYaw, targetPitch = nx, ny, nz, nyaw, npitch
-
-                            if not hasReceivedInitial then
-                                curX, curY, curZ = nx, ny, nz
-                                curYaw, curPitch = nyaw, npitch
-                                hasReceivedInitial = true
-                            end
-                        end
-                    end
+            if not peerPose then return end
+            local q=peerPose
+            local ship=q[9] and W.boatPose(q[9])
+            local fk=ship and q[9] or nil
+            local id=ship and ship.a:GetAddress() or nil
+            local changed=frame~=fk or parentId~=id
+            if changed then
+                local old=frame and W.boatPose(frame)
+                if old and old.a:GetAddress()~=parentId then old=nil end
+                if not track:rebase(old,ship,fk,standing,crouched,q) then track=Avatar.track() end
+                frame,parentId=fk,id
+                if Replica(DummyActor,myPawn) then
+                    pcall(function()
+                        DummyActor:K2_DetachFromActor(1,1,1)
+                        if ship then DummyActor:K2_AttachToActor(ship.a,FName("None"),1,1,1,false) end
+                    end)
                 end
             end
-
-            if hasReceivedInitial then
-                if not DummyActor or not DummyActor:IsValid() or DummyActor == myPawn then
-                    local now = os.time()
-                    if now - lastSpawnAttempt > 2 then
-                        lastSpawnAttempt = now
-                        local sx, sy, sz = targetX, targetY, targetZ
-                        local fa = frame and W.boatPose(frame)
-                        if fa then sx, sy, sz = W.deck.toWorld(fa, sx, sy, sz, 0) elseif frame then return end
-                        local spawnLoc = { X = sx, Y = sy, Z = sz }
-                        local spawnRot = Rot.make(0, targetYaw, 0)
-
-                        pcall(function()
-                            local spawned = World:SpawnActor(myPawn:GetClass(), spawnLoc, spawnRot)
-                            if spawned and spawned:IsValid() then
-                                if spawned ~= myPawn then
-                                    DummyActor = spawned
-                                    SetupCloneActor(DummyActor, myPawn, spawnLoc, spawnRot)
-                                    curX, curY, curZ = targetX, targetY, targetZ
-                                    curYaw, curPitch = targetYaw, targetPitch
-                                    if fa then DummyActor:K2_AttachToActor(fa.a, FName("None"), 1, 1, 1, false) end
-                                    print("[Coop] Remote puppet avatar spawned cleanly!\n")
-                                else
-                                    print("[Coop] Prevented spawning self as dummy!\n")
-                                end
-                            end
-                        end)
-                    end
-                else
-                    local wrong
-                    pcall(function() wrong = Avatar.check(DummyActor, os.clock()) end)
-                    if wrong and Avatar.mayRebuild(os.clock()) then
-                        print("[Coop] avatar da rifare: " .. wrong .. "\n")
-                        DummyActor:K2_DestroyActor()
-                        DummyActor, lastSpawnAttempt = nil, 0
-                        Avatar.forget()
-                        return
-                    end
-                    local lerpFactor = 0.35
-                    local dist = math.sqrt((targetX - curX)^2 + (targetY - curY)^2 + (targetZ - curZ)^2)
-
-                    if dist > 1200.0 then
-                        curX, curY, curZ = targetX, targetY, targetZ
-                        curYaw, curPitch = targetYaw, targetPitch
-                    else
-                        curX = curX + (targetX - curX) * lerpFactor
-                        curY = curY + (targetY - curY) * lerpFactor
-                        curZ = curZ + (targetZ - curZ) * lerpFactor
-
-                        local diffYaw = (targetYaw - curYaw) % 360
-                        if diffYaw > 180 then diffYaw = diffYaw - 360 end
-                        curYaw = curYaw + diffYaw * lerpFactor
-                        curPitch = curPitch + (targetPitch - curPitch) * lerpFactor
-                    end
-
-                    local velX = (targetX - curX) * 25.0
-                    local velY = (targetY - curY) * 25.0
-                    local velZ = (targetZ - curZ) * 25.0
-
-                    local px, py, pz, pyaw = curX, curY, curZ, curYaw
-                    local fa = frame and W.boatPose(frame)
-                    if fa then
-                        px, py, pz, pyaw = W.deck.toWorld(fa, curX, curY, curZ, curYaw)
-                        velX, velY = W.deck.turn(fa, velX, velY)
-                    elseif frame then
-                        return
-                    end
-                    W.aim = { yaw = pyaw, pitch = curPitch }
-                    ApplyActorState(
-                        DummyActor,
-                        myPawn,
-                        px, py, pz,
-                        pyaw, curPitch,
-                        velX, velY, velZ,
-                        targetJumping, targetCrouched, targetSpeed
-                    )
+            if changed or q~=consumed then
+                local i=ship and 10 or 1
+                track:push{at=peerAt,frame=fk,wx=q[1],wy=q[2],wz=q[3],x=q[i],y=q[i+1],z=q[i+2],yaw=q[i+3],
+                    pitch=NormalizePitch(q[5]),jump=q[6]==1,crouch=q[7]==1,source=q[8]}
+                consumed=q
+            end
+            if not DummyActor or not DummyActor:IsValid() then
+                local stamp=os.time()
+                if stamp-lastSpawnAttempt<=2 then return end
+                lastSpawnAttempt=stamp
+                local s=track.latest
+                local sx,sy,sz,sw=s.x,s.y,s.z,s.yaw
+                if ship then sx,sy,sz,sw=Avatar.inWorld(ship,sx,sy,sz,sw,CapsuleHeight(myPawn) or 90) end
+                local spawned=World:SpawnActor(myPawn:GetClass(),{X=sx,Y=sy,Z=sz},Rot.make(0,sw,0))
+                if not Replica(spawned,myPawn) then return end
+                DummyActor=spawned
+                SetupCloneActor(DummyActor,myPawn)
+                if ship then DummyActor:K2_AttachToActor(ship.a,FName("None"),1,1,1,false) end
+                print("[Coop] Remote puppet avatar spawned cleanly!\n")
+                lastFrame=nil
+            elseif Replica(DummyActor,myPawn) then
+                local wrong
+                pcall(function() wrong=Avatar.check(DummyActor,now) end)
+                if wrong and Avatar.mayRebuild(now) then
+                    print("[Coop] avatar da rifare: "..wrong.."\n")
+                    DummyActor:K2_DestroyActor()
+                    DummyActor,lastSpawnAttempt=nil,0
+                    Avatar.forget()
+                    return
                 end
             end
+            -- Keep the old timer as fallback if the frame hook is absent.
+            if not lastFrame or now-lastFrame>.080 then RenderAvatar(now) end
         end)
         if not good and fail ~= lastFail then
             lastFail = fail
@@ -394,19 +406,35 @@ LoopInGameThreadWithDelay(40, function()
     return false
 end)
 
+local function ClearPose()
+    DummyActor,peerPose,consumed,parentId,frame,lastFrame=nil,nil,nil,nil,nil,nil
+    lastSpawnAttempt,lastPoseSent,lastSentDeck,lastSentSpeed,deckSample=0,0,nil,0,nil
+    track=Avatar.track()
+    motionLog.n,motionLog.changes,motionLog.moving=0,0,nil
+    W.aim=nil
+    pcall(Avatar.forget)
+end
 W.onPeerGone=function()
     local a=DummyActor
-    DummyActor,frame,peerPose,hasReceivedInitial,lastSpawnAttempt=nil,nil,nil,false,0
-    pcall(Avatar.forget)
-    if a and a:IsValid() and a~=lastChar then pcall(function()a:K2_DestroyActor()end) end
+    ClearPose()
+    pcall(function() if Replica(a,lastChar) then a:K2_DestroyActor() end end)
 end
 W.onReset=function()
-    cachedPC,nextLook,lastChar,DummyActor,frame=nil,0,nil,nil,nil
-    peerPose,hasReceivedInitial,lastSpawnAttempt=nil,false,0
+    cachedPC,nextLook,lastChar=nil,0,nil
+    ClearPose()
 end
 W.start()
 
 LoopInGameThreadAfterFrames(1, function()
+    if primeFrame then primeFrame("frame"); primeFrame=nil end
+    local now=os.clock()
+    local good,fail=pcall(RenderAvatar,now)
+    if good then lastFrame=now
+    elseif fail~=lastFail and now>=nextFrameError then
+        nextFrameError=now+3
+        lastFail=fail
+        print("[Coop] avatar frame error: "..tostring(fail).."\n")
+    end
     W.frame()
     return false
 end)

@@ -52,7 +52,7 @@ while ($name = [Console]::ReadLine()) {
 # The fake engine serializes different bytes after SetSlotName. The production
 # importer performs all checks, backups are made by C#, and renames are real.
 PUBLISH = """
-local home,slot,source,pending,wire,native,fail=...
+local home,slot,source,pending,wire,native,fail,legacy=...
 local Profile=require('guest_profile')
 local function path(name) return home..'/'..name..'.sav' end
 local gs={}
@@ -62,7 +62,7 @@ function gs:LoadGameFromSlot(name)
     local data=f:read('*a')
     f:close()
     assert(data==(name==source and wire or native))
-    if fail and name==slot then return nil end
+    if fail=="read-back" and name==slot then return nil end
     return {IsValid=function() return true end,slot=name==source and 'host' or slot,
             SetSlotName=function(self,s) self.slot=s end,GetSlotName=function(self) return self.slot end}
 end
@@ -74,9 +74,38 @@ function gs:SaveGameToSlot(data,name)
     return true
 end
 local input=assert(Profile.incoming(path(source),slot))
-local ok,err,ticket=require('save_import').complete(slot,gs,pending,Profile.incoming)
+local expected
+if not legacy then
+    expected={transfer=assert(source:match("coop_incoming_(%x+)$")),image=input.save}
+    if fail=="different bridge transfer" then expected.transfer=("0"):rep(32) end
+    if fail=="received image differs" then expected.image=("0"):rep(32) end
+end
+local function identify(p,k)
+    if fail=="cannot verify native guest image" and p:find("/coop_native_",1,true) then return nil end
+    return Profile.incoming(p,k)
+end
+-- Interrupt exactly after the real rename, before the next Lua statement.
+-- No crash handler runs and the test inspects the actual files on disk.
+local rename,remove=os.rename,os.remove
+os.rename=function(a,b)
+    local ok,why=rename(a,b)
+    if ok and a==path(slot) and b:find("/coop_rollback_",1,true) and fail=="interrupted before publish" then
+        error(fail)
+    end
+    if ok and b==path(slot) and a:find("/coop_native_",1,true) and fail=="interrupted after publish" then
+        error(fail)
+    end
+    return ok,why
+end
+os.remove=function(p)
+    if p==pending and fail=="pending record could not be removed" then return nil end
+    return remove(p)
+end
+local ok,err,ticket,verified=require('save_import').complete(slot,gs,pending,identify,"C",expected)
+os.rename,os.remove=rename,remove
 if not ok then return false,err end
 assert(ticket and ticket.slot==slot and ticket.save==input.save)
+if expected then assert(verified and verified:GetSlotName()==slot) end
 local localImage=assert(Profile.incoming(path(slot),slot))
 assert(localImage.save~=input.save)
 return true,localImage.save
@@ -167,14 +196,19 @@ class GuestSlotTests(unittest.TestCase):
 
     def publish(self, data=b"GVAS local image", error=None, legacy=False, default=False):
         if legacy:
-            self.pending.write_bytes(self.pending.read_bytes().replace(b"receipt=1\n", b""))
+            # The legacy record predates both receipt and path alternatives.
+            # Emulate a path readable by the local Lua C runtime even if the
+            # system temporary directory has a non-ASCII name.
+            rows = self.pending.read_text("utf-8").splitlines()
+            legacy_rows = [v for v in rows if not v.startswith(("receipt=", "rootansi=", "backupansi="))]
+            self.pending.write_bytes(("\n".join(legacy_rows) + "\n").encode("mbcs", "strict"))
         old = self.receipt.read_bytes() if self.receipt.exists() else None
         r = self.record
-        pending = None if default else self.pending.as_posix()
+        pending = None if default else self.pending.as_posix().encode("mbcs", "strict")
         # Only the mock native codec receives this local path. The actual
         # importer still has to resolve its own path from the bridge record.
         ok, value = self.lua.execute(PUBLISH, r["root"].encode("mbcs"), r["slot"], r["source"],
-                                     pending, WIRE, data, error == "read-back")
+                                     pending, WIRE, data, error, legacy)
         if error:
             self.assertFalse(ok)
             self.assertIn(error, value)
@@ -286,6 +320,57 @@ class GuestSlotTests(unittest.TestCase):
         self.file(0).write_bytes(PERSONAL)
         self.publish(error="target slot changed")
         self.assertEqual(self.file(0).read_bytes(), PERSONAL)
+
+    def test_unverified_source_or_native_does_not_replace_slot(self):
+        self.stage(0)
+        self.publish()
+        self.stage(0)
+        for failure in ("different bridge transfer", "received image differs", "cannot verify native guest image"):
+            with self.subTest(failure=failure):
+                self.publish(b"GVAS replacement", error=failure)
+                self.assertEqual(self.file(0).read_bytes(), b"GVAS local image")
+                self.assertEqual(Path(self.record["backup"]).read_bytes(), b"GVAS local image")
+
+    def check_interruption(self, failure, published):
+        old, new = b"GVAS old guest", b"GVAS replacement"
+        self.stage(0)
+        self.publish(old)
+        self.stage(0)
+        self.publish(new, error=failure)
+        rollback = self.saves / ID / f"coop_rollback_{self.record['transfer']}.sav"
+        self.assertEqual(rollback.read_bytes(), old)
+        self.assertEqual(Path(self.record["backup"]).read_bytes(), old)
+        self.assertEqual(self.source.read_bytes(), WIRE)
+        if published:
+            self.assertEqual(self.file(0).read_bytes(), new)
+        else:
+            self.assertFalse(self.file(0).exists())
+            temp = self.saves / ID / f"coop_native_{self.record['transfer']}.sav"
+            self.assertEqual(temp.read_bytes(), new)
+        self.publish(new, error="previous import attempt needs inspection")
+        self.assertEqual(rollback.read_bytes(), old)
+
+        before = self.pending.read_bytes()
+        before_files = {f.name: f.read_bytes() for f in rollback.parent.iterdir() if f.is_file()}
+        self.assertIn("previous import interrupted", self.store())
+        self.assertEqual(self.pending.read_bytes(), before)
+        self.assertEqual(before_files, {f.name: f.read_bytes() for f in rollback.parent.iterdir() if f.is_file()})
+
+    def test_retry_before_native_publication(self):
+        self.stage(0)
+        token = self.record["transfer"]
+        self.stage(0)
+        self.assertNotEqual(self.record["transfer"], token)
+        self.publish()
+
+    def test_interrupt_before_publish(self):
+        self.check_interruption("interrupted before publish", False)
+
+    def test_interrupt_after_publish(self):
+        self.check_interruption("interrupted after publish", True)
+
+    def test_interrupt_before_commit(self):
+        self.check_interruption("pending record could not be removed", True)
 
     def test_read_back_rolls_back(self):
         self.stage(0)

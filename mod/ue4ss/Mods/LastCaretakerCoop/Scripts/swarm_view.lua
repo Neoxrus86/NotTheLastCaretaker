@@ -4,6 +4,7 @@ local View = {}
 View.__index = View
 local LIMIT, MAX_SPEED = 2000, 600 -- active particles per scan, cm/s
 local NIGHT = "DA_SwarmTemplate_Night"
+local NIGHT_PATH = "/Game/Data/SwarmTemplates/DA_SwarmTemplate_Night.DA_SwarmTemplate_Night"
 local function safe(f, ...)
   local ok, x = pcall(f, ...)
   if ok then return x end
@@ -149,6 +150,7 @@ local function released(h,g)
   end
   if not mark(h.UnloadedParticles,"unloaded") then return "bad-unloaded" end
   if not mark(h.FreeParticles,"free") then return "bad-free" end
+  flags.capacity=capacity
   return flags
 end
 local function evidence(old,g,k,p,removed,added,flags)
@@ -198,7 +200,11 @@ local function inspect(self,s,handlers,history,wid,now)
               and self.gone[slot] and prev.clean and s.clean and p.kind==NIGHT
               and prev.now<now and now-prev.now<.6 then
             s.queued=s.queued or {}
-            s.queued[slot]={life=p.life,tid=p.tid,id=id,pk=k}
+            -- A reserved slot must not already be listed as free or
+            -- unloaded. One shared read for the whole contested group.
+            if not flags then flags=safe(released,handlers[id],g) or "array-read" end
+            s.queued[slot]={life=p.life,tid=p.tid,id=id,pk=k,
+              reserved=type(flags)=="table" and k<flags.capacity and not flags[k]}
           end
         elseif not (now>prev.now and now-prev.now<0.65) then why="gap"
         elseif old.localRemoval then why="local-remove"
@@ -282,11 +288,16 @@ local function generations(self,s,history,refs,wid,now)
     local flags
     for slot,q in pairs(prev.queued) do
       local g=history[q.id]
-      if g and not g.live[q.pk] and not self.births[slot] then
+      if g and not self.births[slot] and (not g.live[q.pk] or q.reserved) then
         if flags==nil then flags=safe(released,self.handlers[q.id],g) or false end
         if type(flags)=="table" and flags[q.pk]=="free" then
           s.returned=s.returned or {}
           s.returned[slot]=q.life
+        elseif q.reserved and type(flags)=="table" and g.live[q.pk] then
+          -- An ordinary delayed replacement also needs a clean second
+          -- free/unloaded read. The saved-rank proof stays independent.
+          s.activated=s.activated or {}
+          s.activated[slot]=q.life
         end
       end
     end
@@ -381,6 +392,61 @@ function View:sameLife(slot,stamp,afterCall)
     and not self.unkeyed and not self.births[slot]
 end
 
+-- SwarmTemplates is the handler's local registration list. A world loaded
+-- before night can have the real Night asset in memory and no entry yet.
+local function registered(h)
+  local list=h.SwarmTemplates
+  local n=count(list)
+  if n>1024 then return nil,"templates" end
+  local template
+  for i=1,n do
+    if i>count(list) then return nil,"template-change" end
+    local v=list[i]
+    if type(v)=="userdata" then
+      local kind=v:type()
+      if kind=="RemoteUnrealParam" or kind=="LocalUnrealParam" then v=v:get() end
+    end
+    if not address(v) then return nil,"invalid-template" end
+    if v:GetFName():ToString()==NIGHT then
+      if template then return nil,"ambiguous" end
+      template=v
+    end
+  end
+  if n~=count(list) then return nil,"template-change" end
+  return template
+end
+
+-- One existing, loaded asset only. Verify its full local identity and the
+-- paused spawner in this exact world. Never load a path supplied by a peer,
+-- edit handler arrays or start an independent clutch.
+local function firstNight(wid)
+  local obj=StaticFindObject(NIGHT_PATH)
+  local id=address(obj)
+  if not id then return nil,"asset not loaded" end
+  if obj:GetFullName()~="VoyageSwarmTemplate "..NIGHT_PATH
+      or obj:GetClass():GetFName():ToString()~="VoyageSwarmTemplate" or obj:GetFName():ToString()~=NIGHT then
+    return nil,"wrong asset"
+  end
+  local found
+  for _,o in pairs(FindAllOf("VoyageSwarmTemplate") or {}) do
+    if address(o) and o:GetFName():ToString()==NIGHT then
+      if found or address(o)~=id then return nil,"conflicting asset" end
+      found=true
+    end
+  end
+  if not found then return nil,"asset missing" end
+  local actor
+  for _,a in pairs(FindAllOf("BP_Night_Swarm_Spawner_C") or {}) do
+    if safe(current,a,wid) then
+      if actor or a:GetClass():GetFName():ToString()~="BP_Night_Swarm_Spawner_C" then return nil,"conflicting spawner" end
+      actor=a
+    end
+  end
+  local k=StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+  if actor and address(k) and k:K2_IsTimerPaused(actor,"SpawnEvent")==true then return obj end
+  return nil,"spawner not paused"
+end
+
 -- This method is called on the game thread only, after processing this
 -- frame's moves/removals. No references into a particle array survive SpawnParticle.
 local function spawn(self,target,permit)
@@ -405,23 +471,15 @@ local function spawn(self,target,permit)
     end
   end
   if not h or not self.handlers[hid] or not self.history.clean then return nil,"handler" end
-  local templates=h.SwarmTemplates
-  local length=count(templates)
-  if length>1024 then return nil,"templates" end
-  local template
-  for i=1,length do
-    if i>count(templates) then return nil,"template-change" end
-    local v=templates[i]
-    if type(v)=="userdata" then
-      local kind=v:type()
-      if kind=="RemoteUnrealParam" or kind=="LocalUnrealParam" then v=v:get() end
-    end
-    if address(v) and v:GetFName():ToString()==NIGHT then
-      if template then return nil,"ambiguous" end
-      template=v
-    end
+  local template,why=registered(h)
+  if why then return nil,why end
+  local first=not template
+  if first then
+    if not tight or permit.first~=true or next(tight) then return nil,"registration guard" end
+    local ok,t,reason=pcall(firstNight,self.wid)
+    if not ok or not t then return nil,"registration "..(reason or "read failed") end
+    template=t
   end
-  if not template then return nil,"registration" end
   local tid=address(template)
   local n=count(h.ActiveParticles)
   if n>=180 then return nil,"capacity" end
@@ -430,6 +488,7 @@ local function spawn(self,target,permit)
     local p=sample(h,i)
     if not p or active[p.pk] then return nil,"incomplete" end
     active[p.pk]=true
+    if first and p.kind==NIGHT then return nil,"registration conflict" end
     if p.kind==NIGHT and d(p)<=190^2 then
       local slot=tostring(hid).."/"..tostring(p.pk)
       if not tight or not permit.bound[slot] or not self:sameLife(slot,permit.bound[slot]) then
@@ -451,7 +510,7 @@ local function spawn(self,target,permit)
     local p=particle(h,k)
     return p and identify(p)==NIGHT and address(p.SwarmTemplate)==tid and d(position(p.Location))<=190^2
   end)
-  return {slot=slot,tid=tid,initial=initial==true}
+  return {slot=slot,tid=tid,initial=initial==true,first=first}
 end
 function View:spawnNight(target,permit)
   local ok,r,why=pcall(spawn,self,target,permit)
@@ -462,6 +521,7 @@ function View:birthMatches(candidate,member)
   local r=self.refs[candidate.slot]
   return member and member.born and member.kind==NIGHT and r and not r.lost and r.tid==candidate.tid
     and self:sameLife(candidate.slot,member.life)
+    and (not candidate.first or safe(function() return address(registered(r.h))==candidate.tid end)==true)
 end
 function View:water(slot,stamp)
   if not self:sameLife(slot,stamp) then return end
@@ -475,7 +535,7 @@ function View:water(slot,stamp)
     if type(area)=="number" and area%1==0 and area>=0 and area<=1000000 then return area end
   end)
 end
-local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin,initial,area)
+local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin,initial,area,approach)
   local r = self.refs[slot]
   if not r or r.kind ~= kind or current(r.h,self.wid) ~= r.id then return false end
   if stamp and not self:sameLife(slot,stamp) then return false end
@@ -518,9 +578,23 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,orig
     v.X,v.Y,v.Z=velocity.x,velocity.y,velocity.z
     return true
   end
-  if velocity then
+  if velocity or approach then
     if not stamp or kind~=NIGHT then return false end
-    local at,speed=Motion.step(l,{x=x,y=y,z=z},step,velocity,origin or self.origin,mate,origin~=nil)
+    local at,speed
+    if approach then
+      if origin then
+        if r.lost or p.bSleeping~=false then return false end
+        at=Motion.shortfall(l,{x=x,y=y,z=z},step,origin,mate,approach.from,approach.step,approach.elapsed)
+        if not at then return false end
+        local loc=p.Location
+        loc.X,loc.Y,loc.Z=at.x,at.y,at.z
+        return true
+      end
+      if r.lost or p.bSleeping~=false or (l.x-approach.x)^2+(l.y-approach.y)^2+(l.z-approach.z)^2>1 then return false end
+      at,speed=Motion.approach(l,{x=x,y=y,z=z},step,self.origin,mate)
+    else
+      at,speed=Motion.step(l,{x=x,y=y,z=z},step,velocity,origin or self.origin,mate,origin~=nil)
+    end
     if not at then return false end
     local loc=p.Location
     loc.X,loc.Y,loc.Z=at.x,at.y,at.z
@@ -569,6 +643,15 @@ end
 function View:drive(slot,stamp,p,step,velocity,mate,origin)
   if not stamp or not velocity then return false end
   return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,step,velocity,mate,origin)==true
+end
+function View:approach(slot,stamp,from,p,step,mate)
+  if not stamp or not from or not p then return false end
+  return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,step,nil,mate,nil,nil,nil,from)==true
+end
+function View:shortfall(slot,stamp,from,p,step,elapsed,dt,mate,origin)
+  if not stamp or not from or not p or not origin then return false end
+  local track={from=from,step=step,elapsed=elapsed}
+  return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,dt,nil,mate,origin,nil,nil,track)==true
 end
 function View:remove(slot,kind,stamp)
   return safe(checked,self,slot,kind,true,nil,nil,nil,stamp) == true

@@ -24,7 +24,8 @@ def fixture():
     data[60:64] = (128).to_bytes(4, "little")
     data[128:132] = b"PE\0\0"
     data[220] = 2
-    data.extend(b"BSJB\0PrepareBridge\0")
+    data.extend(b"BSJB\0PrepareBridge\0HostDigest\0")
+    data.extend("1.1.0-sync7".encode("utf-16-le"))
     data.extend(pkg.RELEASES.encode("utf-16-le"))
     return bytes(data)
 
@@ -52,7 +53,7 @@ class LauncherPackageTests(unittest.TestCase):
         a = pkg.build(self.files, self.exe, self.sha.upper(), self.code.lower())
         b = pkg.build(dict(reversed(list(self.files.items()))), self.exe, self.sha, self.code[:8])
         self.assertEqual(a, b)
-        name = f"NTLC-Sync-Test-6-Launcher-{self.code[:8]}-{self.sha[:8].upper()}.zip"
+        name = f"NTLC-Sync-Test-7-Launcher-{self.code[:8]}-{self.sha[:8].upper()}.zip"
         self.assertEqual(set(a), {name, name + ".sha256"})
         self.assertEqual(a[name + ".sha256"], (digest(a[name]) + "  " + name + "\n").encode())
         with zipfile.ZipFile(io.BytesIO(a[name])) as archive:
@@ -90,7 +91,8 @@ class LauncherPackageTests(unittest.TestCase):
     def test_wrong_exe_even_with_its_own_digest(self):
         for data in (b"MZ", self.data[1:], self.data + b"CheckUpdate\0",
                      self.data.replace(b"PE\0\0", b"bad!"), self.data[:220] + b"\x03" + self.data[221:],
-                     self.data.replace(b"PrepareBridge", b"other"), self.data[:-2]):
+                     self.data.replace(b"PrepareBridge", b"other"), self.data.replace(b"HostDigest", b"old"),
+                     self.data.replace("1.1.0-sync7".encode("utf-16-le"), b"old"), self.data[:-2]):
             self.exe.write_bytes(data)
             with self.subTest(bytes=len(data)), self.assertRaises(ValueError):
                 pkg.build(self.files, self.exe, digest(data), self.code)
@@ -105,7 +107,7 @@ class LauncherPackageTests(unittest.TestCase):
                 pkg.main(self.args + ["--verify"])
             self.assertFalse(self.out.exists())
             self.out.mkdir()
-            main = self.out / ("NTLC-Sync-Test-6-" + self.code[:8] + ".zip")
+            main = self.out / ("NTLC-Sync-Test-7-" + self.code[:8] + ".zip")
             main.write_bytes(b"other release")
             pkg.main(self.args)
             pkg.main(self.args + ["--verify"])

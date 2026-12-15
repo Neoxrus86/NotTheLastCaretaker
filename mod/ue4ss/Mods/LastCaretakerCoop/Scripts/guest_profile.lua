@@ -109,9 +109,45 @@ local function write(user,save,expected,bag)
   return os.rename(tmp,name) and read(name)==v or false
 end
 
-function P.incoming(source,slot)
-  local user=profile(slot)
+-- On a Russian Windows installation Unreal can return a UTF-8 FString
+-- while the Lua CRT opens narrow paths in Windows-1251. Only use the
+-- system-provided spelling of this exact local root, never search for a
+-- different profile or accept a second readable spelling of the file.
+local cyrillic={
+  [0x402]=0x80,[0x403]=0x81,[0x453]=0x83,[0x409]=0x8a,[0x40a]=0x8c,[0x40c]=0x8d,
+  [0x40b]=0x8e,[0x40f]=0x8f,[0x452]=0x90,[0x459]=0x9a,[0x45a]=0x9c,[0x45c]=0x9d,
+  [0x45b]=0x9e,[0x45f]=0x9f,[0x40e]=0xa1,[0x45e]=0xa2,[0x408]=0xa3,[0x490]=0xa5,
+  [0x401]=0xa8,[0x404]=0xaa,[0x407]=0xaf,[0x406]=0xb2,[0x456]=0xb3,[0x491]=0xb4,
+  [0x451]=0xb8,[0x454]=0xba,[0x458]=0xbc,[0x405]=0xbd,[0x455]=0xbe,[0x457]=0xbf
+}
+local function hostPath(path,slot)
+  if not path:find("[\128-\255]") then return path end
+  local tail="/Voyage/Saved/SaveGames/"..slot..".sav"
+  if path:sub(-#tail)~=tail or not os.getenv then return path end
+  local root=path:sub(1,-#tail-1)
+  local localRoot=os.getenv("LOCALAPPDATA")
+  if not localRoot then return path end
+  localRoot=localRoot:gsub("\\","/"):gsub("/+$","")
+  if root==localRoot then return path end
+  if not root:match("^%a:/") or root:find("..",1,true) or utf8.len(root)~=#localRoot then return end
+  local i=0
+  for _,u in utf8.codes(root) do
+    i=i+1
+    local byte=u<128 and u or u>=0x410 and u<=0x44f and u-0x350 or cyrillic[u]
+    if not byte or localRoot:byte(i)~=byte then return end
+  end
+  local other,_,code=io.open(path,"rb")
+  if other then other:close();return end
+  if code==2 then return localRoot..tail end
+end
+
+function P.incoming(source,slot,hostAuto)
+  local user=profile(slot,hostAuto==true and slot:match("_AutoSave_0$"))
   if not user then return end
+  -- Guest import callers supply a path already validated by save_import.
+  -- Only the host passes an explicit manual / automatic selection.
+  if hostAuto~=nil then source=hostPath(source,slot) end
+  if not source then return end
   local save=image(source)
   if save then return {slot=slot,user=user,save=save} end
 end
@@ -138,7 +174,11 @@ end
 function P.new(api)
   local t=queued
   queued=nil
-  return setmetatable({api=api,ticket=t,next=0,earlyAt=0},P)
+  local watch
+  if t and t.user and type(t.slot)=="string" and profile(t.slot)==t.user then
+    watch={slot=t.slot,user=t.user,misses=0}
+  end
+  return setmetatable({api=api,ticket=t,next=0,earlyAt=0,watch=watch},P)
 end
 local function note(self,s)self.api.log("profile6 "..s)end
 
@@ -159,7 +199,9 @@ function P:early(now,role,connected)
   if t.slot~=slot then self.ticket=nil;note(self,"different imported slot");return end
   if not t.data then
     t.data=read(location(t.user,t.save))
-    if not t.data then self.ticket=nil;note(self,"no checkpoint for this image");return end
+    if not t.data then
+      self.ticket=nil;note(self,"no checkpoint for this image, cannot restore guest bag, kept imported contents");return
+    end
     t.items,t.expected=decode(t.data,t.user,t.save)
     if not t.items then self.ticket=nil;note(self,"invalid checkpoint");return end
   end
@@ -179,6 +221,31 @@ end
 function P:link()
   self.slot,self.stamp,self.job,self.pending,self.offer=nil,nil,nil,nil,nil
   self.stable,self.bag,self.next,self.user,self.result=nil,nil,0,nil,nil
+  if self.watch then self.watch.due,self.watch.misses=nil,0 end
+end
+-- Only the connected guest tick observes the original imported manual slot.
+-- Never follow autosave rotation, search for a replacement or reopen the save.
+local function slotExists(slot)
+  local gs=StaticFindObject("/Script/Engine.Default__GameplayStatics")
+  if valid(gs) then return gs:DoesSaveGameExist(slot,0) end
+end
+local function observeSlot(self,now,role,slot)
+  local w=self.watch
+  if role~="C" or not slot or self.ticket then
+    w.due,w.misses=nil,0
+    return
+  end
+  if not w.due then w.due=now+5;return end
+  if now<w.due then return end
+  if now-w.due>5 then w.misses=0 end
+  w.due=now+5
+  if slot~=w.slot and profile(slot,true)~=w.user then w.misses=0;return end
+  local ok,present=pcall(slotExists,w.slot)
+  w.misses=ok and present==false and w.misses+1 or 0
+  if w.misses>=3 then
+    self.watch=nil
+    self.api.log("slot7 warning, imported guest slot unavailable. Keep backups and check the slot after closing both games.")
+  end
 end
 local function settled(self,now,span)
   return self.bag and self.stable and now>=self.stable+span
@@ -196,7 +263,7 @@ function P:receive(line,role,now)
     if not self.offer or id~=self.offer.save or token~=self.offer.token
         or (answer~="ok" and answer~="skip") then return false end
     self.offer=nil
-    local slot=self.slot and self.slot:match("^%d+/%d+_(%d)$")
+    local slot=self.slot and (self.slot:match("^%d+/%d+_(%d)$") or self.slot:match("^%d+/%d+_(AutoSave_0)$"))
     local suffix=slot and " for slot "..slot or ""
     note(self,(answer=="ok" and "guest checkpoint confirmed" or "guest checkpoint skipped")..suffix)
     return true
@@ -241,9 +308,9 @@ local function host(self,now,slot,stamp,last,age)
   if not self.stamp then self.stamp,self.slot=stamp,slot;return end
   if self.stamp~=stamp or self.slot~=slot then
     self.stamp,self.slot,self.job,self.offer=stamp,slot,nil,nil
-    -- The launcher offers manual slots. Never acknowledge a rotating
-    -- autosave as the host's selected world or accumulate unusable files.
-    if slot:match("_AutoSave_%d+$") then return end
+    -- Only the launcher's selectable host saves can produce receipts.
+    -- Rotation never reuses a receipt by slot: the exact image must match.
+    if not profile(slot,slot:match("_AutoSave_0$")) then return end
     if type(age)~="number" or not (age>=0 and age<=2) or not settled(self,now,age+1.25) then
       note(self,"skipped busy save");return
     end
@@ -252,6 +319,8 @@ local function host(self,now,slot,stamp,last,age)
     if not path:match("^%a:/") or path:sub(-#ending)~=ending or path:find("..",1,true) then
       note(self,"unavailable save path");return
     end
+    path=hostPath(path,slot)
+    if not path then note(self,"ambiguous save path");return end
     self.job={at=now-age,bag=self.bag,due=now+.35,path=path}
   end
   local o=self.offer
@@ -282,6 +351,7 @@ function P:tick(now,role,chests)
   if now>=self.next then
     self.next=now+.25
     local slot,stamp,last,age=state(self)
+    if self.watch then observeSlot(self,now,role,slot) end
     if not slot then return end
     local bag=not self.ticket and chests:quiet() and encode(self.api.bag()) or nil
     if bag~=self.bag then self.stable,self.bag=now,bag end

@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,11 +27,13 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(pkg.fingerprint(files), hashlib.sha256(content).hexdigest().upper())
 
     def test_cross_runtime_order(self):
-        for first, second, runtime in (("fab_visual", "fabricator_inputs", "Launcher"),
-                                       ("slot0", "slot_x", "Windows PowerShell")):
-            files = {pkg.SCRIPTS + name + ".lua": b"return true\n" for name in (first, second)}
-            with self.subTest(runtime=runtime), self.assertRaisesRegex(ValueError, runtime + " Lua order"):
-                pkg.build({**self.files, **files})
+        files = {pkg.SCRIPTS + key: b"return true\n" for key in ("fab_visual.lua", "fabricator_inputs.lua")}
+        with self.assertRaisesRegex(ValueError, "Launcher Lua order"):
+            pkg.build({**self.files, **files})
+        # Sorted identically in the launcher and in the ST7 bridge, even if
+        # the current PowerShell locale places _ before numbers.
+        files = {pkg.SCRIPTS + key: b"return true\n" for key in ("slot0.lua", "slot_x.lua")}
+        pkg.build({**self.files, **files})
         for name in ("Main.lua", "main.LUA", "m\u0430in.lua", "a-b.lua"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unexpected Lua filename"):
                 pkg.build({**self.files, pkg.SCRIPTS + name: b"return true\n"})
@@ -81,15 +84,18 @@ foreach ($case in Get-ChildItem -Directory) {
                     (folder / name).write_bytes(data)
                     scripts[name] = data
                 hashes[label] = pkg.fingerprint(scripts)[:8]
-            result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-                                    cwd=root, capture_output=True, timeout=30, check=True)
-        rows = {label: (launch, bridge) for label, launch, bridge in
-                (row.split() for row in result.stdout.decode("ascii").splitlines())}
-        self.assertEqual(set(rows), set(cases))
-        for label, (launch, bridge) in rows.items():
-            with self.subTest(label=label):
-                self.assertEqual(launch == hashes[label], label != "launcher")
-                self.assertEqual(bridge == hashes[label], label != "bridge")
+            for exe in ("powershell.exe", "pwsh.exe"):
+                if exe != "powershell.exe" and not shutil.which(exe):
+                    continue
+                result = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", command],
+                                        cwd=root, capture_output=True, timeout=30, check=True)
+                rows = {label: (launch, bridge) for label, launch, bridge in
+                        (row.split() for row in result.stdout.decode("ascii").splitlines())}
+                self.assertEqual(set(rows), set(cases))
+                for label, (launch, bridge) in rows.items():
+                    with self.subTest(label=label, engine=exe):
+                        self.assertEqual(launch, bridge)
+                        self.assertEqual(launch == hashes[label], label != "launcher")
 
     def test_staged_blobs_only(self):
         # A fixture index models uncommitted additions. No changes to the actual index.
@@ -110,7 +116,7 @@ foreach ($case in Get-ChildItem -Directory) {
         version, result = pkg.build(self.files)
         self.assertEqual(pkg.build(dict(reversed(list(self.files.items()))), version), (version, result))
         self.assertEqual(pkg.build(self.files, version[:8].lower()), (version, result))
-        name = "NTLC-Sync-Test-6-" + version[:8] + ".zip"
+        name = "NTLC-Sync-Test-7-" + version[:8] + ".zip"
         self.assertEqual(set(result), {name, name + ".sha256"})
         digest = hashlib.sha256(result[name]).hexdigest()
         self.assertEqual(result[name + ".sha256"], (digest + "  " + name + "\n").encode())

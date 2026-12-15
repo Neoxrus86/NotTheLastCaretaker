@@ -36,11 +36,20 @@ function Z.new(log)
  self:reset()
  return self
 end
+local function endHold(self,how)
+ local h=self.interrupted
+ self.interrupted=nil
+ if h and h.since then
+  local ms=math.max(0,math.floor((os.clock()-h.since)*1000+.5))
+  pcall(self.log,"weather7 hold end result="..how.." ms="..ms)
+ end
+end
 function Z:clear()
+ endHold(self,"released")
  self:restore()
  self.lastCount,self.gain,self.command,self.still=nil,nil,nil,nil
  for _,o in pairs(self.created or {})do pcall(remove,o,self.wid)end
- if self.created and next(self.created) then self.log("weather5 guest local weather restored")end
+ if self.created and next(self.created) then pcall(self.log,"weather5 guest local weather restored")end
  self.created={}
 end
 function Z:reset()
@@ -417,7 +426,67 @@ local function stable(self,w,p,ws,where,r,now)
  for _,o in pairs(self.created) do if not owned(o,self.wid) then return false end end
  return true
 end
-function Z:tick(now,w,p,role,online,send,sky,peer)
+-- For an admitted guest in a brief PAUSED interval only. Hold the already
+-- owned pair in place, without replaying inputs, applying wind or sending.
+-- The 5.2 s and 10 m limits are measured from the last complete pair.
+function Z:keepsLink(now,w,p,net,full)
+ local h=self.interrupted
+ if not (h and net and net.role=="C" and self.role=="C"
+     and not net.blocked and not net.loading and net.worldId==h.pair.key
+     and (net.state=="PAUSED" and net.connected==false or net.state=="READY" and net.connected==true)
+     and finite(now-h.pair.wave,0,5.2) and finite(now-h.pair.air,0,5.2)) then return false end
+ if not full and now<h.check then return true end
+ local a=h.pair
+ if not (a.wid==self.wid and id(w)==a.wid and id(p)==a.pawn and id(p:GetWorld())==a.wid
+     and p:IsActorBeingDestroyed()==false and a.ws and a.ws~=0
+     and dist2(p:K2_GetActorLocation(),a)<1000^2
+     and owned(self.created.air,a.wid) and owned(self.created.base,a.wid)) then return false end
+ for _,o in pairs(self.created) do if not owned(o,a.wid) then return false end end
+ h.check=now+.13
+ return true
+end
+function Z:linkChange(now,w,p,net,sky)
+ if not (net and net.role=="C" and self.role=="C" and type(net.worldId)=="string" and net.worldId~="" and self.wid) then return false end
+ local h=self.interrupted
+ if not h then
+  local a=self.still
+  if not (net.state=="PAUSED" and not net.connected and a and a.key==net.worldId
+      and a.waveSeq>0 and a.airSeq and a.airSeq>0
+      and finite(now-a.air,0,1) and finite(now-a.wave,0,1)) then return false end
+  -- Only the identity of the source subsystem survives the pause.
+  if not (a.wid and a.wid~=0 and a.pawn and a.pawn~=0 and a.ws and a.ws~=0
+      and id(sky.ws)==a.ws and belongs(sky.ws,a.wid)) then return false end
+  h={pair=a}
+  self.interrupted=h
+ end
+ if not self:keepsLink(now,w,p,net,true) then return false end
+ -- Air and water packet sequences restart on the new connection.
+ -- A repeated interruption never renews the retained pair's deadlines.
+ self.still,self.info,self.lastSeq,self.next=nil,nil,0,0
+ self.command,self.gain=nil,nil
+ self.preset,self.ocean,self.refreshAt,self.oceanNext=nil,nil,0,0
+ h.ready,h.first=net.connected and now or nil,nil
+ if not h.since then
+  h.since=now
+  pcall(self.log,"weather7 hold begin")
+ end
+ return true
+end
+local function rejoined(self,now,w,p,net,sky)
+ local h=self.interrupted
+ if not h.ready or not net or not net.connected or not self:keepsLink(now,w,p,net,true)
+    or id(sky.ws)~=h.pair.ws or not belongs(sky.ws,h.pair.wid) then return false end
+ local f,r=self.info,sky.last
+ if f and (f.at<h.ready or self.lastSeq<1) or r and (r.at<h.ready or not sane(r.v) or not r.seq) then
+  return false
+ end
+ if f or r then
+  h.first=h.first or math.min(f and f.at or now,r and r.at or now)
+  if not finite(now-h.first,0,.30) then return false end
+ end
+ if f and r then return true end
+end
+local function updateField(self,now,w,p,role,online,send,sky,peer,net)
  if not online or not valid(w) or not valid(p) or id(p:GetWorld())~=id(w) then
   if self.role or self.info then self:reset()end
   return
@@ -426,6 +495,11 @@ function Z:tick(now,w,p,role,online,send,sky,peer)
  self.role,self.wid=role,id(w)
  if now<self.next then return end
  self.next=now+(role=="H" and .23 or .13)
+ if self.interrupted then
+  local ok,res=pcall(rejoined,self,now,w,p,net,sky)
+  if not ok or res==false then self:reset();return end
+  if not res then return end
+ end
  local ws=sky.ws
  if not belongs(ws,self.wid) then self:clear();return end
  local where=p:K2_GetActorLocation()
@@ -476,8 +550,15 @@ function Z:tick(now,w,p,role,online,send,sky,peer)
  local f=self.info
  if not self.noWaves and self.created.base and f and finite(now-f.at,0,.75)
      and finite(now-r.at,0,.75) and (not a or a.air~=r.at or a.wave~=f.at) then
-  self.still={air=r.at,wave=f.at,airSeq=r.seq,waveSeq=self.lastSeq,
+  self.still={key=net and net.worldId,air=r.at,wave=f.at,airSeq=r.seq,waveSeq=self.lastSeq,
      wid=self.wid,pawn=id(p),ws=id(ws),X=where.X,Y=where.Y,Z=where.Z}
+  if self.interrupted then endHold(self,"paired") end
  end
+ if self.interrupted then self:reset() end
+end
+function Z:tick(...)
+ if not self.interrupted then return updateField(self,...) end
+ -- An invalid native reference must not leave a deferred pair active.
+ if not pcall(updateField,self,...) then self:reset() end
 end
 return Z

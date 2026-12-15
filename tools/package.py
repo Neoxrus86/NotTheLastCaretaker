@@ -1,4 +1,4 @@
-"""Build a reproducible Sync Test 6 update from the Git index or check an existing pair."""
+"""Build a reproducible Sync Test 7 update from the Git index or check an existing pair."""
 from __future__ import annotations
 
 import argparse
@@ -12,13 +12,16 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = "mod/ue4ss/Mods/LastCaretakerCoop/Scripts/"
 BRIDGE = "mod/CoopBridge.ps1"
-BRIDGE_SHA = "026eae7f27dea3958d674444af9154fc70ed21b054c15976b3ac57d396d655b4"
+BRIDGE_SHA = "b9f005ce8bd95b6a0a2c349eed5ae226983cf3a6b51450ed672da1e0da8d644f"
 DOCS = ("docs/sync/INSTALL-RU.txt", "docs/sync/CODEX-RU.txt")
 CHECK = "tools/Check-Coop.ps1"
-CHECK_SHA = "e12079b4f39c581e122fa2228ac063a1041af66f18cc0e74b267f2c60e28f191"
+CHECK_SHA = "bc1d250dc2b6f0914480a3c2a4f836bc63bd4ceb3bc9684611d842b9c7718cf6"
 FIXED = ("LICENSE", BRIDGE, CHECK, *DOCS)
 REQUIRED = {"main.lua", "world_sync.lua", "guest_profile.lua", "network.lua",
-            "save_import.lua", "autoload.lua"}
+            "save_import.lua", "autoload.lua", "cargo_deck.lua", "experience.lua",
+            "night_claim.lua", "night_light.lua", "phone_sync.lua", "phone_journal.lua", "recycler.lua",
+            "recycler_timer.lua", "recycler_output.lua", "recycler_intake.lua", "ship_readback.lua",
+            "wave_clock.lua", "water_debt.lua", "weather_field.lua"}
 REQUIRE = re.compile(rb"""\brequire\s*\(?\s*['"]([a-z0-9_]+)['"]""")
 PRIVATE = re.compile(
     r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)|(?<!\d)\d{17,}(?!\d)"
@@ -40,14 +43,11 @@ def fingerprint(scripts):
 def check_script_order(scripts):
     """Check the lower-case ASCII names accepted by build, without changing their hash."""
     names = sorted(scripts, key=str.lower)
-    # OrdinalIgnoreCase folds ASCII letters to upper case, before '_'.
-    # Windows PowerShell's Sort-Object Name places '_' between '.' and
-    # digits for these names. '/' represents that rank and is never a filename.
-    for runtime, order in (("Launcher", sorted(names, key=str.upper)),
-                           ("Windows PowerShell", sorted(names, key=lambda n: n.replace("_", "/")))):
-        for expected, actual in zip(names, order):
-            if expected != actual:
-                raise ValueError(f"{runtime} Lua order differs: {expected} and {actual}")
+    # Retain ASCII-lowercase order for existing offline verifiers. The
+    # launcher and both bridge engines use OrdinalIgnoreCase (ASCII uppercase).
+    for expected, actual in zip(names, sorted(names, key=str.upper)):
+        if expected != actual:
+            raise ValueError(f"Launcher Lua order differs: {expected} and {actual}")
 
 
 def git(*args, data=None):
@@ -123,7 +123,7 @@ def build(files, expect=None, trial=False):
     version = fingerprint(scripts)
     if expect is not None and expect.upper() not in (version[:8], version):
         raise ValueError("Different script fingerprint")
-    name = "NTLC-Sync-Test-6-" + ("PREVIEW-" if trial else "") + version[:8] + ".zip"
+    name = "NTLC-Sync-Test-7-" + ("PREVIEW-" if trial else "") + version[:8] + ".zip"
     payload = {"Scripts/" + k: b for k, b in scripts.items()}
     payload.update({"LICENSE": files["LICENSE"], "CoopBridge.ps1": files[BRIDGE],
                     "Check-Coop.ps1": files[CHECK]})

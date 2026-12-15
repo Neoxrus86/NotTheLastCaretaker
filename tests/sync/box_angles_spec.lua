@@ -66,6 +66,7 @@ StaticFindObject=function(path)
 end
 FindAllOf=function(n)
   if n=="VoyageBoatPawn" then return {active.boat,active.other} end
+  if n==active.cls.name then return {active.pending} end
 end
 function k:InverseTransformRotation(t,r)
   if active.blind then error("unavailable rotation") end
@@ -83,8 +84,8 @@ function lib:SpawnRuntimeActorFromClass(world,cls,t)
   assert(world==active.world and cls==active.cls)
   return active.actor(cls,t.Translation,t.Rotation)
 end
-local function scene(role)
-  local s={time=0,spawns=0,welds=0,sent={},room="ab-c-1",world=object("World"),cls=object(BOX)}
+local function scene(role,module)
+  local s={time=0,spawns=0,welds=0,sent={},room="ab-c-1",world=object("World"),cls=object(module or BOX)}
   local sub=object("Subsystem")
   function s.actor(cls,loc,rot)
     local a=object(cls.name.."_1")
@@ -120,8 +121,8 @@ local function scene(role)
   assert(load(adapter,"@world_sync/angles","t",env))()
   local v=View.new({core=c,world=function()return s.world end,subsystem=function()return sub end,
     boat=boat,id=function(a)return tostring(a.persistent.PersistentUniqueIdRuntime)end,
-    key=function(a)return a.key end,kind=function()return {box=true}end,static=function()return false end,
-    path=function(cls)return "/Game/Blueprints/Interactives/Containers/"..cls.name:sub(1,-3).."."..cls.name end,
+    key=function(a)return a.key end,kind=function()return module and {module=true} or {box=true}end,static=function()return false end,
+    path=function(cls)return (module and "/Game/Blueprints/Modules/Generators/" or "/Game/Blueprints/Interactives/Containers/")..cls.name:sub(1,-3).."."..cls.name end,
     rotate=Rot.make,asset=function()return s.cls end,known=function()return false end,
     mark=function(a,key)a.key=key end,register=function(a)c:moverAdd(a.key,a)end,log=api.log})
   s.b=Build.attach(c,v,function()return s.room end)
@@ -130,7 +131,7 @@ local function scene(role)
     local x,y,z=Boats.toWorld(self.deck,120,-85,112.35,0)
     local a=self.actor(self.cls,{X=x,Y=y,Z=z},turn(self.boat.root.rot,q))
     if not loose then a.parent,a.root.link=self.boat,self.boat.root end
-    local key="new"..role.."-91:"..BOX
+    local key="new"..role.."-91:"..self.cls.name
     assert(self.b:begin(key,a))
     a.key=key
     c:moverAdd(key,a)
@@ -146,10 +147,10 @@ local function scene(role)
   end
   return s
 end
-local function send(role,q)
-  local sender=scene(role)
+local function send(role,q,module)
+  local sender=scene(role,module)
   local m,key=sender:offer(q)
-  local receiver=scene(role=="H" and "C" or "H")
+  local receiver=scene(role=="H" and "C" or "H",module)
   receiver.blocked=true
   receiver:step(m)
   assert(receiver.spawns==0 and receiver.b.inbox[key])
@@ -158,7 +159,7 @@ local function send(role,q)
   receiver:step()
   local a=assert(receiver.c.movers[key],receiver.last)
   local err=angle(q,a.root.relative)
-  print(("Box angle %s local yaw %.2f, error %.5f deg"):format(role,q.Yaw,err))
+  print(("%s angle %s local yaw %.2f, error %.5f deg"):format(module or "Box",role,q.Yaw,err))
   assert(err<.02,"relative orientation lost")
   local x,y,z=Boats.toDeck(receiver.deck,a.loc.X,a.loc.Y,a.loc.Z,0)
   assert(math.abs(x-120)<.02 and math.abs(y+85)<.02 and math.abs(z-112.35)<.02)
@@ -208,3 +209,43 @@ local loose=scene("C"):offer(Rot.make(1,2,3),true)
 local _,l=Build.parse(loose,"H")
 assert(l.mount=="" and not l.deckAngles)
 print("Box angles passed, including retry, duplicate, legacy mount and loose box")
+
+-- The completed ST7 wind module ended up on the root even though its
+-- placement preview selected a child static mesh. Keep the exact root check.
+local wind="BP_Module_WindTurbine_Small_C"
+local panel="BP_Module_Rotator_Solar_Panel_Level2_New_C"
+for _,module in ipairs({wind,panel})do
+  for _,role in ipairs({"H","C"})do
+    local q=Rot.make(60,.05,179.99)
+    local m,key=send(role,q,module)
+    local opposite=role=="H" and "C" or "H"
+    local peer=scene(opposite,module)
+    -- A concurrent native actor waiting for its ID must prevent creation.
+    local x,y,z=Boats.toWorld(peer.deck,120,-85,112.35,0)
+    peer.pending=peer.actor(peer.cls,{X=x,Y=y,Z=z},q)
+    peer:step(m)
+    assert(peer.spawns==0 and not peer.c.movers[key])
+    local other=scene(opposite,module)
+    other.other=other.actor(object(BARGE))
+    other:step(m)
+    assert(other.spawns==0 and not other.c.movers[key])
+    -- Existing V peers, missing input transform and loose results.
+    local old=scene(role,module)
+    old.blind=true
+    local line=old:offer(q)
+    assert(line:find("\tV\t") and Build.parse(line,opposite))
+    local loose=scene(role,module):offer(q,true)
+    assert(not loose:find("\tR\t") and Build.parse(loose,opposite))
+    local retry=scene(opposite,module)
+    retry.blind=true
+    retry:step(m)
+    assert(retry.spawns==0 and not retry.b.attempted[key])
+    retry.blind=false;retry:step()
+    assert(retry.spawns==1 and retry.welds==1)
+    local stem=module:sub(1,-3)
+    local notAllowed=m:gsub(stem,"BP_Module_WindTurbine_Other")
+    assert(not Build.parse(notAllowed,opposite))
+    assert(not Build.parse((m:gsub(BARGE,"BP_Boat_Other_C")),opposite))
+  end
+end
+print("Confirmed wind and panel relative rotations, overlap and duplicate checks passed")

@@ -100,11 +100,16 @@ def interpolate(times, values, at):
     return values[i-1] + fraction*(values[i]-values[i-1])
 
 
+def packet_fields(line):
+    """Read original TSV and ST7 rows with a trailing connection stamp."""
+    return re.sub(r"\t@7[0-9a-f]{16}$", "", line).split("\t")
+
+
 def wire(folder, n):
     def packets(role):
         for line in (folder / (role+".tsv")).read_text("utf8", errors="replace").splitlines():
             if line.startswith("j\t"):
-                yield line.split("\t")
+                yield packet_fields(line)
     replies = [p for p in packets("C") if p[1]=="R" and len(p)==7]
     bound, removed = ({(p[2],p[4],p[5]):i for i,p in enumerate(replies) if p[6]==state}
                       for state in ("bound","removed"))
@@ -209,6 +214,10 @@ def compare(folder):
 
 
 def checks():
+    row = "j\tR\tepoch\t9\t2\t1\tbound"
+    stamped = row + "\t@7" + "af"*8
+    require(packet_fields(row)==packet_fields(stamped)==row.split("\t"), "Wire stamp changed fields")
+    require(len(packet_fields(stamped[:-1]))==8, "Malformed stamp was accepted")
     rng=np.random.default_rng(57)
     for n in range(1,8):
         for _ in range(4):

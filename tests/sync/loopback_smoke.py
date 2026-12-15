@@ -56,6 +56,14 @@ def fixture_text(d):
     source = src.decode("utf8")
     a, b = source.index('  Write-Host "Your IP'), source.index("  $list = @(")
     source = source[:a] + source[b:]
+    a, b = source.index("  static string LocalGame()"), source.index("  static bool SameGame()")
+    assert source[a:b].count("Process.GetProcessesByName(GameProcess)") == 1
+    source = source[:a] + """
+  static string LocalGame() {
+    string path = Path.Combine(dir, "playing.fixture");
+    return File.Exists(path) ? File.ReadAllText(path) : "";
+  }
+""" + source[b:]
     for old, new in (
         ("# settings remembered between sessions", r"""
 $actual = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
@@ -64,7 +72,10 @@ if ($actual -cne $env:FIXTURE_DIGEST) { throw 'Unicode password mismatch' }
 """),
         ("new TcpListener(IPAddress.Any, port)", "new TcpListener(IPAddress.Loopback, port)"),
         ("c.Connect(ip, port)", "c.Connect(IPAddress.Loopback, port)"),
-        ("Process.GetProcessesByName(GameProcess).Length > 0", 'File.Exists(Path.Combine(dir, "playing.fixture"))'),
+        ("while (!dead) {", """while (!dead) {
+          string breakFile = Path.Combine(dir,"break.fixture");
+          if (File.Exists(breakFile)) { File.Delete(breakFile); throw new IOException("fixture disconnect"); }
+"""),
         ("$Dir = (Resolve-Path -LiteralPath $Dir).Path", r"""
 $ErrorActionPreference='Stop'
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
@@ -104,6 +115,8 @@ def setup(work, role, binary, label="test"):
     s = root(d) / ident
     s.mkdir(parents=True)
     (s / (ident + ("_3.sav" if role=="H" else "_0.sav"))).write_bytes(WIRE if role=="H" else PRIVATE)
+    if role == "H":
+        (s / (ident + "_AutoSave_0.sav")).write_bytes(WIRE)
     fixture_text(d)
     return d
 
@@ -161,7 +174,7 @@ class Side:
                 elapsed = round(time.monotonic() - start, 1)
                 raise RuntimeError(f"{self.mode} {self.phase} {self.name} wait={key} observed={elapsed}s {row}")
             self.log.append(row)
-            if row.startswith(("ONLINE ", "WARN ", "PROFILE_", "SKIPPED", "CLOSED")):
+            if row.startswith(("ONLINE ", "WARN ", "PROFILE_", "REFUSED", "RESUMED", "CLOSED")):
                 print(self.name, row, flush=True)
             if row == key:
                 return
@@ -182,9 +195,11 @@ class Side:
 def pass_line(origin, dest, seq):
     text = b"P\tfixture-" + str(seq).encode() + b"\n"
     start = time.monotonic()
-    with next(origin.glob("coop_out_*.log")).open("ab") as f:
+    sending = (origin / "coop_session.txt").read_text("utf-8").split()[0]
+    receiving = (dest / "coop_session.txt").read_text("utf-8").split()[0]
+    with (origin / f"coop_out_{sending}.log").open("ab") as f:
         f.write(text)
-    path = next(dest.glob("coop_in_*.log"))
+    path = dest / f"coop_in_{receiving}.log"
     while time.monotonic() - start < 5:
         if text in path.read_bytes():
             return
@@ -192,52 +207,114 @@ def pass_line(origin, dest, seq):
     raise AssertionError("wire forwarding")
 
 
-def import_save(folder, client, source_name=None):
-    old = Path.cwd()
+def make_game(folder, client, source_name=None, auto=False):
+    """Real Lua load gate and network, fixture codec, clock, and UE objects."""
+    lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False, register_builtins=False)
+    lua.execute("package.path=''; package.cpath=''; os.execute=nil; io.popen=nil; package.loadlib=nil; python=nil")
+    for name in ("boxes", "guest_profile", "save_import", "network", "autoload"):
+        lua.execute("local k,s=...; package.preload[k]=assert(load(s,k,'t'))", name,
+                    (folder / SCRIPTS / (name + ".lua")).read_text("utf-8-sig"))
+    ident = CLIENT if client else HOST
+    slot = ident + "/" + ident + ("_1" if client else ("_AutoSave_0" if auto else "_3"))
+    return lua.execute(r"""
+    local dir,slot,source,wire,native,guest=...
+    local function file(n)return dir..'/'..n..'.sav' end
+    local function text(v)return {ToString=function()return v end}end
+    local function yes()return true end
+    local gs={IsValid=yes}
+    function gs:DoesSaveGameExist(n)
+        local f=io.open(file(n),'rb');if not f then return false end;f:close();return true
+    end
+    function gs:LoadGameFromSlot(n)
+        local f=assert(io.open(file(n),'rb'));local b=f:read('*a');f:close()
+        assert(b==((not guest or n==source) and wire or native))
+        return {IsValid=yes,slot=n==source and 'host' or slot,
+            SetSlotName=function(self,s)self.slot=s end, GetSlotName=function(self)return text(self.slot)end,
+            GetFullSaveGamePath=function(self,s)return text(file(s))end}
+    end
+    function gs:SaveGameToSlot(obj,n)
+        assert(guest and obj.slot==slot and n:find('/coop_native_',1,true))
+        local f=assert(io.open(file(n),'wb'));assert(f:write(native));assert(f:close());return true
+    end
+    local selected,loaded,tick=nil,nil,nil
+    local gi={IsValid=yes,GetAddress=function()return 1 end,WorldMap=text('fixture'),
+        GetCurrentState=function()return text(selected and 'Playing' or 'MainMenu')end,
+        TravelToWorldWithSaveGame=function(_,map,sg,n)
+            assert(not selected and n==slot and sg:GetSlotName():ToString()==slot)
+            selected,loaded=n,sg;return true end}
+    local subsystem={IsValid=yes,HasPendingSaveGame=function()return false end,
+        GetLastSaveGame=function()return loaded end,GetLastSaveSlotName=function()return text(selected)end}
+    local clock,base=0,os.time()
+    os.time=function()return base+math.floor(clock)end
+    os.clock=function()return clock end
+    local w={IsValid=yes,GetAddress=function()return 9 end}
+    local lib={IsValid=yes,GetWorldTimeSeconds=function(_,world)assert(w==world);return clock end}
+    FindFirstOf=function(k)
+        if k=='VoyageGameInstance' then return gi end
+        if k=='VoyageGameStateSubsystem' then return subsystem end
+    end
+    StaticFindObject=function(k)
+        if k:find('VoyageMiscBlueprintFunctionLibrary')then return lib end
+        if k=='/Script/Engine.Default__KismetSystemLibrary' then
+            return {IsValid=yes,GetProjectSavedDirectory=function()return text(assert(dir:match('^(.*)/SaveGames$')))end}
+        end
+        return gs
+    end
+    LoopInGameThreadWithDelay=function(_,f)tick=f end
+    print=function()end
+    require('autoload')
+    local net=require('network')
+    local c={connected=false,tag='fixture',send=function()end,
+        setConnected=function(self,v)self.connected=v end,api={log=function()end}}
+    local profile
+    return function(t)
+        if not t then net.leave();return end
+        clock=t
+        if t%1==0 then tick() end
+        if selected then
+            net.update(t,w)
+            if net.worldId then
+                profile=profile or require('guest_profile').new({})
+                net.syncStart(c,t)
+                net.flush()
+            end
+        end
+        assert(not net.blocked, 'fixture world blocked')
+        if net.connected then
+            assert(c.connected and selected==slot and ((profile.ticket~=nil)==guest))
+            return true
+        end
+        return false
+    end
+    """, root(folder).as_posix(), slot, source_name, WIRE, NATIVE, client)
+
+
+def import_pair(host, client, staged, auto):
+    previous = Path.cwd()
+    games = {}
     try:
-        os.chdir(folder)
-        lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False, register_builtins=False)
-        lua.execute("package.path=''; package.cpath=''; os.execute=nil; io.popen=nil; package.loadlib=nil; python=nil")
-        for name in ("boxes", "guest_profile", "save_import", "autoload"):
-            lua.execute("local k,s=...; package.preload[k]=assert(load(s,k,'t'))", name,
-                        (folder / SCRIPTS / (name + ".lua")).read_text("utf-8-sig"))
-        ident = CLIENT if client else HOST
-        slot = ident + "/" + ident + ("_1" if client else "_3")
-        result = lua.execute(r"""
-        local dir,slot,source,wire,native,guest=...
-        local function file(n)return dir..'/'..n..'.sav' end
-        local gs={}
-        function gs:DoesSaveGameExist(n) return n==source or n==slot end
-        function gs:LoadGameFromSlot(n)
-            local f=assert(io.open(file(n),'rb'));local b=f:read('*a');f:close()
-            assert(b==((not guest or n==source) and wire or native))
-            return {IsValid=function()return true end,slot=n==source and 'host' or slot,
-                SetSlotName=function(self,s)self.slot=s end,GetSlotName=function(self)return self.slot end}
-        end
-        function gs:SaveGameToSlot(obj,n)
-            assert(guest and obj.slot==slot and n:find('/coop_native_',1,true))
-            local f=assert(io.open(file(n),'wb'));assert(f:write(native));assert(f:close());return true
-        end
-        local selected,tick=false,nil
-        local instance={IsValid=function()return true end,WorldMap={ToString=function()return 'fixture'end},
-            GetCurrentState=function()return {ToString=function()return 'MainMenu'end}end,
-            TravelToWorldWithSaveGame=function(self,map,sg,n)selected=n;return true end}
-        local now=os.time();os.time=function()return now end
-        FindFirstOf=function()return instance end
-        StaticFindObject=function()return gs end
-        LoopInGameThreadWithDelay=function(_,f)tick=f end
-        print=function()end
-        require('autoload')
-        tick();now=now+4;tick()
-        local p=require('guest_profile').new({})
-        return selected==slot and ((p.ticket~=nil)==guest)
-        """,root(folder).as_posix(),slot,source_name,WIRE,NATIVE,client)
-        assert result
+        for d in (host, client):
+            os.chdir(d)
+            games[d] = make_game(d, d == client, staged if d == client else None, auto)
+        for frame in range(72):
+            ready = []
+            for d, tick in games.items():
+                os.chdir(d)
+                ready.append(tick(frame * 0.5))
+            if all(ready):
+                return
+            time.sleep(.075)
+        raise AssertionError("world verification timeout")
     finally:
-        os.chdir(old)
+        try:
+            for d, tick in games.items():
+                os.chdir(d)
+                tick(None)
+        finally:
+            os.chdir(previous)
 
 
-def stage(host, client, again):
+def stage(host, client, again, auto=False):
     """Check raw staging, autoload, native mock publication and the next receipt."""
     h, c = host.dir, client.dir
     marker = c / "coop_autoload.txt"
@@ -261,14 +338,14 @@ def stage(host, client, again):
     host.act("prepare", "PREPARED")
     client.act("prepare", "PREPARED")
     assert marker.read_bytes() == before
-    import_save(h, False)
-    import_save(c, True, record["source"])
+    import_pair(h, c, record["source"], auto)
     assert dest.read_bytes() == NATIVE and not staged.exists()
     assert not marker.exists() and not pending.exists()
     receipt = (c / "coop_native_receipt.txt").read_bytes()
     assert re.fullmatch(slot.encode() + rb"\n[0-9a-f]{32}\n", receipt)
     assert (root(c) / CLIENT / (CLIENT + "_0.sav")).read_bytes() == PRIVATE
     assert (root(h) / HOST / (HOST + "_3.sav")).read_bytes() == WIRE
+    assert (root(h) / HOST / (HOST + "_AutoSave_0.sav")).read_bytes() == WIRE
     print("PASS stage, mock codec, profile ticket, receipt and intact originals",
           "reused" if again else "first", flush=True)
 
@@ -321,47 +398,58 @@ def exercise(work, mode, binary, wide):
         host, client = open_side(h), open_side(c)
         online(host, client)
         assert client.log.index("READY") < next(i for i, row in enumerate(client.log) if row.startswith("ONLINE "))
+        stage(host, client, False)
         pass_line(h, c, 1)
         pass_line(c, h, 2)
-        stage(host, client, False)
+
+        # A broken stream can resume only the same pair with no new import.
+        mark("2-resume")
+        receipts = {d: (d / "coop_session.txt").read_bytes() for d in (h, c)}
+        for d in (h, c):
+            (d / "playing.fixture").write_bytes(b"one")
+        (c / "break.fixture").write_bytes(b"once")
+        host.send("down")
+        client.send("down")
+        host.until("DOWN")
+        client.until("DOWN")
+        online(host, client)
+        assert all("RESUMED" in x.log for x in (host, client)) and client.log.count("READY") == 1
+        assert all(data.endswith(b"L7 1\n") for data in receipts.values())
+        assert all((d / "coop_session.txt").read_bytes() == receipts[d][:-2]+b"2\n" for d in (h, c))
+        assert all(not (c / f).exists() for f in ("coop_autoload.txt", "coop_import.txt", "coop_backups"))
+        pass_line(h, c, 3)
+        pass_line(c, h, 4)
+        print("PASS same-pair reconnect and two-way traffic", flush=True)
         client.close()
         host.act("down", "DOWN")
 
-        # A running guest skips the transfer but remains connected.
-        mark("2-skip")
-        (c / "playing.fixture").write_bytes(b"yes")
+        # A restarted guest bridge must not attach to a previously loaded game.
+        mark("3-stale-game")
         client = open_side(c)
-        online(host, client)
-        assert all("SKIPPED" in x.log for x in (host, client)) and "READY" not in client.log
-        assert all(not (c / f).exists() for f in ("coop_autoload.txt", "coop_import.txt", "coop_backups"))
-        client.act("prepare", "PREPARED")
-        pass_line(h, c, 3)
-        pass_line(c, h, 4)
-        print("PASS SKIP and two-way traffic", flush=True)
-        host.close()
-        client.act("down", "DOWN")
-
-        # Let the same guest process reconnect to a host with no transfer.
-        mark("3-nosave")
-        (c / "playing.fixture").unlink()
-        host = open_side(h, "N")
-        online(host, client)
-        host.act("prepare", "PREPARED")
-        client.act("prepare", "PREPARED")
-        assert all(not (d / f).exists() for d in (c, h) for f in ("coop_autoload.txt", "coop_import.txt"))
+        host.send("refuse")
+        client.send("refuse")
+        host.until("REFUSED")
+        client.until("REFUSED")
         assert "READY" not in client.log
-        print("PASS NOSAVE after reconnect", flush=True)
-        host.close()
-        client.act("down", "DOWN")
-
-        # Reconnect again with a transfer, this time requiring the backup.
-        mark("4-reuse")
-        host = open_side(h)
-        online(host, client)
-        stage(host, client, True)
-        host.close()
-        client.act("down", "DOWN")
+        for d in (h, c):
+            assert not (d / "coop_import.txt").exists() and not (d / "coop_autoload.txt").exists()
         client.close()
+        host.close()
+        for d in (h, c):
+            (d / "playing.fixture").unlink()
+        print("PASS stale games refused, no incoming save", flush=True)
+
+        # Two clean pairs verify AutoSave_0 and manual reuse of the issued slot.
+        for i, code in enumerate(("A", "3"), 4):
+            mark(f"{i}-reuse-{code}")
+            host, client = open_side(h, code), open_side(c)
+            online(host, client)
+            stage(host, client, True, auto=code == "A")
+            pass_line(h, c, i * 2)
+            pass_line(c, h, i * 2 + 1)
+            host.close()
+            client.act("down", "DOWN")
+            client.close()
         events = [row for p in procs for row in p.log if row.startswith("ONLINE ")]
         assert len(events) == 8 and all("nickUI=ok nickDisk=ok" in row for row in events), "nickname mismatch"
         print("PASS", mode, "eight Unicode comparisons, regular close and session state", flush=True)

@@ -20,7 +20,12 @@ function J.new(host,serial)
 end
 function J:reset()
   self.peer=nil
-  for _,r in pairs(self.ids) do r.ask,r.confirm,r.retry=nil,nil,nil end
+  for _,r in pairs(self.ids) do r.ask,r.confirm,r.retry,r.sparse=nil,nil,nil,nil end
+end
+-- Only remove the record that was actually checked. A new occupant of
+-- the same slot or a later record for this id must be left alone.
+function J:forget(r)
+  remove(self,r)
 end
 function J:room(name)
   if self.host or not name or #name>44 or not name:match("^%x+%-%x+%-%x+$")
@@ -120,12 +125,12 @@ end
 -- The guest uses an old local slot only after every intervening scan has
 -- observed that same generation. A new transport must also supply a fresh
 -- N/M offer. A live record has priority over a delayed reply about a death.
-function J:resolve(e,obs,now,bind,retire)
+function J:resolve(e,obs,now,bind,retire,sparse)
   if self.host or not self.peer or not recent(now,e.atB,3.3) or not obs.clean or e.spawnFault
       or not e.mate or not e.stats or e.stats.groups~=1 or e.stats.unknown~=0 then return end
   local quota=8
   for id,r in pairs(self.ids) do
-    local link=e.links[id]
+    local link,check=e.links[id],e.removing[id]
     local slot=r.slot
     local p=obs.members[slot]
     local wire=e.remote[id]
@@ -133,18 +138,26 @@ function J:resolve(e,obs,now,bind,retire)
     if link and link.stamp==r.life and live then
       r.live=now
       if link.count and link.count>=4 then r.firm=r.epoch end
-    elseif not link and p and p.life==r.life and e.reserved[slot]==r.life
+    -- Once D retires this id, only its exact, in-flight receipt can
+    -- request x. Never reissue q for a replacement at that same sequence.
+    elseif not link and (check or not e.retired[id]) and p and p.life==r.life and e.reserved[slot]==r.life
         and (id<=Match.base or Match.ready(e,id,now) and Match.id(e,slot,p)==id
           and (p.x-e.mate.x)^2+(p.y-e.mate.y)^2+(p.z-e.mate.z)^2<3400^2
           and (p.x-e.origin.x)^2+(p.y-e.origin.y)^2+(p.z-e.origin.z)^2<3400^2)
-        and e.v:sameLife(slot,r.life) and not e.dead[slot] and not e.removing[id] then
+        and e.v:sameLife(slot,r.life) and not e.dead[slot] and (not check or check.verify==r) then
       if live then
         r.confirm,r.ask=nil,nil
         local b=e.births[id]
         local same=e.epoch==r.epoch
         local close=(p.x-wire.p.x)^2+(p.y-wire.p.y)^2+(p.z-wire.p.z)^2<720^2
-        if (same or b and not b.status) and wire.previous and wire.seen>=2 and close and not wire.notified then
-          if bind(id,r,p,wire,same) then
+        -- A mature pair may have drifted during a short transport outage.
+        -- Only the same uninterrupted local generation and a new host offer
+        -- may enter the multi-sample check. Never relax proximity otherwise.
+        local continuing=not same and b and b.resume and r.firm==r.epoch and recent(now,r.live,15)
+        if (same or b and not b.status) and wire.seen>=2 and (close or continuing) and not wire.notified
+            and (wire.previous or same and close and sparse and sparse(e,now,obs,r,p,wire,b)) then
+          if bind(id,r,p,wire,same,continuing,close) then
+            r.sparse=nil
             r.epoch,r.live,r.birth,r.late=e.epoch,now,e.births[id].seq,e.births[id].late
           end
         end
@@ -152,8 +165,9 @@ function J:resolve(e,obs,now,bind,retire)
         r.confirm=nil
         remove(self,r)
         retire(id,r,p)
-      elseif quota>0 and not recent(now,r.live,.8) and not recent(now,r.retry,2.4) then
+      elseif quota>0 and (check and not check.sent or not check and not recent(now,r.live,.8) and not recent(now,r.retry,2.4)) then
         quota=quota-1
+        if check then check.sent=now end
         r.ask,r.retry={at=now,seq=e.seq},now
         e.a.send("j","q",e.epoch,e.seq,self.peer,id)
       end

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+import zipfile
 
 from lupa.lua54 import LuaRuntime
 
@@ -51,11 +52,11 @@ def network_state(source, session):
         end}
         local net=assert(load(code,"network.lua","t"))()
         net.update(0)
-        assert(net.connected)
+        assert(net.bridgeOnline and not net.connected)
         state=after
         net.update(0.6)
         net.update(15)
-        return net.connected
+        return net.bridgeOnline
     """, source, session)
 
 
@@ -68,7 +69,7 @@ class LauncherTest(unittest.TestCase):
         # Exercise the exact profile picker and host slot picker, excluding all
         # address discovery, user settings, socket and bridge start code.
         bridge = (ROOT / "mod/CoopBridge.ps1").read_text("utf-8-sig")
-        start = bridge.index("$userDir = Get-ChildItem")
+        start = bridge.index("function Get-CoopWorldFile")
         select = bridge[start:bridge.index("if ($Role -eq 'H') {", start)]
         pick = bridge[bridge.index("  $list = @(if ($userDir)"):bridge.index("\n} else {\n  if (-not $userDir)")]
         self.assertNotIn("Get-Net", select + pick)
@@ -87,7 +88,7 @@ function Test-Slot($root, $profile, $role, $expected) {
     } elseif ($saveDir -eq (Join-Path $SaveRoot $b)) { $outcome = "client" }
     } catch {
         if ($_.Exception.Message.StartsWith("Save profile changed")) { $outcome = "changed" }
-        elseif ($_.Exception.Message.StartsWith("Selected slot belongs")) { $outcome = "foreign" }
+        elseif ($_.Exception.Message.StartsWith("No host save found")) { $outcome = "foreign" }
         else { throw }
     }
     if ($outcome -ne $expected) { throw "Expected $expected, got $outcome" }
@@ -98,6 +99,7 @@ Test-Slot profiles $b H host
 Test-Slot profiles $b C client
 Test-Slot empty $a C changed
 Test-Slot foreign $b H foreign
+Test-Slot stale $b H host
 Test-Slot profiles "" H host
 Test-Slot profiles "" C client
 Write-Output "PASS profile guards"
@@ -113,6 +115,11 @@ Write-Output "PASS profile guards"
                 path = folder / (key + "_2.sav")
                 path.write_bytes(b"GVAS fixture")
                 os.utime(path, (stamp, stamp))
+            shutil.copytree(home / "profiles", home / "stale")
+            first = home / "stale" / a
+            (first / "Account.sav").write_bytes(b"account only")
+            (first / "coop_incoming_test.sav").write_bytes(b"unfinished")
+            (first / (b+"_4.sav")).write_bytes(b"GVAS foreign")
             ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             output = run(home, ps, "-NoProfile", "-NonInteractive", "-Command", command)
             self.assertIn("PASS profile guards", output)
@@ -177,6 +184,21 @@ Write-Output "PASS profile guards"
             run(home, framework / "csc.exe", "-nologo", "-target:exe", "-out:probe.exe",
                 *["-r:" + str(framework / ref) for ref in refs], "launcher_probe.cs")
             print(run(home, home / "probe.exe", fingerprint), flush=True)
+            archive, = win.glob("NotTheLastCaretaker_logs_*.zip")
+            with zipfile.ZipFile(archive) as z:
+                self.assertEqual(set(z.namelist()), {"launcher.txt", "UE4SS.log", "coop_in.log", "coop_out.log"})
+                for direction in ("in", "out"):
+                    expected = (f"s7\tB\t<session>\nP\t{direction}\n"
+                                "m7\tW\t<session>\titem\tmark\n"
+                                "i7\tB\t<session>\tmachine\n"
+                                "D\tid\tlabel\tstamp\t<session>\tmark\tsig\n"
+                                "D\tid\tlabel\tstamp\n"
+                                f"p6\tS\t{'b'*32}\t{'c'*32}\t123\ttoken\n")
+                    self.assertEqual(z.read(f"coop_{direction}.log"), expected.encode("utf-8"))
+                self.assertIn(b"x.x.x.x", z.read("launcher.txt"))
+                for name in ("launcher.txt", "UE4SS.log"):
+                    self.assertIn(b"<account>", z.read(name))
+                    self.assertNotIn(b"8"*17, z.read(name))
             lua = (scripts / "network.lua").read_text("utf-8-sig")
             self.assertTrue(network_state(lua, (win / "duplicate.txt").read_text("ascii")))
             self.assertFalse(network_state(lua, (win / "coop_session.txt").read_text("ascii")))

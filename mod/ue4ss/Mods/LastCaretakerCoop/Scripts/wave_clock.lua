@@ -6,7 +6,12 @@
 -- simulation must be advancing steadily on both sides. No OS clock changes.
 -- Bound the first adjustment even for a very late join. Larger corrections
 -- would also jump unrelated level-time cooldowns.
+local Recovery=require("water_debt")
 local MAX_FORWARD=300
+local function proved(fn,...)
+ local ok,result=pcall(fn,...)
+ return ok and result
+end
 local T={}
 T.__index=T
 local function valid(x)return x and x:IsValid()end
@@ -31,12 +36,20 @@ local function system(w)
  end
  return m
 end
-function T.new(log)
- local x=setmetatable({log=log,serial=0},T)
+function T.new(log,meter)
+ local x=setmetatable({log=log,serial=0,meter=meter},T)
  x:reset()
  return x
 end
-function T:reset()
+function T:offline(now,w,p,net)
+ local d=self.debt
+ if d and (not d.held or not proved(d.read,d,now,w,p,net,d.handoff,true,false)) then self.debt=nil end
+end
+function T:reset(net,w,p,now)
+ local d=self.debt
+ if not (d and net and proved(d.transition,d,self,now,w,p,net)) then self.debt=nil end
+ self.vNext=0
+ if self.meter then self.meter:reset() end
  self.start,self.role,self.wid,self.water,self.lib=nil,nil,nil,nil,nil
  self.skip,self.lastAck,self.locked,self.reportAt=nil,nil,nil,0
  -- A transport reconnect is not a new map. Keep the write budget and the
@@ -80,16 +93,35 @@ function T:lead(now)
 end
 function T:receive(f,role,now)
  local op=f[1]
+ if op=="waterP" or op=="waterV" then
+  local seq=sequence(f[2])
+  if #f~=2 or not seq or role~=self.role then return true end
+  if op=="waterP" and role=="H" and self.asked and self.asked.seq==seq
+     and now>=self.asked.t and now-self.asked.t<.15 and now>=self.vNext then
+   self.asked.check=true
+  elseif op=="waterV" and role=="C" and self.probe and self.probe.ask and self.probe.seq==seq
+     and now>=self.probe.t and now-self.probe.t<=.25 then
+   self.probe.health=true
+  end
+  return true
+ end
+ if op=="hull7" then
+  local seq=sequence(f[2])
+  if self.meter and role=="H" and self.role=="H" and seq and seq==self.lastAck and seq==self.replySeq then
+   self.meter:receive(now,seq,f)
+  end
+  return true
+ end
  if op~="waterQ" and op~="waterR" and op~="waterA" then return false end
  local seq=sequence(f[2])
  if not seq or self.role and role~=self.role then return true end
  if op=="waterQ" and role=="H" and #f==2 and seq>self.latest and now>=self.ack then
   self.asked,self.latest,self.ack={seq=seq,t=now},seq,now+.15
- elseif op=="waterR" and role=="C" and #f==3 and self.probe and seq==self.probe.seq then
+ elseif op=="waterR" and role=="C" and (#f==3 or #f==4) and self.probe and seq==self.probe.seq then
   local remote,latency=decimal(f[3]),now-self.probe.t
   if remote and latency>=0 and latency<.65 then
    sample(self,now,latency)
-   self.reply={seq=seq,value=remote,t=now,rtt=latency}
+   self.reply={seq=seq,value=remote,t=now,rtt=latency,health=self.probe.health,approved=f[4]=="1",denied=f[4]=="0"}
    self.probe=nil
   end
  elseif op=="waterA" and role=="H" and #f==5 and seq<=self.latest and seq>(self.lastAck or 0) then
@@ -105,7 +137,10 @@ function T:receive(f,role,now)
  end
  return true
 end
-local function accept(self,x,now,w,p,seconds,send)
+local function discard(self)
+ self.debt,self.history,self.last=nil,{},nil
+end
+local function accept(self,x,now,w,p,seconds,send,net)
  local host=x.value+x.rtt*.5+(now-x.t)
  local err=host-seconds
  local prev=self.last
@@ -113,12 +148,27 @@ local function accept(self,x,now,w,p,seconds,send)
  -- Acknowledge every measured probe so the host can also maintain a fresh
  -- estimate. Diagnostic output remains rate-limited as before.
  send(table.concat({"h","waterA",x.seq,fmt(seconds),fmt(host),fmt(x.rtt)},"\t"))
+ if self.meter then pcall(self.meter.finish,self.meter,now,w,self.lib,seconds,x.seq,x.rtt,send) end
  if now>=self.output then
   self.output=now+8
   self.log(("water5 guest level=%.3f hostEstimate=%.3f difference=%.3fs rtt=%.3fs"):format(seconds,host,-err,x.rtt))
  end
  if seconds<3 or self.skip then return end
- if not self.locked and (self.adjusted==self.wid or now-self.start>35 or seconds>95) then return end
+ -- Keep ACK/RTT flowing, but never collect an alignment or trim window
+ -- while the game, link or save subsystem is unavailable.
+ local d=self.debt
+ if self.guarded and (not d or d.at~=now) then discard(self);return end
+ if self.guarded and not x.approved then
+  if x.denied and self.locked and self.verified==self.wid and proved(d.withhold,d,now) then
+   self.history,self.last={},nil
+  else
+   discard(self)
+  end
+  return
+ end
+ local extra=d and self.locked and self.verified==self.wid and proved(d.evaluate,d,now,seconds,x)
+ local extended=false
+ if not self.locked and (self.adjusted==self.wid or now-(self.initialAt or self.start)>35 or seconds>95) then return end
  if not prev or x.seq~=prev.seq+1 or x.value<=prev.value or seconds<=prev.own or now-prev.at>2.5 or now-prev.at<.2
      or math.abs(x.value-prev.value-(now-prev.at))>.18 or math.abs(seconds-prev.own-(now-prev.at))>.18 then
   self.history={}
@@ -135,7 +185,8 @@ local function accept(self,x,now,w,p,seconds,send)
  if self.locked then
   -- A slow host frame can erase the deficit seen in the previous probes.
   -- The newest measurement must still support this forward-only step.
-  if shift<.040 or shift>.85 or now<self.throttle or x.rtt>.25 or err<=.025 then return end
+  extended=shift>.85
+  if shift<.040 or (extended and extra~=.045) or now<self.throttle or x.rtt>.25 or err<=.025 then return end
   while self.trims[1] and now-self.trims[1]>=60 do table.remove(self.trims,1) end
   if #self.trims>=8 then return end
   shift=math.min(shift-.013,err-.010,.045)
@@ -159,6 +210,11 @@ local function accept(self,x,now,w,p,seconds,send)
  local lib=self.lib
  local t0=lib:GetWorldTimeSeconds(w)
  if not time(t0) or math.abs(t0-seconds)>.065 or shift<0 or shift>MAX_FORWARD then return end
+ -- Recheck immediately before every write, including ordinary trims
+ -- after an extended step and the initial one-time alignment.
+ if self.guarded and not (d and proved(d.current,d,now,w,p,net,t0,seconds,extended)) then
+  discard(self);return
+ end
  local trim=self.locked
  self.adjusted,self.locked,self.history=self.wid,true,{}
  self.throttle=now+2
@@ -171,6 +227,12 @@ local function accept(self,x,now,w,p,seconds,send)
   self.log("water5 guest level change not verified, further corrections disabled")
  else
   self.verified,self.skip=self.wid,nil
+  if extended then
+   d.accepted=math.max(0,d.accepted-(after-t0))
+   d.q,d.near={},0
+   pcall(self.log,"water7 guest verified step_ms="..math.floor((after-t0)*1000+.5)
+       .." local_loss_ms="..math.floor(d.loss*1000+.5))
+  end
   -- For a large verified step the last two measurements can be
   -- translated to the verified level. Never reuse them past the next trim.
   if trim and sorted[1]>=.130 then
@@ -183,15 +245,30 @@ local function accept(self,x,now,w,p,seconds,send)
   end
  end
 end
-function T:tick(now,w,p,role,online,send)
+function T:tick(now,w,p,role,online,send,net)
  if not online or not valid(w) or not valid(p) or (role~="H" and role~="C") then
   if self.role or self.asked then self:reset()end
   return
  end
  if self.role and (self.wid~=addr(w) or role~=self.role) then self:reset() end
  self.wid,self.role,self.start=addr(w),role,self.start or now
+ if net then self.guarded=true end
+ if self.guarded and role=="C" and self.initialWid~=self.wid then
+  -- A retry on this map must not reopen the initial alignment window.
+  self.initialWid,self.initialAt=self.wid,now
+ end
  if role=="C" and not self.locked and self.verified==self.wid and self.adjusted==self.wid then
   self.locked=true
+ end
+ if self.guarded and role=="C" and not self.skip and self.lib then
+  local d=self.debt or Recovery.new(.50,true)
+  local epoch=d.epoch
+  if not proved(d.read,d,now,w,p,net,self.lib,false,self.reply~=nil) then
+   discard(self)
+  else
+   if d.epoch~=epoch then self.history,self.last={},nil end
+   self.debt=d
+  end
  end
  if role=="H" and not self.asked or role=="C" and not self.reply and now<self.next then return end
  if not valid(self.water) or not valid(self.lib) then
@@ -209,13 +286,27 @@ function T:tick(now,w,p,role,online,send)
   self.asked=nil
   if q and now>=q.t and now-q.t<.15 then
    self.replySeq,self.replyAt=q.seq,now
-   send(table.concat({"h","waterR",q.seq,fmt(t)},"\t"))
+   local reply={"h","waterR",q.seq,fmt(t)}
+   if self.guarded then
+    local d=self.debt or Recovery.new(.50,false)
+    self.debt=d
+    if proved(d.host,d,now,w,p,net,self.lib,t,q) then
+     self.vNext=now+.32
+     pcall(send,"h\twaterV\t"..q.seq)
+    end
+    -- Missing state never authorizes a write. Still return timing to
+    -- consumers of waterA/lead on both sides.
+    reply[5]=q.approved and "1" or "0"
+    if not q.approved then self.debt=nil end
+   end
+   send(table.concat(reply,"\t"))
+   if self.meter then pcall(self.meter.begin,self.meter,now,w,self.lib,t,q.seq) end
   end
   return
  end
  local x=self.reply
  self.reply=nil
- if x and now>=x.t and now-x.t<.12 then accept(self,x,now,w,p,t,send)end
+ if x and now>=x.t and now-x.t<.12 then accept(self,x,now,w,p,t,send,net)end
  if now>=self.next then
   self.serial=self.serial+1
   self.probe={t=now,seq=self.serial}
@@ -223,6 +314,13 @@ function T:tick(now,w,p,role,online,send)
   -- ACKs are also used by motion prediction if water cannot be corrected.
   self.next=now+(now-self.start<12 and .38 or .85)
   send("h\twaterQ\t"..self.serial)
+  local d=self.debt
+  if d and self.verified==self.wid and now>=self.vNext and proved(d.request,d,now) then
+   self.vNext=now+.32
+   self.probe.ask=true
+   pcall(send,"h\twaterP\t"..self.serial)
+  end
+  if self.meter then pcall(self.meter.begin,self.meter,now,w,self.lib,t,self.serial) end
  end
 end
 return T

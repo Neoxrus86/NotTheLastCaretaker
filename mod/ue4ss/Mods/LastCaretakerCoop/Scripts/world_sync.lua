@@ -96,10 +96,42 @@ local function kindOf(a)
   return k
 end
 
+function W.cargoId(n)
+  -- UE4SS normally exposes these as Lua integers. A large float may
+  -- already have lost bits before it reaches tostring or math.tointeger.
+  if type(n)=="number" and n~=0 and (math.type(n)=="integer" or math.abs(n)<2^53) then
+    local i=math.tointeger(n)
+    if i then return tostring(i) end
+  end
+end
+-- Prefer the reflected field, then the actual component on the owner.
+-- A component belonging to a previous actor must never identify this one.
+function W.cargoComponent(a)
+  local addr=a:GetAddress()
+  local function read(pc)
+    if not ok(pc) then return end
+    local owner=pc:GetOwner()
+    if not ok(owner) or owner:GetAddress()~=addr then return end
+    local id=W.cargoId(pc.PersistentUniqueIdRuntime)
+    if id then return id,pc end
+  end
+  local id,pc=read(a.VoyagePersistentActor)
+  if id then return id,pc end
+  local cls=StaticFindObject("/Script/Voyage.VoyagePersistentActorComponent")
+  if ok(cls) then id,pc=read(a:GetComponentByClass(cls)) end
+  if id then return id,pc end
+  if ok(subsystem) and ok(world) and ok(a:GetWorld()) and a:GetWorld():GetAddress()==world:GetAddress()
+      and ok(subsystem:GetWorld()) and subsystem:GetWorld():GetAddress()==world:GetAddress()
+      and subsystem:IsPersistentActor(a) then return read(subsystem:GetPersistentActorComponent(a)) end
+end
+function W.cargoStable(pc)
+  if not ok(pc) then return end
+  return W.cargoId(pc.PersistentUniqueId)
+end
 local function pidOf(a, item)
   local comp
-  if item then comp = a.VoyagePersistentActor else comp = a.PersistentComponent end
-  if item == "egg" then comp = a.Persistent end
+  if item==true then return W.cargoComponent(a) end
+  if item=="egg" then comp=a.Persistent else comp=a.PersistentComponent end
   if type(comp) ~= "userdata" or not comp:IsValid() then return end
   local id = comp.PersistentUniqueIdRuntime
   if type(id) == "number" and id ~= 0 then return string.format("%d", id) end
@@ -141,6 +173,7 @@ local function boxKey(a)
 end
 W.fab4 = require("fabricator_visual").new(log, function(l) W.send(l) end, boxKey)
 W.peer4 = require("peer_presence").new(log,W)
+W.phone7 = require("phone_sync").new(log, function(l) W.send(l) end)
 W.night5 = require("night_contact")
 W.watch5 = require("night_watch").new(log)
 W.helm6=require("helm_sync").new(log)
@@ -181,6 +214,15 @@ end
 local function sockets(a, key, reg)
   if not ok(sockClass) then return end
   local list = a:K2_GetComponentsByClass(sockClass)
+  local function retire(k, entry)
+    if sockKey[entry[2]] == k then sockKey[entry[2]] = nil end
+    core:sockRemove(k)
+    -- A replacement on the same module must not leave a stale entry for
+    -- restore_ids.module to mistake for another live socket.
+    for i, old in ipairs(reg.socks or {}) do
+      if old == entry then table.remove(reg.socks, i); break end
+    end
+  end
   local function each(s)
     if type(s) == "userdata" and s:type() == "RemoteUnrealParam" then s = s:get() end
 
@@ -188,10 +230,27 @@ local function sockets(a, key, reg)
     if real then
       local sk = key .. "/" .. s:GetFName():ToString()
       local sa = s:GetAddress()
+      -- Streaming can publish the new component before the old owner's
+      -- EndPlay. The old command queue belongs to that instance only.
+      local old = core.socks[sk] and core.socks[sk].registration
+      local prior = sockKey[sa]
+      local alias = prior and prior ~= sk and core.socks[prior]
+      if old or alias then
+        if prior == sk and old and old[2] == sa and old.owner == a:GetAddress() then return end
+        local w, owner = s:GetWorld(), s:GetOwner()
+        if not ok(world) or not ok(w) or w:GetAddress() ~= world:GetAddress()
+            or not ok(owner) or owner:GetAddress() ~= a:GetAddress() then return end
+        -- The same component can be rediscovered with a different key.
+        -- Retire that alias instead of polling the component twice.
+        if alias and alias.registration and alias.registration[2] == sa then retire(prior, alias.registration) end
+        if old then retire(sk, old) end
+      end
+      local entry = { sk, sa, owner = a:GetAddress() }
       sockKey[sa] = sk
       reg.socks = reg.socks or {}
-      reg.socks[#reg.socks + 1] = { sk, sa }
+      reg.socks[#reg.socks + 1] = entry
       core:sockAdd(sk, s)
+      core.socks[sk].registration = entry
     end
   end
   if type(list) == "table" then for _, s in pairs(list) do each(s) end
@@ -241,13 +300,18 @@ local function machineInventories(a, reg)
     if pcall(function() return inv:IsValid() end) and ok(inv) then
       local key = bk .. "#inv" .. i
       reg.machine[#reg.machine + 1] = key
-      boxes:add(key, { a = a, inv = inv })
+      boxes:add(key, { a = a, inv = inv, recycler = n=="BP_Module_Recycler_C" })
     end
   end
   byAddr[a:GetAddress()] = reg
+  if n=="BP_Module_Recycler_C" and W.recycler7 then
+    W.recycler7:watch(reg)
+    try(W.recyclerHook)
+  end
   if machineLog < 20 then
     machineLog = machineLog + 1
-    log("machine inventories shared: " .. n .. " x" .. #list)
+    if n=="BP_Module_Recycler_C" then log("recycler7 native buffers registered x"..#list)
+    else log("machine inventories shared: " .. n .. " x" .. #list) end
   end
 end
 
@@ -262,13 +326,39 @@ local function register(a, isNew)
   if k.none then return true end
   local reg = byAddr[addr] or { keys = {} }
   if k.item then
-    local pid = pidOf(a, true)
+    if ok(world) and (not ok(a:GetWorld()) or a:GetWorld():GetAddress()~=world:GetAddress()) then return true end
+    local pid,pc = pidOf(a, true)
     if not pid then return false end
+    local old=core.items[pid]
+    if ok(old) and old:GetAddress()~=addr and not dying(old) then
+      -- Preserve both bodies. In particular an EndPlay of the second
+      -- actor must not evict or delete the first actor's registration.
+      core.cargo.blocked[pid]="duplicate native ID"
+      core.cargo:notice(core,"duplicate native ID",pid,a:GetClass():GetFName():ToString())
+      return true
+    end
     if not scanned2 then core:note(pid) end
     reg.pid = pid
+    reg.cargoPC,reg.cargoStable=ok(pc) and pc:GetAddress() or nil,W.cargoStable(pc)
+    core.cargo:stamp(core,pid,reg.cargoStable)
     byAddr[addr] = reg
-    local l = a:K2_GetActorLocation()
-    core:itemBegin(pid, a, isNew and dist(l.X, l.Y, l.Z) < NEW_RADIUS)
+    local fresh=isNew and scanned2 and not core.seen[pid] and not core.l2n[pid]
+    local policy
+    if fresh then
+      local l=a:K2_GetActorLocation()
+      local near=dist(l.X,l.Y,l.Z)<NEW_RADIUS
+      local decision
+      if core.api.itemOrigin then decision=core.api.itemOrigin(pid,a,near) end
+      local group,serial=Core.idParts(pid)
+      if decision==false then policy="block"
+      elseif not decision and group and core.baseline[group] and serial<=core.baseline[group] then
+        -- A streamed old runtime body can pass BeginPlay without RF_WAS_LOADED.
+        -- This is a reason to defer it for bilateral identity verification,
+        -- never a reason to trust a raw ID or create a twin on the peer.
+        fresh=false
+      elseif not near and not decision then policy="defer" end
+    end
+    core:itemBegin(pid,a,fresh,policy)
     return true
   end
   if k.cable then
@@ -344,15 +434,32 @@ local function register(a, isNew)
     local id = idOf(a)
     local root = a:K2_GetRootComponent()
     local l = a:K2_GetActorLocation()
-    if scanned2 and core.build and dist(l.X,l.Y,l.Z)<NEW_RADIUS then
-      -- Queue processing will retry this actor for at most two seconds.
+    local distance=dist(l.X,l.Y,l.Z)
+    local far=not (distance<NEW_RADIUS)
+    if scanned2 and core.build and (not far or core.build.b.born[addr]) then
+      -- Retry the same queued actor for at most two seconds while its
+      -- runtime ID, persistence and VehicleMesh attachment become visible.
       if not id or not ok(root) then return false end
-      if not core.seen[id] and try(core.build.b.eligible,a,root,
-          root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) and root:IsSimulatingPhysics(none())) then
-        local key="new"..core.tag..id..":"..a:GetClass():GetFName():ToString()
-        if core.movers[key] or core.modTomb[key] then return true end
-        if not core.build:begin(key,a) then return true end
-        modKey[addr]=key
+      if core.seen[id] and core.build.b.born[addr] then
+        log("build7 refused saved result id="..id:sub(-6))
+        core.build.b.born[addr]=nil
+        return true
+      end
+      if not core.seen[id] then
+        local eligible,proof=try(core.build.b.eligible,a,root,
+          not far and root:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent"))
+            and root:IsSimulatingPhysics(none()),id,far)
+        if eligible==nil then return false end
+        if eligible then
+          local key="new"..core.tag..id..":"..a:GetClass():GetFName():ToString()
+          if not core.build:begin(key,a,proof) then return true end
+          modKey[addr]=key
+          if proof then
+            core.build.b.born[addr]=nil
+            log(string.format("build7 queued native %s id=%s distance=%.2fm verifiedFarMount=%s",
+              a:GetClass():GetFName():ToString(),id:sub(-6),distance/100,tostring(proof.far)))
+          end
+        elseif core.build.b.born[addr] then return true end
       end
     end
   end
@@ -446,7 +553,7 @@ local function register(a, isNew)
       add("#mod", { a = a, t = "mod", m = m })
       add("#fix", { a = a, t = "fix", m = m })
       reg.power = key
-      power:add(key, m)
+      power:add(key, m, a:GetClass():GetFName():ToString())
       if not k.door then
         if core:modBegin(key, a) then return true end
         reg.mover = key
@@ -458,6 +565,58 @@ local function register(a, isNew)
 end
 
 local api = { log = log, now = os.clock, send = function(l) Net.send(l) end }
+
+function api.cargoWorld()
+  if core and core.connected and Net.connected and core.tag==Net.role then return Net.worldId end
+end
+function api.cargoClass(a)
+  return try(function()if ok(a) and not dying(a) then return a:GetClass():GetFName():ToString() end end)
+end
+function api.itemHeld(a)
+  return try(function()
+    if not ok(a) or not ok(pawn) or dying(pawn) then return false end
+    local comp=pawn:GetGrabbedObject()
+    local owner=ok(comp) and comp:GetOwner() or nil
+    return ok(owner) and owner:GetAddress()==a:GetAddress()
+  end)
+end
+function api.itemCurrent(a,pid)
+  return try(function()
+    if not core or not ok(a) or dying(a) or not ok(world) or not ok(a:GetWorld())
+        or a:GetWorld():GetAddress()~=world:GetAddress() or not ok(core.items[pid])
+        or core.items[pid]:GetAddress()~=a:GetAddress() then return false end
+    local reg=byAddr[a:GetAddress()]
+    if not reg or reg.pid~=pid then return false end
+    local id,pc=pidOf(a,true)
+    if id~=pid or not ok(pc) or reg.cargoPC and reg.cargoPC~=pc:GetAddress() then return false end
+    local stable=W.cargoStable(pc)
+    if reg.cargoStable then return reg.cargoStable==stable end
+    if stable then
+      -- The persistent field may become available after BeginPlay.
+      reg.cargoStable=stable
+      core.cargo:stamp(core,pid,stable)
+    end
+    return not core.cargo.blocked[pid]
+  end)
+end
+function api.itemBasis(a,pid)
+  return try(function()
+    if not ok(world) or not ok(subsystem) or not ok(subsystem:GetWorld())
+        or subsystem:GetWorld():GetAddress()~=world:GetAddress() or not ok(a) or dying(a)
+        or not ok(a:GetWorld()) or a:GetWorld():GetAddress()~=world:GetAddress() or onBoard(a)
+        or not subsystem:IsPersistentActor(a) or not kindOf(a).item then return end
+    local id,pc=pidOf(a,true)
+    local native=subsystem:GetPersistentActorComponent(a)
+    if id~=pid or not ok(pc) or not ok(native) or native:GetAddress()~=pc:GetAddress() then return end
+    local loaded=a:HasAnyFlags(RF_WAS_LOADED)
+    if not loaded and not W.runtime.registered(subsystem,a,a:GetClass()) then return end
+    local stable=W.cargoStable(pc)
+    if stable and stable~=pid then return "U"..stable end
+    if loaded then return "L" end
+    if core.seen[pid] and not core.cargo.late[pid] and core:trusted(pid) then return "S" end
+    return "T"
+  end)
+end
 
 function api.destroy(a)
   try(function()
@@ -697,9 +856,32 @@ function ba.lead(now)
   return try(W.water5.lead,W.water5,now)
 end
 
-local pa = { send = ba.send }
+local pa = { send = ba.send, now = os.clock, log = log }
 local POWER_TYPES, capacity = { 0, 1, 2, 3, 4, 10, 11, 12, 16, 17 }, {}
 local powerLog = 0
+function pa.battery(m,key)
+  return (try(function()
+    if not (core and core.connected and Net.connected and ok(world) and ok(m) and ok(moduleClass)) then return end
+    local a=m:GetOwner()
+    local b=boats and boats.boats.BP_Boat_Barge_C
+    if not ok(a) or dying(a) or not b or not boatBody(b.h) then return end
+    local reg=byAddr[a:GetAddress()]
+    local prefix=b.h:GetFName():ToString().."LevelInstance"
+    if not reg or reg.power~=key or onBoard(a)~=key or a:GetClass():GetFName():ToString()~="BP_Module_Battery_C"
+        or key:sub(1,#prefix)~=prefix then return end
+    -- The streamed battery actor reports the boat's sublevel world. Its
+    -- component and both the owner and attachment refer to the live barge.
+    local mw,bw=m:GetWorld(),b.h:GetWorld()
+    if not ok(mw) or not ok(bw) or mw:GetAddress()~=world:GetAddress() or bw:GetAddress()~=world:GetAddress() then return end
+    local owner,parent=a:GetOwner(),a:GetAttachParentActor()
+    if not ok(owner) or not ok(parent) or owner:GetAddress()~=b.h:GetAddress()
+        or parent:GetAddress()~=b.h:GetAddress() then return end
+    local active=a:GetComponentByClass(moduleClass)
+    if not ok(active) or active:GetAddress()~=m:GetAddress() then return end
+    return {n=m:GetResourceAmount(0),max=m:GetMaxResourceAmount(0),
+      rate=try(function() return m:GetResourceDeltaPerSecond(0) end)}
+  end))
+end
 function pa.amounts(m)
   return (try(function()
     if not ok(m) then return end
@@ -719,11 +901,12 @@ function pa.amounts(m)
     return out
   end))
 end
-function pa.set(m, t, diff)
+function pa.set(m, t, diff, battery)
   try(function()
     if not ok(m) then return end
+    if battery and (Net.role~="C" or t~=0 or not pa.battery(m,battery)) then return end
     if diff > 0 then m:ForceAddResource(t, diff) else m:RemoveResource(t, -diff, 2) end
-    if powerLog < 25 then
+    if not battery and powerLog < 25 then
       powerLog = powerLog + 1
       log(string.format("resource aligned with the host: %s type %d, %+.1f -> %.1f", m:GetOwner():GetFName():ToString(), t, diff, m:GetResourceAmount(t)))
     end
@@ -1072,14 +1255,229 @@ end
 
 function api.label(a) return (try(function() if ok(a) then return label(a) end end)) end
 
+-- Never infer a machine identity from a distance, a matching material or
+-- two nearly simultaneous births.
+function xa.recyclerRoom()
+  if core and core.connected and Net.connected and Net.role==core.tag then return Net.worldId end
+end
+function xa.recyclerMachine(k)
+  if core.tag=="C" and not W.recyclerInstalled then return end
+  local a=core.movers[k]
+  if not ok(a) or dying(a) or not ok(world) or a:GetWorld():GetAddress()~=world:GetAddress()
+      or a:GetClass():GetFName():ToString()~="BP_Module_Recycler_C" or a.IsGroundRecycler~=false
+      or core.modTomb[k] or core.modEndQ[k] or stateKey(a)~=k then return end
+  local reg=byAddr[a:GetAddress()]
+  if not reg or reg.mover~=k or not reg.machine or #reg.machine~=3 then return end
+  local box=a.Box
+  if not ok(box) or box:GetFName():ToString()~="Box" or not ok(box:GetOwner())
+      or box:GetOwner():GetAddress()~=a:GetAddress() then return end
+  local boat=a:GetAttachParentActor()
+  local parent=ok(boat) and byAddr[boat:GetAddress()]
+  if not parent or parent.boat~="BP_Boat_Barge_C" or dying(boat)
+      or boat:GetClass():GetFName():ToString()~=parent.boat or boat:GetWorld():GetAddress()~=world:GetAddress() then return end
+  local output=a.BP_Physical_Inventory_Output
+  if not ok(output) or output:GetClass():GetFName():ToString()~="BP_Physical_Inventory_Output_C"
+      or not ok(output:GetOwner()) or output:GetOwner():GetAddress()~=a:GetAddress()
+      or not ok(output.TargetInventory) or not ok(a.OutputInventoryNew)
+      or output.TargetInventory:GetAddress()~=a.OutputInventoryNew:GetAddress() then return end
+  local seen={}
+  local roles={VoyageBaseInventory=4,OutputInventoryNew=1,HiddenPhysicalRecycleInventory=4}
+  for i,key in ipairs(reg.machine) do
+    local b=boxes.boxes[key]
+    local h=b and b.recycler and b.h
+    if key~=k.."#inv"..i or not h or not ok(h.a) or h.a:GetAddress()~=a:GetAddress()
+        or not ok(h.inv) or not ok(h.inv:GetOwner()) or h.inv:GetOwner():GetAddress()~=a:GetAddress()
+        or h.inv:GetWorld():GetAddress()~=world:GetAddress() then return end
+    local name=h.inv:GetFName():ToString()
+    if seen[name] or not roles[name] or h.inv.Type~=roles[name]
+        or not ok(a[name]) or a[name]:GetAddress()~=h.inv:GetAddress() then return end
+    seen[name]=true
+  end
+  return a
+end
+-- Only override the start query for this verified guest replica. Existing
+-- interactions, output queues, power and the damage volume remain native.
+function xa.recyclerStart()
+  if W.recyclerInstalled then return end
+  local path="/Game/Blueprints/Modules/Utility/BP_Module_MasterRecycler.BP_Module_MasterRecycler_C:CanStartRecycling"
+  local success,pre,post=pcall(RegisterHook,path,function(ctx)
+    if not W.recycler7 or not xa.recyclerRoom() or core.tag~="C" then return end
+    local blocked=try(function()
+      local a=ctx:get()
+      local addr=ok(a) and a:GetAddress()
+      local reg=addr and byAddr[addr]
+      local verified=reg and W.recycler7:passive(reg,os.clock())
+      if not verified or verified:GetAddress()~=addr then return end
+      if not reg.recyclerBlocked then
+        reg.recyclerBlocked=true
+        log("recycler7 guest waiting for host input and output")
+      end
+      -- The guest's manual input is not a transfer to the host. Leave
+      -- the contents alone, so it is still possible to take them back.
+      local manual=try(function()return a.VoyageBaseInventory:GetNumOccupiedSlots() end)
+      if manual==0 then reg.recyclerWarning=nil
+      elseif manual and manual>0 and not reg.recyclerWarning then
+        reg.recyclerWarning=true
+        log("recycler7 guest menu input is local, retrieve before continuing")
+      end
+      return true
+    end)
+    if blocked then return false end
+  end)
+  W.recyclerInstalled=success and (type(pre)=="number" and pre>0 or type(post)=="number" and post>0)
+  log("recycler7 start hook="..tostring(W.recyclerInstalled))
+end
+function W.recyclerHook()
+  try(xa.recyclerStart)
+  if core.tag=="H" and W.recyclerInputs==nil then
+    W.recyclerInputs=require("recycler_intake").install(function()
+      if W.recyclerInputs and xa.recyclerRoom() and core.tag=="H" then return W.recycler7 end
+    end)
+    log("recycler7 input hooks="..tostring(W.recyclerInputs))
+  end
+  if W.recyclerEvents==nil then
+    W.recyclerEvents=require("recycler_output").install(function()
+      if W.recyclerEvents and xa.recyclerRoom() then return W.recycler7 end
+    end,log)
+    log("recycler7 output hooks="..tostring(W.recyclerEvents))
+  end
+end
+function xa.recyclerBody(a)
+  if not ok(a) or dying(a) or not ok(world) or a:GetWorld():GetAddress()~=world:GetAddress()
+      or not ok(subsystem)
+      or path(a:GetClass())~="/Game/Blueprints/BP_DynamicMeshActor.BP_DynamicMeshActor_C"
+      or not W.runtime.registered(subsystem,a,a:GetClass()) then return end
+  local pid,inv=pidOf(a,true),a.InternalInventory
+  if not pid or not ok(inv) or not ok(inv:GetOwner())
+      or inv:GetOwner():GetAddress()~=a:GetAddress() or inv:GetNumOccupiedSlots()~=1 then return end
+  local slots=xa.read({inv=inv,a=a})
+  if not slots then return end
+  local k,v=next(slots)
+  if k~=nil and not next(slots,k) and v.flags==0 and v.hex=="" then
+    return {pid=pid,addr=a:GetAddress(),path=v.path,count=v.n}
+  end
+end
+function xa.recyclerVerify(pid,a,p,n)
+  local v=xa.recyclerBody(a)
+  local reg=v and byAddr[v.addr]
+  return reg and reg.pid==pid and v.pid==pid and v.path==p and v.count==n
+end
+function xa.recyclerApi()
+  return {room=xa.recyclerRoom,machine=xa.recyclerMachine,verify=xa.recyclerVerify,body=xa.recyclerBody,
+    timer=require("recycler_timer").new(log,os.clock,StaticFindObject,LoopInGameThreadWithDelay),
+    path=path,registered=function(address)return byAddr[address] end,
+    world=function()if ok(world) then return world:GetAddress() end end}
+end
+function api.itemConsumption(pid,a,id,mark)
+  if W.recycler7 and xa.recyclerRoom() and core.tag=="H" then
+    return (try(require("recycler_intake").ticket,W.recycler7,pid,a,id,mark))
+  end
+end
+function api.itemConsumed(pid,id,mark,ticket)
+  if W.recycler7 and xa.recyclerRoom() and core.tag=="H" then
+    return try(require("recycler_intake").consumed,W.recycler7,pid,id,mark,ticket)==true
+  end
+end
+function api.itemOrigin(pid,a,nearby)
+  if not W.recycler7 or not xa.recyclerRoom() or not W.recycler7.births[pid] then return end
+  return (try(function()
+    local addr=ok(a) and a:GetAddress()
+    local reg=addr and byAddr[addr]
+    if not reg or reg.pid~=pid then return end
+    local decision,birth=W.recycler7:origin(pid,addr,a,os.clock())
+    if birth then reg.recycler7=birth end
+    return decision
+  end))
+end
+function api.itemPublished(pid,a,n,rec)
+  if not W.recycler7 or not xa.recyclerRoom() or core.tag~="H" then return end
+  try(function()
+    local reg=ok(a) and byAddr[a:GetAddress()]
+    if not reg or reg.pid~=pid then return end
+    local t=reg.recycler7
+    local source=t and t.world==xa.recyclerRoom() and t.reg.mover==t.key and W.recycler7.bindings[t.reg]
+        and t.path.."="..t.count==rec.items and t.key or nil
+    W.recycler7:published(pid,a,n,rec,source)
+  end)
+end
+
 local unknownSock = {}
+local Cable = { blocked = {}, items = {} }
+local inHand, still, known = nil, {}, {}
+
+-- UE callbacks can invalidate an endpoint or replace the avatar even during
+-- a successful call. Never infer ownership just from a non-null wrapper.
+function Cable.id(o)
+  if ok(o) then return o:GetAddress() end
+end
+function Cable.live(a)
+  return ok(world) and ok(a) and not dying(a) and Cable.id(a:GetWorld()) == world:GetAddress()
+end
+function Cable.owned(part, actor)
+  return ok(part) and Cable.id(part:GetOwner()) == actor:GetAddress()
+      and Cable.id(part:GetWorld()) == world:GetAddress()
+end
+-- Components of streamed actors report the playable world even when the
+-- actor reports a separate boat instance or World Partition cell. Require
+-- the registered identity and live mount, never just a matching map name.
+function Cable.socketOwner(s, key, registration)
+  local owner = s:GetOwner()
+  if not ok(owner) or dying(owner) or registration and owner:GetAddress() ~= registration.owner then return false end
+  local level = owner:GetWorld()
+  if not ok(level) then return false end
+  local kind = key:match("^(BP_Boat_[%w_]-_C)%d+LevelInstance")
+  if kind then
+    local entry = boats and boats.boats[kind]
+    local boat = entry and entry.h
+    if not Cable.live(boat) or Cable.id(owner:GetOwner()) ~= boat:GetAddress() then return false end
+    local n = owner:GetFName():ToString()
+    if n:find(boat:GetFName():ToString() .. "LevelInstance", 1, true) ~= 1
+        or key ~= n .. "/" .. s:GetFName():ToString() then return false end
+    local part = owner
+    for _ = 1, 8 do
+      part = part:GetAttachParentActor()
+      if not ok(part) or dying(part) then return false end
+      if part:GetAddress() == boat:GetAddress() then return true end
+    end
+  elseif key:find("^/Game/Maps/[^/]+/_Generated_/") then
+    local map = world:GetFName():ToString()
+    if level:GetFName():ToString() ~= map then return false end
+    local p = path(owner)
+    return p:find("/Game/Maps/" .. map .. "/_Generated_/", 1, true) == 1
+        and p:find("." .. map .. ":PersistentLevel.", 1, true) ~= nil
+        and p:find("_UAID_", 1, true) ~= nil and key == p .. "/" .. s:GetFName():ToString()
+  else
+    return level:GetAddress() == world:GetAddress()
+  end
+  return false
+end
+function Cable.socket(s)
+  local addr = Cable.id(s)
+  local key = addr and sockKey[addr]
+  local slot = key and core and core.socks[key]
+  if slot and Cable.id(slot.h) == addr and ok(world) and Cable.id(s:GetWorld()) == world:GetAddress()
+      and Cable.socketOwner(s, key, slot.registration) then return key end
+end
+function Cable.distance(p, q)
+  if not p or not q then return math.huge end
+  local d = (p.X - q.X) ^ 2 + (p.Y - q.Y) ^ 2 + (p.Z - q.Z) ^ 2
+  return d >= 0 and math.sqrt(d) or math.huge
+end
+function Cable.pair(s, o)
+  return Cable.socket(s) and Cable.socket(o) and s:GetAddress() ~= o:GetAddress()
+      and Cable.distance(s:K2_GetComponentLocation(), o:K2_GetComponentLocation()) < 100000
+end
+function Cable.linked(s, o)
+  return Cable.pair(s, o) and Cable.id(s:GetConnectedSocket()) == o:GetAddress()
+      and Cable.id(o:GetConnectedSocket()) == s:GetAddress()
+end
 
 function api.peer(s)
   return (try(function()
-    if not ok(s) then return nil end
+    if not Cable.socket(s) then return nil end
     local o = s:GetConnectedSocket()
     if not ok(o) then return "-" end
-    local k = sockKey[o:GetAddress()]
+    local k = Cable.socket(o)
     if k then return k end
     local owner = o:GetOwner()
     if ok(owner) and ok(pawn) and owner:GetAddress() == pawn:GetAddress() then return "@" end
@@ -1093,41 +1491,90 @@ end
 
 function api.hasCable(s)
   return (try(function()
-    if not ok(s) then return nil end
+    if not Cable.socket(s) then return nil end
     return s:IsSocketConnectedOrHasCable() and true or false
   end))
 end
+
+-- Only skip idle polls. Keep sampling both live fields at the same rate.
+-- A change, incomplete mapping or pawn socket always takes the full path
+-- (including streamed owner name, cell and boat attachment checks).
+function Cable.socketUnchanged(key, slot)
+  local s, reg, last = slot.h, slot.registration, slot.last
+  if not reg or not reg.owner or not last or last == "@" or slot.has == nil or not core or core.socks[key] ~= slot
+      or reg[1] ~= key or sockKey[reg[2]] ~= key or Cable.id(s) ~= reg[2]
+      or not ok(world) or Cable.id(s:GetWorld()) ~= world:GetAddress() then return false end
+  local owner = s:GetOwner()
+  if Cable.id(owner) ~= reg.owner or owner:IsActorBeingDestroyed() then return false end
+  local o = s:GetConnectedSocket()
+  if ok(o) then
+    local a, peer = o:GetAddress(), core.socks[last]
+    if not peer or not peer.registration or sockKey[a] ~= last or Cable.id(peer.h) ~= a
+        or Cable.id(o:GetOwner()) ~= peer.registration.owner then return false end
+  elseif last ~= "-" then return false end
+  return ok(s) and (s:IsSocketConnectedOrHasCable() and true or false) == slot.has
+end
+function api.socketUnchanged(key, slot)
+  return (try(Cable.socketUnchanged, key, slot))
+end
 local cableClass
 local function isCable(a)
-  cableClass = cableClass or StaticFindObject("/Script/Voyage.ModulesConnectCable")
+  if not ok(cableClass) then cableClass = StaticFindObject("/Script/Voyage.ModulesConnectCable") end
   return ok(a) and ok(cableClass) and a:IsA(cableClass)
 end
 
+function Cable.parts(c, h)
+  if not isCable(c) or not Cable.live(c) or Cable.blocked[c:GetAddress()] then return false end
+  local a, b, cc = c.SphereA, c.SphereB, c.Cable
+  return Cable.owned(a, c) and Cable.owned(b, c) and Cable.owned(cc, c)
+      and a:GetAddress() ~= b:GetAddress()
+      and (not h or h.ca == c:GetAddress() and h.first == a:GetAddress() and h.last == b:GetAddress()
+          and h.cc == cc:GetAddress() and h.wid == world:GetAddress())
+end
+function Cable.record(c, s)
+  return { c = c, ca = c:GetAddress(), first = c.SphereA:GetAddress(), last = c.SphereB:GetAddress(),
+    cc = c.Cable:GetAddress(), wid = world:GetAddress(), s = s, key = sockKey[s:GetAddress()],
+    sa = s:GetAddress(), owner = s:GetOwner():GetAddress(), t = os.clock() }
+end
+function Cable.positions(c, s, h)
+  local key = Cable.socket(s)
+  if not key or not Cable.parts(c, h) or h and (key ~= h.key or h.sa ~= s:GetAddress()
+      or h.owner ~= s:GetOwner():GetAddress()) then return end
+  return c.SphereA:K2_GetComponentLocation(), c.SphereB:K2_GetComponentLocation(), s:K2_GetComponentLocation()
+end
+function Cable.sample(c, s, h)
+  local a, b, at = Cable.positions(c, s, h)
+  if not a or Cable.distance(a, b) >= 100000 or math.min(Cable.distance(a, at), Cable.distance(b, at)) > 350 then return end
+  return a, b, at
+end
+
 local function heldCable(p)
+  if not Cable.live(p) then return end
   local comp = p:GetGrabbedObject()
   if not ok(comp) then return end
   local a = comp:GetOwner()
-  if not isCable(a) then return end
+  if not Cable.parts(a) then return end
   local sa, sb = a.SphereA, a.SphereB
-  if ok(sa) and sa:GetAddress() == comp:GetAddress() then return a, sa, sb end
-  return a, sb, sa
+  if sa:GetAddress() == comp:GetAddress() then return a, sa, sb end
+  if sb:GetAddress() == comp:GetAddress() then return a, sb, sa end
 end
 local function socketOf(sphere)
   local c = sphere
   for _ = 1, 6 do
     if not ok(c) then return end
     local k = sockKey[c:GetAddress()]
-    if k then return k, c end
+    if k then return Cable.socket(c), c end
     c = c:GetAttachParent()
   end
 end
 function api.hand()
   return try(function()
     if not ok(pawn) then return end
-    local a, _, other = heldCable(pawn)
+    local a, sp, other = heldCable(pawn)
     if not a then return end
-    local k = socketOf(other)
-    if not k then return end
+    local k, s = socketOf(other)
+    if not k or not Cable.sample(a, s)
+        or Cable.distance(sp:K2_GetComponentLocation(), pawn:K2_GetActorLocation()) > 350 then return end
     local it = a.CableItem
     return k, ok(it) and path(it) or ""
   end)
@@ -1143,61 +1590,73 @@ local function plug(s, p)
   log("ConnectCableToSocket = " .. tostring(r) .. " " .. tostring(RESULT[r] or ""))
   return r
 end
-local inHand
-
-local thaw local known = {}
-local function remember(s, c) if ok(s) and c then known[s:GetAddress()] = c end end
+local thaw
+local function remember(s, c) known[s:GetAddress()] = Cable.record(c, s) end
 local function touches(c, me)
   for _, sp in ipairs({ c.SphereA, c.SphereB }) do
-    local _, at = socketOf(sp)
-    if at and at:GetAddress() == me then return true end
+    local key, at = socketOf(sp)
+    if key and at:GetAddress() == me then return true end
   end
   return false
 end
 local function cableLib() return StaticFindObject("/Script/Voyage.Default__VoyageMiscBlueprintFunctionLibrary") end
+local function nativeCable(s)
+  local good, nc = pcall(function()
+    local lib = cableLib()
+    if not ok(lib) then return end
+    local c = lib:GetCableFromSocket(s)
+    if ok(c) then return c end
+  end)
+  if good then return nc end
+end
+local function claimedByOther(c, s, o)
+  local a, b = nativeCable(s), nativeCable(o)
+  return a and a:GetAddress() ~= c:GetAddress() or b and b:GetAddress() ~= c:GetAddress()
+end
 local function cableOf(s)
-  if not ok(s) then return end
-  local good, nc = pcall(function() return cableLib():GetCableFromSocket(s) end)
-  if good and type(nc) == "userdata" and nc:IsValid() and not dying(nc) then return nc end
+  if not Cable.socket(s) then return end
   local me = s:GetAddress()
-  if inHand and ok(inHand.c) and inHand.s:GetAddress() == me then return inHand.c end
-  for addr, c in pairs(allCables) do
-    if not ok(c) or dying(c) then allCables[addr] = nil
-    elseif touches(c, me) then return c end
+  local nc = nativeCable(s)
+  if nc then
+    if Cable.sample(nc, s) then return nc end
+    return
   end
-  local c = known[me]
-  if c and ok(c) and not dying(c) and (ok(s:GetConnectedSocket()) or s:IsSocketConnectedOrHasCable()) then return c end
+  if inHand and inHand.sa == me then
+    if Cable.sample(inHand.c, s, inHand) then return inHand.c end
+    return
+  end
+  for addr, c in pairs(allCables) do
+    if not Cable.live(c) then allCables[addr] = nil
+    elseif Cable.parts(c) and touches(c, me) and Cable.sample(c, s) then return c end
+  end
+  local h = known[me]
+  if h and Cable.sample(h.c, s, h) and s:IsSocketConnectedOrHasCable() then return h.c end
   known[me] = nil
 end
 
 local function cableAt(s)
   local c = cableOf(s)
   if not c then return end
-  local me = s:GetAddress()
-  local function plugged(sp)
-    local at = sp:GetAttachParent()
-    return ok(at) and at:GetAddress() == me
-  end
-  if plugged(c.SphereA) then return c, c.SphereB end
-  if plugged(c.SphereB) then return c, c.SphereA end
-
-  local l = s:K2_GetComponentLocation()
-  local function d2(sp)
-    local q = sp:K2_GetComponentLocation()
-    return (q.X - l.X) ^ 2 + (q.Y - l.Y) ^ 2 + (q.Z - l.Z) ^ 2
-  end
-  if d2(c.SphereA) > d2(c.SphereB) then return c, c.SphereA end
-  return c, c.SphereB
+  local key = sockKey[s:GetAddress()]
+  local a, b = socketOf(c.SphereA), socketOf(c.SphereB)
+  if a == key and b ~= key then return c, c.SphereB end
+  if b == key and a ~= key then return c, c.SphereA end
+  -- A missing attach parent is possible right after BreakConnection. Accept
+  -- only one unambiguous nearby anchor, never a guess between loose ends.
+  local x, y, at = Cable.sample(c, s)
+  if not x then return end
+  local left, right = Cable.distance(x, at) < 80, Cable.distance(y, at) < 80
+  if left ~= right then return c, left and c.SphereB or c.SphereA end
 end
 
 local function quiet(cc) if cc.bEnableCableToCableCollision then cc.bEnableCableToCableCollision = false end end
 local function resize(c, n, side)
   if n <= 0 then return end
-  quiet(c.Cable)
   local k = #c.Cable.Particles
-  if k < 2 then return end
+  if k < 2 or k >= 400 then return end
+  quiet(c.Cable)
   if c.Cable.NumSegments ~= k - 1 then c.Cable.NumSegments = k - 1 end
-  c:AddSegments(side, n)
+  c:AddSegments(side, math.min(n, 400 - k))
 end
 local function pin(c, sp, on)
   local first = c.SphereA:GetAddress() == sp:GetAddress()
@@ -1206,36 +1665,112 @@ local function pin(c, sp, on)
   if first then c.bDisconnectedA = not on else c.bDisconnectedB = not on end
   cc:WakeUp()
 end
+function Cable.localHand(c)
+  if not Cable.live(pawn) then return true end
+  local x = pawn:GetGrabbedObject()
+  return ok(x) and Cable.id(x:GetOwner()) == c:GetAddress()
+end
+
+-- Do not try to release, reattach or reacquire a suspect component. Quarantine
+-- that actor until EndPlay. A replacement cable has its own identity.
+function Cable.stop(h, reason, away)
+  if inHand and inHand.ca == h.ca then h, inHand = inHand, nil end
+  still[h.ca], allCables[h.ca], Cable.items[h.key] = nil, nil, nil
+  for k, r in pairs(known) do if r.ca == h.ca then known[k] = nil end end
+  if core then
+    local slot = core.socks[h.key]
+    if slot and (slot.h == h.s or slot.registration and slot.registration[2] == h.sa) then slot.noVirtual = true end
+    core:cancelCable(h.key)
+  end
+  if Cable.blocked[h.ca] then return end
+  Cable.blocked[h.ca] = true
+  log("cable7 stopped: " .. reason .. (away and string.format(", away %.0f cm", away) or ""))
+  -- Restore the actor flag only. No calls on the rejected endpoints.
+  if h.snap ~= nil and h.wid == Cable.id(world) and Cable.live(h.c) and Cable.id(h.c) == h.ca and isCable(h.c) then
+    h.c.bCanSnapFromStretching = h.snap
+  end
+end
+
+function Cable.physicalOnly(s)
+  local key = sockKey[s:GetAddress()]
+  local slot = key and core.socks[key]
+  return Core.mooring(key) or slot and slot.noVirtual
+end
+function Cable.freeEnd(h)
+  local p = h.sp:GetAttachParent()
+  if not ok(p) or p:GetAddress() == h.target then return true end
+  if not Cable.owned(p, h.c) then return false end
+  local k = socketOf(p)
+  return not k or k == h.key
+end
+function Cable.grip(h, creating)
+  if not Cable.live(h.a) or Cable.id(avatar()) ~= h.aa or Cable.id(h.a) ~= h.aa
+      or not Cable.owned(h.to, h.a) or Cable.id(h.bone and h.a.Mesh or h.a:K2_GetRootComponent()) ~= h.target
+      or Cable.id(h.to) ~= h.target or Cable.id(h.sp) ~= h.endId then return end
+  local a, b, at = Cable.positions(h.c, h.s, h)
+  if not a or Cable.localHand(h.c) or ok(h.s:GetConnectedSocket()) then return end
+  local e, anchor, fixed = a, b, h.c.SphereB
+  if h.endId == h.last then e, anchor, fixed = b, a, h.c.SphereA elseif h.endId ~= h.first then return end
+  local away = Cable.distance(e, h.a:K2_GetActorLocation())
+  -- Plugging a new cable briefly places its end at the local pawn.
+  if away > 350 and not (creating and away < 100000 and
+      math.min(Cable.distance(e, at), Cable.distance(e, pawn:K2_GetActorLocation())) <= 350) then return nil, away end
+  if Cable.distance(e, anchor) >= 100000 or Cable.distance(anchor, at) > 350 then return nil, away, nil, "geometry" end
+  local key, mapped = socketOf(fixed), nativeCable(h.s)
+  if key and key ~= h.key then return nil, away, nil, "anchor" end
+  if mapped and mapped:GetAddress() ~= h.ca then return nil, away, nil, "other cable" end
+  if not key and not mapped and not h.s:IsSocketConnectedOrHasCable() then return nil, away, nil, "no cable" end
+  if not Cable.freeEnd(h) then return nil, away, nil, "parent" end
+  return e, away, at
+end
+
+function Cable.check(h, stage, creating)
+  local e, away, at, reason = Cable.grip(h, creating)
+  if not e then Cable.stop(h, reason and stage .. " (" .. reason .. ")" or stage, away) end
+  return e, away, at
+end
+
 local function letGo(physics)
   local h = inHand
   inHand = nil
-  if not h or not ok(h.sp) or not ok(h.c) or dying(h.c) then return end
-  if h.grab then
-    if ok(h.a) and ok(h.a.PhysicsGrabber) and ok(h.a:GetGrabbedObject()) then h.a.PhysicsGrabber:ReleaseObject(false) end
-    return
-  end
-  if h.snap ~= nil then h.c.bCanSnapFromStretching = h.snap and true or false end
-  h.sp:K2_DetachFromComponent(1, 1, 1, true)
-  pin(h.c, h.sp, false)
-  if physics then h.sp:SetSimulatePhysics(true) end
+  if not h then return true end
+  local good, released = pcall(function()
+    if not Cable.check(h, "before drop") then return false end
+    if h.snap ~= nil then h.c.bCanSnapFromStretching = h.snap; h.snap = nil end
+    if Cable.id(h.sp:GetAttachParent()) == h.target then
+      h.sp:K2_DetachFromComponent(1, 1, 1, true)
+      if not Cable.check(h, "after detach") then return false end
+    end
+    pin(h.c, h.sp, false)
+    if not Cable.check(h, "after unpin") then return false end
+    if physics then h.sp:SetSimulatePhysics(true) end
+    return true
+  end)
+  if not good then Cable.stop(h, "drop error"); return false end
+  return released
 end
-local function freeHands() return ok(pawn) and not ok(pawn:GetGrabbedObject()) and ok(pawn.PhysicsGrabber) end
+local function freeHands()
+  return Cable.live(pawn) and not ok(pawn:GetGrabbedObject()) and Cable.owned(pawn.PhysicsGrabber, pawn)
+end
 
 local function borrow(item, f)
   local inv = pawn.WeightInventory
-  local before = ok(inv) and ok(item) and inv:GetNumItems(item) or nil
-  if before and before < 10 then inv:AddItem(item, { ItemCount = 10 }, true, false) end
-  local good, e = pcall(f)
-  if before then
+  if not ok(inv) or not ok(item) then return end
+  local before = inv:GetNumItems(item)
+  if type(before) ~= "number" or before < 0 then return end
+  if before < 10 then inv:AddItem(item, { ItemCount = 10 }, true, false) end
+  local good, result = pcall(f)
+  if ok(inv) and ok(item) then
     local now = inv:GetNumItems(item)
     if now > before then inv:RemoveItem(item, now - before, -1, true)
     elseif now < before then inv:AddItem(item, { ItemCount = before - now }, true, true) end
   end
-  if not good then log("cable error: " .. tostring(e)) end
+  if good then return result end
+  log("cable error: " .. tostring(result))
 end
 local HANDS = { "hand_r", "r_hand", "Hand_R", "RightHand", "ik_hand_r" }
-local function toAvatar(a, c, sp, s)
-  letGo(false)
+local function toAvatar(a, h, sp, creating)
+  if not Cable.live(a) or not Cable.sample(h.c, h.s, h) or not ok(sp) then return end
   local mesh, bone = a.Mesh, nil
   if ok(mesh) then
     for _, n in ipairs(HANDS) do
@@ -1243,124 +1778,155 @@ local function toAvatar(a, c, sp, s)
     end
   end
   local to = ok(mesh) and bone and mesh or a:K2_GetRootComponent()
-
-  quiet(c.Cable)
+  if not Cable.owned(to, a) then return end
+  h.a, h.aa, h.sp, h.endId = a, a:GetAddress(), sp, sp:GetAddress()
+  h.to, h.target, h.bone = to, to:GetAddress(), bone
+  if not Cable.check(h, "before attach", creating) then return end
+  quiet(h.c.Cable)
   sp:SetSimulatePhysics(false)
+  if not Cable.check(h, "after physics", creating) then return end
   local r = sp:K2_AttachToComponent(to, bone and FName(bone) or none(), 2, 2, 1, false)
-  pin(c, sp, true)
-  remember(s, c)
-  local snap = c.bCanSnapFromStretching
-  inHand = { c = c, sp = sp, s = s, a = a, to = to, bone = bone, t = os.clock(), snap = snap }
-  c.bCanSnapFromStretching = false
+  if not r then
+    if Cable.grip(h, creating) then sp:SetSimulatePhysics(true) end
+    return Cable.stop(h, "attach refused")
+  end
+  if not Cable.check(h, "after attach") then return end
+  pin(h.c, sp, true)
+  if not Cable.check(h, "after pin") then return end
+  h.snap = h.c.bCanSnapFromStretching
+  h.c.bCanSnapFromStretching = false
+  inHand = h
+  remember(h.s, h.c)
   log("avatar: holding cable = " .. tostring(r) .. ", bone " .. tostring(bone))
   return true
 end
 
 function api.hold(s, itemPath, peerSock)
-  W.lastItem = itemPath or W.lastItem
-  return (try(function()
+  return try(function()
+    local key = Cable.socket(s)
+    if not key or Core.mooring(key) or itemPath == Core.MOORING_ITEM or not Cable.live(pawn) then return end
     local a = avatar()
-    if not a or not ok(s) then return false end
-    if inHand and ok(inHand.c) and inHand.s:GetAddress() == s:GetAddress() then return true end
-    if ok(peerSock) then
-      log("detaching the cable end for the avatar")
-      peerSock:BreakConnection(nil)
+    if not a or not Cable.live(a) then return false end
+    if inHand and inHand.key == key then
+      if Cable.check(inHand, "duplicate hold") then return true end
+      return
     end
+    if inHand and not letGo(true) then return end
     local c, sp = cableAt(s)
     if c then
-      thaw(c:GetAddress())
-      return toAvatar(a, c, sp, s)
-    end
-    if s:IsSocketConnectedOrHasCable() then
-      log("the socket has a cable but it was not found in the world")
-      return false
-    end
-    local item = itemPath and asset(itemPath)
-    if not item or not freeHands() then return false end
-    borrow(item, function()
-      log("creating the cable")
-      plug(s, pawn)
-      local hc, hs = heldCable(pawn)
-      if hc then allCables[hc:GetAddress()] = hc end
-      if not hc then log("cable not created"); return end
-      pawn.PhysicsGrabber:ReleaseObject(false)
-      if ok(hc) and not dying(hc) then
-        toAvatar(a, hc, hs, s)
+      if Cable.localHand(c) or itemPath and (not ok(c.CableItem) or path(c.CableItem) ~= itemPath) then return end
+      local h = Cable.record(c, s)
+      local away = Cable.distance(sp:K2_GetComponentLocation(), a:K2_GetActorLocation())
+      if away > 350 then return Cable.stop(h, "before break", away) end
+      if peerSock then
+        local target = socketOf(sp)
+        if not Cable.linked(s, peerSock) or target and target ~= Cable.socket(peerSock)
+            or claimedByOther(c, s, peerSock)
+            or Cable.distance(sp:K2_GetComponentLocation(), peerSock:K2_GetComponentLocation()) > 350 then return end
+      elseif ok(s:GetConnectedSocket()) then return end
+      thaw(h.ca)
+      if not Cable.sample(c, s, h) then return Cable.stop(h, "after thaw") end
+      if peerSock then
+        if not Cable.linked(s, peerSock) or claimedByOther(c, s, peerSock) then return end
+        log("detaching the cable end for the avatar")
+        local peerId = peerSock:GetAddress()
+        peerSock:BreakConnection(nil)
+        known[peerId] = nil
+        if not Cable.sample(c, s, h) or ok(s:GetConnectedSocket()) then return Cable.stop(h, "after break") end
       end
-    end)
-    return inHand ~= nil
-  end)) or false
-end
-function api.drop()
-  try(function()
-    if inHand then
-      log("avatar: drops the cable")
-      letGo(true)
+      return toAvatar(a, h, sp)
     end
+    if peerSock or ok(s:GetConnectedSocket()) or s:IsSocketConnectedOrHasCable() then return end
+    if not itemPath or Cable.distance(s:K2_GetComponentLocation(), a:K2_GetActorLocation()) > 350 then return end
+    Cable.items[key] = itemPath
+    if not freeHands() then return false end
+    local item = asset(itemPath)
+    if not ok(item) then return end
+    return borrow(item, function()
+      if not freeHands() or Cable.socket(s) ~= key or s:IsSocketConnectedOrHasCable() then return end
+      log("creating the cable")
+      if plug(s, pawn) ~= 0 then return end
+      local hc, hs = heldCable(pawn)
+      if not hc or not Cable.sample(hc, s) or Cable.id(hc.CableItem) ~= item:GetAddress()
+          or not Cable.owned(pawn.PhysicsGrabber, pawn) then return end
+      local h = Cable.record(hc, s)
+      allCables[h.ca] = hc
+      pawn.PhysicsGrabber:ReleaseObject(false)
+      if not Cable.sample(hc, s, h) then return Cable.stop(h, "after release") end
+      return toAvatar(a, h, hs, true)
+    end)
   end)
+end
+function api.drop(key)
+  if inHand and (not key or inHand.key == key) then
+    log("avatar: drops the cable")
+    letGo(true)
+  end
 end
 function api.removeCable(s)
   try(function()
-    if not ok(s) then return end
-    if inHand and inHand.s:GetAddress() == s:GetAddress() then letGo(false) end
-    log("cable removed: " .. tostring(sockKey[s:GetAddress()]))
-    s:ReleaseSocketCable(avatar())
+    local key = Cable.socket(s)
+    if not key then return end
+    local c = cableOf(s)
+    if inHand and inHand.key == key then
+      if not c or c:GetAddress() ~= inHand.ca then return Cable.stop(inHand, "removed or replaced") end
+      if not letGo(false) then return end
+    end
+    Cable.items[key] = nil
+    local a = avatar()
+    if not c or not Cable.live(a) or not Cable.sample(c, s) or Cable.localHand(c)
+        or ok(s:GetConnectedSocket()) or not s:IsSocketConnectedOrHasCable() then return end
+    still[c:GetAddress()], known[s:GetAddress()] = nil, nil
+    log("cable removed: " .. tostring(key))
+    s:ReleaseSocketCable(a)
   end)
 end
 
 local nextGrow, lastShape = 0, 0
+function Cable.grow(h, now)
+  local e, away, at = Cable.check(h, "hold")
+  if not e then return end
+  local measured = away
+  local parent = h.sp:GetAttachParent()
+  if not ok(parent) or parent:GetAddress() ~= h.target then
+    h.lost = (h.lost or 0) + 1
+    local attached = h.sp:K2_AttachToComponent(h.to, h.bone and FName(h.bone) or none(), 2, 2, 1, false)
+    if not attached then return Cable.stop(h, "reattach refused") end
+    e, away, at = Cable.check(h, "after reattach")
+    if not e then return end
+  end
+  pin(h.c, h.sp, true)
+  if now - h.t > 0.8 and not h.checked then
+    h.checked = true
+    log(string.format("held cable: distance from avatar %.0f, reattached %d, method attach", measured, h.lost or 0))
+  end
+  if not Cable.check(h, "after wake") or now - lastShape < 1 or h.c.Cable.bDisableSimulation then return end
+  local d, len = Cable.distance(at, e), h.c:GetCableLength()
+  if len and len > 0 and d * 1.15 > len and (h.grown or 0) < 400 and #h.c.Cable.Particles < 400 then
+    h.grown = (h.grown or 0) + 1
+    resize(h.c, 1, h.endId == h.first and 0 or 1)
+    Cable.check(h, "after growth")
+  end
+end
 local function growHeld(now)
   if not inHand or now < nextGrow then return end
   nextGrow = now + 0.1
   local h = inHand
-  if not ok(h.c) or dying(h.c) or not ok(h.s) or not ok(h.a) or dying(h.a) then
-    inHand = nil
-    return
-  end
-  local e, p = h.sp:K2_GetComponentLocation(), h.a:K2_GetActorLocation()
-  local away = math.sqrt((e.X - p.X) ^ 2 + (e.Y - p.Y) ^ 2 + (e.Z - p.Z) ^ 2)
-  if not h.grab then
-    local at = h.sp:GetAttachParent()
-    if not ok(at) or at:GetAddress() ~= h.to:GetAddress() then
-      h.lost = (h.lost or 0) + 1
-      h.sp:K2_AttachToComponent(h.to, h.bone and FName(h.bone) or none(), 2, 2, 1, false)
-    end
-    pin(h.c, h.sp, true)
-  end
-  if now - h.t > 0.8 and not h.checked then
-    h.checked = true
-    log(string.format("held cable: distance from avatar %.0f, reattached %d, method %s", away, h.lost or 0, h.grab and "grab" or "attach"))
-    if away > 350 and not h.grab and ok(h.a.PhysicsGrabber) then
-      letGo(true)
-      h.a.PhysicsGrabber:GrabSelected(h.sp, h.sp:K2_GetComponentLocation(), none())
-      local g = h.a:GetGrabbedObject()
-      log("second method, grabbed = " .. tostring(ok(g)))
-      inHand = { c = h.c, sp = h.sp, s = h.s, a = h.a, to = h.to, bone = h.bone, t = now, grab = true }
-      return
-    end
-  end
-  if now - lastShape < 1 or ok(h.s:GetConnectedSocket()) or h.c.Cable.bDisableSimulation then return end
-  local a = h.s:K2_GetComponentLocation()
-  local d = math.sqrt((a.X - e.X) ^ 2 + (a.Y - e.Y) ^ 2 + (a.Z - e.Z) ^ 2)
-  local len = h.c:GetCableLength()
-  if len and d * 1.15 > len and (h.grown or 0) < 400 then
-    h.grown = (h.grown or 0) + 1
-    quiet(h.c.Cable)
-    h.c:AddSegments(h.sp:GetAddress() == h.c.SphereA:GetAddress() and 0 or 1, 1)
-  end
+  local good, why = pcall(Cable.grow, h, now)
+  if not good then Cable.stop(h, "hold error"); error(why) end
 end
-
-local still = {}
 local function redraw(cc)
   if cc:IsVisible() then
     cc:SetVisibility(false, false)
+    if not ok(cc) then return false end
     cc:SetVisibility(true, false)
   end
+  return ok(cc)
 end
 thaw = function(addr)
   local e = still[addr]
   still[addr] = nil
-  if e and e.frozen and ok(e.c) and not dying(e.c) then
+  if e and e.frozen and Cable.sample(e.c, e.s, e) then
     e.c.Cable.bDisableSimulation = false
     e.c.Cable:WakeUp()
   end
@@ -1376,58 +1942,74 @@ local function near(sp, s)
 end
 
 local function fixEnds(c, s, o)
+  if not Cable.linked(s, o) or not Cable.sample(c, s) or Cable.localHand(c)
+      or inHand and inHand.ca == c:GetAddress() or claimedByOther(c, s, o) then return false end
+  local h = Cable.record(c, s)
   local A, B = c.SphereA, c.SphereB
   local as, ao, bs, bo = near(A, s), near(A, o), near(B, s), near(B, o)
   if (as and bo) or (ao and bs) then return false end
-  local good, bad, to
-  if as or ao then good, bad, to = A, B, as and o or s
-  elseif bs or bo then good, bad, to = B, A, bs and o or s
+  local bad, to
+  if as or ao then bad, to = B, as and o or s
+  elseif bs or bo then bad, to = A, bs and o or s
   else return false end
+  local function valid()
+    return Cable.sample(c, s, h) and Cable.linked(s, o) and not claimedByOther(c, s, o)
+        and Cable.distance(bad:K2_GetComponentLocation(), to:K2_GetComponentLocation()) <= 350
+  end
+  if not valid() then return false end
   bad:SetSimulatePhysics(false)
-  if ok(bad:GetAttachParent()) then bad:K2_DetachFromComponent(1, 1, 1, false) end
-  bad:K2_AttachToComponent(to, none(), 2, 2, 1, false)
+  if not valid() then return false end
+  if ok(bad:GetAttachParent()) then
+    bad:K2_DetachFromComponent(1, 1, 1, false)
+    if not valid() then return false end
+  end
+  if not bad:K2_AttachToComponent(to, none(), 2, 2, 1, false) or not valid() then return false end
   pin(c, bad, true)
+  if not valid() then return false end
   local p = bad:K2_GetComponentLocation()
   log(string.format("cable end put back on its socket: %.0f %.0f %.0f, done %s", p.X, p.Y, p.Z, tostring(near(bad, to))))
   return true
 end
 W.fixEnds = fixEnds
 local function settle(now)
-  if now < nextStill then return end
+  if now < nextStill or not next(still) then return end
   nextStill = now + 0.1
   local mine = ok(pawn) and heldCable(pawn) or nil
   for addr, e in pairs(still) do
     try(function()
-      if not ok(e.c) or dying(e.c) then still[addr] = nil; return end
-      local linked = ok(e.s) and ok(e.s:GetConnectedSocket())
+      if not Cable.sample(e.c, e.s, e) then still[addr] = nil; return end
+      local peer = e.s:GetConnectedSocket()
+      local linked = ok(peer) and Cable.linked(e.s, peer)
       local count = #e.c.Cable.Particles
       if not e.frozen and count ~= e.count then
         e.count = count
         return
       end
-      if linked and (e.fixes or 0) < 6 and not (mine and mine:GetAddress() == addr) and not (inHand and ok(inHand.c) and inHand.c:GetAddress() == addr) then
-        if fixEnds(e.c, e.s, e.s:GetConnectedSocket()) then
+      local held = (mine and mine:GetAddress() == addr) or (inHand and inHand.ca == addr)
+      if linked and (e.fixes or 0) < 6 and not held then
+        local repaired = fixEnds(e.c, e.s, peer)
+        if not Cable.sample(e.c, e.s, e) or not Cable.linked(e.s, peer) then still[addr] = nil; return end
+        if repaired then
           e.fixes = (e.fixes or 0) + 1
           if e.frozen then
             e.at = ends(e.c)
-            redraw(e.c.Cable)
+            if not redraw(e.c.Cable) or not Cable.sample(e.c, e.s, e) then still[addr] = nil; return end
           end
         end
       end
-      local held = (mine and mine:GetAddress() == addr) or (inHand and ok(inHand.c) and inHand.c:GetAddress() == addr)
       if e.frozen then
         local p, moved = ends(e.c), false
         for i = 1, 6 do if math.abs(p[i] - e.at[i]) > 8 then moved = true end end
         if not linked or held or moved then thaw(addr) end
-      elseif linked and not held and e.shaped and #e.c.Cable.Particles == e.count then
+      elseif linked and not held and e.shaped and count >= 2 and count == e.count then
 
         local a, b = e.c.SphereA:GetAttachParent(), e.c.SphereB:GetAttachParent()
         if (ok(a) and W.boatOf(a)) or (ok(b) and W.boatOf(b)) then still[addr] = nil; return end
         e.frozen, e.at = true, ends(e.c)
         local cc = e.c.Cable
         cc.bDisableSimulation = true
-        redraw(cc)
-        if stillLog < 12 then
+        if not redraw(cc) or not Cable.sample(e.c, e.s, e) then still[addr] = nil; return end
+        if stillLog < 12 and #cc.Particles >= 2 then
           stillLog = stillLog + 1
           local ps = cc.Particles
           local f, l = ps[1].position, ps[#ps].position
@@ -1443,6 +2025,13 @@ end
 W.still = function() return still end
 
 local shapeLog = 0
+function Cable.orientation(pts, a, b)
+  if not a or not b then return end
+  local function d2(p, x) return (p[1] - x.X) ^ 2 + (p[2] - x.Y) ^ 2 + (p[3] - x.Z) ^ 2 end
+  local forward = math.max(d2(pts[1], a), d2(pts[#pts], b))
+  local reverse = math.max(d2(pts[#pts], a), d2(pts[1], b))
+  if math.min(forward, reverse) <= 350^2 then return reverse < forward end
+end
 function api.shape(s)
   return (try(function()
     local c = cableOf(s)
@@ -1450,23 +2039,29 @@ function api.shape(s)
     local ps = c.Cable.Particles
     local n = #ps
     if n < 2 or n > 400 then return end
-    local out = {}
+    local pts, out = {}, {}
     for i = 1, n do
       local p = ps[i].position
-      out[i] = string.format("%.1f,%.1f,%.1f", p.X, p.Y, p.Z)
+      pts[i] = {p.X, p.Y, p.Z}
     end
+    if not Core.cableShape(pts, c.Cable.CableLength) or Cable.orientation(pts, Cable.sample(c, s)) == nil then return end
+    for i,p in ipairs(pts) do out[i] = string.format("%.1f,%.1f,%.1f", p[1], p[2], p[3]) end
     return table.concat(out, ";") .. "\t" .. string.format("%.1f", c.Cable.CableLength)
   end))
 end
 function api.setShape(s, pts, len)
   try(function()
+    local key = Cable.socket(s)
+    if not key then return end
+    if inHand and inHand.key == key and not Cable.check(inHand, "before shape") then return end
+    if core.remoteHand and core.remoteHand.key == key and not core.remoteHand.attached then return end
     local c = cableOf(s)
-    if not c then return end
-    lastShape = os.clock()
+    if not c or Cable.localHand(c) then return end
+    local h = Cable.record(c, s)
     local cc = c.Cable
-    local a = c.SphereA:K2_GetComponentLocation()
-    local function d2(p) return (p[1] - a.X) ^ 2 + (p[2] - a.Y) ^ 2 + (p[3] - a.Z) ^ 2 end
-    local rev = d2(pts[#pts]) < d2(pts[1])
+    local rev = Cable.orientation(pts, Cable.sample(c, s, h))
+    if rev == nil then return end
+    lastShape = os.clock()
     quiet(cc)
     local ps = cc.Particles
     local n = #ps
@@ -1477,11 +2072,12 @@ function api.setShape(s, pts, len)
       local diff = math.min(20, want - n)
       if diff > 0 then
         resize(c, diff, c.bDisconnectedA and 0 or 1)
+        if not Cable.sample(c, s, h) then return Cable.stop(h, "shape resize") end
         ps = cc.Particles
         n = #ps
       end
     end
-    if n < 2 then return end
+    if n < 2 or n > 400 then return end
     for i = 1, n do
       local f = (i - 1) / (n - 1)
       if rev then f = 1 - f end
@@ -1497,15 +2093,18 @@ function api.setShape(s, pts, len)
 
     if len and len > 1 and len < 100000 then cc.CableLength = len end
     cc:WakeUp()
-
-    redraw(cc)
-    local ca = c:GetAddress()
+    if not Cable.sample(c, s, h) then return Cable.stop(h, "shape wake") end
+    if not redraw(cc) or not Cable.sample(c, s, h) then return Cable.stop(h, "shape redraw") end
+    -- WakeUp and redraw can rebuild the native particle array. Never index
+    -- it with a count captured before either call, even for diagnostics.
+    if #cc.Particles ~= n then return end
+    local ca = h.ca
     local e = still[ca]
-    if e then
+    if e and Cable.sample(e.c, e.s, e) then
       e.t, e.shaped = os.clock(), true
       if e.frozen then e.at = ends(c) end
     else
-      still[ca] = { c = c, s = s, t = os.clock(), shaped = true }
+      h.shaped, still[ca] = true, h
     end
     if shapeLog < 3 then
       shapeLog = shapeLog + 1
@@ -1520,22 +2119,24 @@ local function dropCable(addr)
   local c = cables[addr]
   if not c then return end
   cables[addr] = nil
-  if ok(c.a) and not dying(c.a) then c.a:K2_DestroyActor() end
+  if Cable.live(c.a) then c.a:K2_DestroyActor() end
 end
 local function drawCable(s, o)
+  if not Cable.linked(s, o) then return end
   local cls = StaticFindObject("/Script/CableComponent.CableActor")
   if not ok(cls) then return end
   local l, e = s:K2_GetComponentLocation(), o:K2_GetComponentLocation()
   local d = math.sqrt((l.X - e.X) ^ 2 + (l.Y - e.Y) ^ 2 + (l.Z - e.Z) ^ 2)
-  if d > 5000 then return end
+  if not (d > 0 and d <= 5000) then return end
   local c = world:SpawnActor(cls, { X = l.X, Y = l.Y, Z = l.Z }, Rot.make(0, 0, 0))
-  if not ok(c) then return end
+  if not Cable.live(c) or not Cable.linked(s, o) then return end
   local cc = c.CableComponent
+  if not Cable.owned(cc, c) then return end
   cc.CableLength = d * 1.1
   cc.CableWidth = 4.0
   cc.EndLocation = { X = 0, Y = 0, Z = 0 }
   cc:SetAttachEndToComponent(o, none())
-  cables[s:GetAddress()] = { a = c, s = s }
+  if Cable.live(c) and Cable.linked(s, o) then cables[s:GetAddress()] = { a = c, s = s, o = o } end
 end
 
 local nextSweep = 0
@@ -1543,135 +2144,407 @@ local function sweepCables(now)
   if now < nextSweep then return end
   nextSweep = now + 0.25
   for addr, c in pairs(cables) do
-    local alive = ok(c.s) and api.peer(c.s)
-    if not ok(c.a) then cables[addr] = nil
-    elseif alive == false or alive == "-" then try(dropCable, addr) end
+    if not Cable.live(c.a) then cables[addr] = nil
+    elseif not Cable.linked(c.s, c.o) then try(dropCable, addr) end
   end
 end
 
 local function matchCount(c)
   local n = #c.Cable.Particles
-  if n >= 2 and c.Cable.NumSegments ~= n - 1 then c.Cable.NumSegments = n - 1 end
+  if n >= 2 and n <= 400 and c.Cable.NumSegments ~= n - 1 then c.Cable.NumSegments = n - 1 end
   return n
 end
-local function fit(c, s, o)
+local function fit(c, s, o, valid)
   local a, b = s:K2_GetComponentLocation(), o:K2_GetComponentLocation()
   local n = math.floor(math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) * 0.05)
   local count = matchCount(c)
+  if count < 2 or count > 400 then return false end
   local want = math.max(2, math.min(count, n))
   if count > want then
     local min, allow = c.MinSegments, c.bAllowRemoveSegments
     c.MinSegments, c.bAllowRemoveSegments = 1, true
-    c:AddSegments(1, want - count)
+    local success = pcall(function() c:AddSegments(1, want - count) end)
+    if not Cable.live(c) then return false end
     c.MinSegments, c.bAllowRemoveSegments = min, allow
+    if not success or not valid() then return false end
     count = matchCount(c)
   end
   return n < 2 or count <= n + 1
 end
 
-local function nativeLink(s, o)
+-- The observer's mooring is not paid out while the player walks. Its
+-- maximum spool length alone cannot justify stretching a short live cable.
+function Cable.mooringSpan(s, to, c)
+  local n, len, limit = #c.Cable.Particles, c.Cable.CableLength, c.MaxLength
+  if n < 2 or n > 400 or type(len) ~= "number" or type(limit) ~= "number" then return false end
+  local d = Cable.distance(s:K2_GetComponentLocation(), to:K2_GetComponentLocation())
+  return d > 1 and d <= limit and len > 1 and len < 100000 and d <= 2 * len
+end
+local function nativeLink(s, o, expected, newMooring)
   local lib = cableLib()
-  local c = cableOf(s) or cableOf(o)
-  if not c and inHand and ok(inHand.c) and not dying(inHand.c) and (inHand.s:GetAddress() == s:GetAddress() or inHand.s:GetAddress() == o:GetAddress()) then c = inHand.c end
+  if not ok(lib) then return false end
+  local from, other = cableOf(s), cableOf(o)
+  if from and other and from:GetAddress() ~= other:GetAddress() then return end
+  local c, source = from or other, from and s or o
   local fresh = not c
+  if expected and (not c or not Cable.sample(c, expected.s, expected)) or newMooring and not fresh then return end
+  if inHand and (inHand.sa == s:GetAddress() or inHand.sa == o:GetAddress()) then
+    if not Cable.check(inHand, "before link") then return end
+    if not c or inHand.ca ~= c:GetAddress() then return Cable.stop(inHand, "replacement before link") end
+    source = inHand.s
+    -- Network order is lexical. Preserve the original A/B attachment order.
+    if (inHand.endId == inHand.last) ~= (s:GetAddress() == inHand.sa) then s, o = o, s end
+  end
   if fresh then
-    local item = W.lastItem and asset(W.lastItem)
-    local cls = item and item.CableClass
-    if type(cls) ~= "userdata" or not cls:IsValid() then return false end
+    if s:IsSocketConnectedOrHasCable() or o:IsSocketConnectedOrHasCable() then return end
+    local path = newMooring and Core.MOORING_ITEM or Cable.items[Cable.socket(s)] or Cable.items[Cable.socket(o)]
+    local item = path and asset(path)
+    local cls = ok(item) and item.CableClass or nil
+    if not ok(cls) then return false end
+    if not Cable.pair(s, o) or s:IsSocketConnectedOrHasCable() or o:IsSocketConnectedOrHasCable() then return end
     local l = s:K2_GetComponentLocation()
     c = world:SpawnActor(cls, { X = l.X, Y = l.Y, Z = l.Z }, Rot.make(0, 0, 0))
-    if not ok(c) then return false end
+    if not Cable.live(c) then return end
+    source = s
     allCables[c:GetAddress()] = c
   end
-  local ca = c:GetAddress()
-  thaw(ca)
-  if inHand and ok(inHand.c) and inHand.c:GetAddress() == ca then letGo(false) end
+  if not Cable.sample(c, source) or Cable.localHand(c) then return end
+  local h = Cable.record(c, source)
+  local function spanOK()
+    return not (newMooring or expected) or Cable.mooringSpan(s, o, c)
+  end
+  local function valid(connected)
+    if not ok(lib) or not Cable.sample(c, source, h) or not Cable.pair(s, o) or Cable.localHand(c)
+        or claimedByOther(c, s, o) then return false end
+    if connected then return Cable.linked(s, o) end
+    return not ok(s:GetConnectedSocket()) and not ok(o:GetConnectedSocket())
+  end
+  thaw(h.ca)
+  if not valid() then return Cable.stop(h, "link thaw") end
+  if inHand and inHand.ca == h.ca and not letGo(false) then return end
+  if not valid() then return Cable.stop(h, "link drop") end
+  if newMooring and not spanOK() then c:K2_DestroyActor(); return end
   quiet(c.Cable)
   c.SphereA:SetSimulatePhysics(false)
+  if not valid() then return Cable.stop(h, "link first end") end
   c.SphereB:SetSimulatePhysics(false)
-  if not fresh then lib:DisconnectCable(c, false) end
-  if not fit(c, s, o) then
-    log("cable too long for the game function: " .. #c.Cable.Particles .. " points")
-    if fresh then c:K2_DestroyActor() end
-    return false
+  if not valid() then return Cable.stop(h, "link second end") end
+  if not fresh then
+    lib:DisconnectCable(c, false)
+    if not valid() then return Cable.stop(h, "link disconnect") end
+  end
+  if not spanOK() or not fit(c, s, o, valid) or not spanOK() then
+    if fresh and valid() then c:K2_DestroyActor() else Cable.stop(h, "link size") end
+    return
   end
   lib:ConnectCable(c, s, o)
+  if not valid(true) then return Cable.stop(h, "link not confirmed") end
   matchCount(c)
-  local to = s:GetConnectedSocket()
-  local good = ok(to) and to:GetAddress() == o:GetAddress()
-  if good then
+  remember(s, c)
+  remember(o, c)
+  still[h.ca] = h
+  Cable.items[Cable.socket(s)], Cable.items[Cable.socket(o)] = nil, nil
+  c.Cable:WakeUp()
+  if not valid(true) then return Cable.stop(h, "link wake") end
+  log("connected with the game function: true, " .. (fresh and "new" or "existing") .. " cable")
+  return true
+end
+-- The observer never detaches a mooring to imitate a player's grab. Take
+-- an identity sample at H and prove the original pair again at final C/R.
+function Cable.moored(s, o)
+  if not Cable.linked(s, o) then return end
+  local c = cableOf(s)
+  if not c or not Cable.sample(c, o) or Cable.localHand(c) or claimedByOther(c, s, o)
+      or not ok(c.CableItem) or path(c.CableItem) ~= Core.MOORING_ITEM then return end
+  local a, b = socketOf(c.SphereA), socketOf(c.SphereB)
+  local k, p = Cable.socket(s), Cable.socket(o)
+  if a == k and b == p then return c, true end
+  if a == p and b == k then return c, false end
+end
+function api.mooringId(s, o)
+  return (try(function()
+    local c = Cable.moored(s, o)
+    if c then return c:GetAddress() end
+  end))
+end
+-- The actor has inherited native methods and blueprint members. Resolve
+-- the exact native owner and ordered parameter types before using them.
+function Cable.berthMethod(instance, class, name, signature)
+  local base = "/Script/Voyage." .. class
+  local path = base .. ":" .. name
+  local cls, fn = StaticFindObject(base), StaticFindObject(path)
+  if not ok(cls) or not ok(fn) or not ok(instance) or not instance:IsA(cls)
+      or Cable.id(fn:GetOuter()) ~= cls:GetAddress() or fn:GetFName():ToString() ~= name
+      or fn:GetFullName() ~= "Function " .. path then return false end
+  local fields = {}
+  fn:ForEachProperty(function(p)
+    fields[#fields+1] = p:GetFName():ToString() .. "/" .. p:GetClass():GetFName():ToString()
+  end)
+  return table.concat(fields, ",") == signature
+end
 
-    for _, sp in ipairs({ c.SphereA, c.SphereB }) do
-      local at = sp:GetAttachParent()
-      if ok(at) and (at:GetAddress() == s:GetAddress() or at:GetAddress() == o:GetAddress()) then
-        sp:K2_DetachFromComponent(1, 1, 1, false)
-        sp:K2_AttachToComponent(at, none(), 2, 2, 1, false)
+function Cable.berthSession()
+  if not ok(world) or not api.cargoWorld() then return end
+  local state = world.GameState
+  if not Cable.live(state) or state:GetClass():GetFName():ToString() ~= "BP_VoyageGameState_C" then return end
+  local gi, saves = FindFirstOf("VoyageGameInstance"), FindFirstOf("VoyageGameStateSubsystem")
+  if not ok(gi) or not ok(saves) or Cable.id(gi:GetWorld()) ~= world:GetAddress()
+      or Cable.id(saves:GetWorld()) ~= world:GetAddress() or Cable.id(saves:GetOuter()) ~= gi:GetAddress()
+      or not Cable.berthMethod(gi, "VoyageGameInstance", "GetCurrentState", "ReturnValue/NameProperty")
+      or not Cable.berthMethod(saves, "VoyageGameStateSubsystem", "HasPendingSaveGame", "ReturnValue/BoolProperty")
+      or gi:GetCurrentState():ToString() ~= "Playing" or saves:HasPendingSaveGame() ~= false then return end
+  return table.concat({state:GetAddress(), gi:GetAddress(), saves:GetAddress()}, ":")
+end
+
+-- Only an integrated physical mooring on the current barge can qualify.
+-- Keep local identities as numbers. Never retain a native array or a cable
+-- reference in a network transaction.
+function Cable.berthLine(boat, key, peer, held)
+  local a, b = core.socks[key], core.socks[peer]
+  if not a or not b or Core.mooring(key) ~= "Male" or Core.mooring(peer) ~= "Female" then return end
+  local s, o = a.h, b.h
+  if Cable.socket(s) ~= key or Cable.socket(o) ~= peer
+      or Cable.id(s:GetOwner():GetOwner()) ~= boat:GetAddress()
+      or s:GetOwner():GetClass():GetFName():ToString() ~= "BP_MooringCable_Socket_Male_C"
+      or o:GetOwner():GetClass():GetFName():ToString() ~= "BP_MooringCable_Socket_Female_C" then return end
+  local c
+  if held then
+    local cable, loose = heldCable(pawn)
+    if not cable or Cable.id(loose) ~= Cable.id(cable.SphereB) or ok(o:GetConnectedSocket())
+        or ok(s:GetConnectedSocket()) or not Cable.sample(cable, s)
+        or Cable.distance(loose:K2_GetComponentLocation(), pawn:K2_GetActorLocation()) > 350 then return end
+    c = cable
+  else
+    c = Cable.moored(s, o)
+    if not c or Cable.id(c.SphereB:GetAttachParent()) ~= o:GetAddress()
+        or Cable.distance(c.SphereB:K2_GetComponentLocation(), o:K2_GetComponentLocation()) > 50 then return end
+  end
+  if c:GetClass():GetFName():ToString() ~= "BP_ModuleCable_Mooring_C"
+      or not ok(c.CableItem) or path(c.CableItem) ~= Core.MOORING_ITEM
+      or c.bMooringCable ~= true or c.bIntegratedCable ~= true or still[c:GetAddress()]
+      or Cable.id(c.SphereA:GetAttachParent()) ~= s:GetAddress()
+      or Cable.distance(c.SphereA:K2_GetComponentLocation(), s:K2_GetComponentLocation()) > 50
+      or pawn.WeightInventory:GetNumItems(c.CableItem) ~= 0 then return end
+  local cc = c.Cable
+  local id = table.concat({world:GetAddress(), boat:GetAddress(), pawn:GetAddress(), s:GetAddress(), o:GetAddress(),
+    s:GetOwner():GetAddress(), o:GetOwner():GetAddress(), c:GetAddress(), c.SphereA:GetAddress(),
+    c.SphereB:GetAddress(), cc:GetAddress(), c.CableItem:GetAddress()}, ":")
+  local sample = { key = key, peer = peer, id = c:GetAddress(), stamp = id }
+  if not held then
+    local count, size, len = #cc.Particles, math.tointeger(c.CableSegmentLength), cc.CableLength
+    local d = Cable.distance(s:K2_GetComponentLocation(), o:K2_GetComponentLocation())
+    if c.bIsConnected ~= true or c.bDisconnectedA ~= false or c.bDisconnectedB ~= false
+        or c.bCanSnapFromStretching ~= true or cc.bDisableSimulation ~= false
+        or c.bAllowAddSegments ~= true or c.bAllowRemoveSegments ~= true
+        or not size or not (size > 0 and size <= 100) or c.SavedSegmentLength ~= size or c.SegmentLengthScale ~= 1
+        or type(c.MinSegments) ~= "number" or type(c.MaxLength) ~= "number"
+        or count < 2 or count > 400 or cc.NumSegments ~= count - 1 or not (c.MinSegments >= 1 and cc.NumSegments >= c.MinSegments)
+        or len ~= (count - 1) * size or c:GetCableLength() ~= len
+        or not (len <= d and d <= 2 * len and d <= c.MaxLength and c.MaxLength < 100000) then return end
+    sample.n, sample.size, sample.span = count - 1, size, d
+    sample.min, sample.max = c.MinSegments, c.MaxLength
+  end
+  return sample, c
+end
+function Cable.berthPair(key, peer, spare, other, held)
+  local session = Cable.berthSession()
+  if not session then return end
+  local entry = boats and boats.boats["BP_Boat_Barge_C"]
+  local boat, mate = entry and entry.h, avatar()
+  if not core or not core.connected or not api.cargoWorld() or inHand
+      or not Cable.live(pawn) or not pawn:IsAlive() or not ok(pawn.WeightInventory)
+      or not Cable.live(mate) or ok(mate:GetGrabbedObject()) or not held and ok(pawn:GetGrabbedObject())
+      or not Cable.live(boat) or ok(boat.Driver) or key == spare or peer == other then return end
+  local v = boat:GetVelocity()
+  if not (v.X^2 + v.Y^2 < 80^2) then return end
+  local a, c = Cable.berthLine(boat, key, peer, held)
+  if not a then return end
+  local b = Cable.berthLine(boat, spare, other)
+  if b and a.id ~= b.id and Cable.berthSession() == session then
+    return {a = a, b = b, mate = mate:GetAddress(), session = session}, c
+  end
+end
+function api.berthPair(...)
+  return (try(Cable.berthPair, ...))
+end
+function api.restoreBerthLength(original, short)
+  local revision
+  local restored = try(function()
+    if core.tag ~= "C" or core.hand ~= "-" or core.handKey or core.remoteHand or core.moor then return end
+    local a, b = original.a, original.b
+    local live, c = Cable.berthPair(a.key, a.peer, b.key, b.peer)
+    if not core.berth.same(short, live) then return end
+    local add = core.berth.extension(original, live)
+    if not add or not Cable.berthMethod(c, "ModulesConnectCable", "AddSegments", "Side/IntProperty,Num/IntProperty")
+        or Cable.berthSession() ~= live.session then return end
+    -- No detach, inventory loan, shape write, simulation flag or WakeUp.
+    -- The caller consumes the authorisation even if the native call fails.
+    revision = core.mooringRecovery.byKey[a.key]
+    c:AddSegments(1, add)
+    return core.berth.same(original, api.berthPair(a.key, a.peer, b.key, b.peer))
+  end)
+  if revision then core.mooringRecovery:resized(core, revision, restored) end
+  return restored
+end
+-- Recovery is allowed only on the same loaded, idle pair. An invalid
+-- component, a stale owner or a failed native read cannot prove removal.
+-- All addresses stay on this side of the connection.
+function api.mooringProof(s, o, empty)
+  return (try(function()
+    local session = Cable.berthSession()
+    if not session or inHand or not Cable.live(pawn) or not pawn:IsAlive()
+        or ok(pawn:GetGrabbedObject()) or not Cable.pair(s, o)
+        or Core.mooring(Cable.socket(s)) ~= "Male" or Core.mooring(Cable.socket(o)) ~= "Female" then return end
+    local entry = boats and boats.boats["BP_Boat_Barge_C"]
+    local boat, mate, lib = entry and entry.h, avatar(), cableLib()
+    if not ok(lib) or not Cable.live(boat) or ok(boat.Driver) or not Cable.live(mate) or ok(mate:GetGrabbedObject())
+        or Cable.id(s:GetOwner():GetOwner()) ~= boat:GetAddress()
+        or s:GetOwner():GetClass():GetFName():ToString() ~= "BP_MooringCable_Socket_Male_C"
+        or o:GetOwner():GetClass():GetFName():ToString() ~= "BP_MooringCable_Socket_Female_C" then return end
+    local speed = boat:GetVelocity()
+    if not (speed.X^2 + speed.Y^2 < 80^2) then return end
+    -- The remote avatar is rebuilt on reconnect. Bind it to this challenge
+    -- only, while keeping the original local anchors across the outage.
+    local p = {avatar = mate:GetAddress(), sockets = table.concat({session, world:GetAddress(), boat:GetAddress(),
+      pawn:GetAddress(), s:GetAddress(), o:GetAddress(),
+      s:GetOwner():GetAddress(), o:GetOwner():GetAddress()}, ":")}
+    if empty then
+      for _, endpoint in ipairs({s, o}) do
+        if ok(endpoint:GetConnectedSocket()) or endpoint:IsSocketConnectedOrHasCable() ~= false
+            or ok(lib:GetCableFromSocket(endpoint)) or cableOf(endpoint) then return end
+      end
+    else
+      local c, first = Cable.moored(s, o)
+      if not c or c:GetClass():GetFName():ToString() ~= "BP_ModuleCable_Mooring_C"
+          or c.bMooringCable ~= true or c.bIntegratedCable ~= true or c.bIsConnected ~= true
+          or c.bDisconnectedA ~= false or c.bDisconnectedB ~= false or still[c:GetAddress()] then return end
+      p.id = c:GetAddress()
+      p.body = table.concat({c.SphereA:GetAddress(), c.SphereB:GetAddress(),
+        c.Cable:GetAddress(), c.CableItem:GetAddress(), first and 1 or 0}, ":")
+      p.parts = table.concat({p.body, c.Cable.NumSegments, c.Cable.CableLength, #c.Cable.Particles}, ":")
+      -- Optional evidence for a fresh receipt if losing another mooring
+      -- lets the anchored boat take up slack. It never sets a cable length.
+      local n, size = math.tointeger(c.Cable.NumSegments), math.tointeger(c.CableSegmentLength)
+      if boat.AnchorsDropped == true and n and size and n >= 1 and n < 400 and size >= 1 and size <= 100
+          and c.SavedSegmentLength == size and c.SegmentLengthScale == 1
+          and c.Cable.CableLength == n * size and #c.Cable.Particles == n + 1 then
+        p.n, p.size = n, size
       end
     end
-    remember(s, c)
-    remember(o, c)
-    still[ca] = { c = c, s = s, t = os.clock() }
-    c.Cable:WakeUp()
-  end
-  log(string.format("connected with the game function: %s, %s cable", tostring(good), fresh and "new" or "existing"))
-  return good
+    if Cable.berthSession() == session then return p end
+  end))
+end
+function Cable.canMoor(s, to, c)
+  if not ok(cableLib()) or not Cable.pair(s, to) or not to:IsSocketAvailable()
+      or ok(to:GetConnectedSocket()) or to:IsSocketConnectedOrHasCable() or cableOf(to) then return false end
+  return not c or Cable.mooringSpan(s, to, c)
+end
+function api.finishMooring(s, old, to, id, recovery)
+  return (try(function()
+    local side = Core.mooring(Cable.socket(s))
+    if not side or not Cable.live(pawn) then return end
+    local c, first
+    if old then
+      c, first = Cable.moored(s, old)
+      if not c or c:GetAddress() ~= id then return end
+      if Cable.id(to) == old:GetAddress() then return true end
+    elseif id or ok(s:GetConnectedSocket()) or s:IsSocketConnectedOrHasCable() or cableOf(s) then return end
+    if to then
+      local other = Core.mooring(Cable.socket(to))
+      if not other or side == other or not Cable.canMoor(s, to, c) then return end
+      if not old then
+        if not s:IsSocketAvailable() then return end
+        if side == "Female" then s, to = to, s end
+        return nativeLink(s, to, nil, true)
+      end
+    end
+    if not old then return true end
+    local h = Cable.record(c, s)
+    local peerId = old:GetAddress()
+    thaw(id)
+    if not Cable.sample(c, s, h) or api.mooringId(s, old) ~= id
+        or to and not Cable.canMoor(s, to, c) then return end
+    if recovery then
+      local male, female = old, s
+      if side == "Male" then male, female = s, old end
+      local p = api.mooringProof(male, female)
+      if to or not p or p.id ~= id or p.avatar ~= recovery.avatar
+          or p.sockets ~= recovery.sockets or p.parts ~= recovery.parts then return end
+    end
+    known[h.sa], known[peerId] = nil, nil
+    old:BreakConnection(nil)
+    if not Cable.socket(s) or not Cable.socket(old) or ok(s:GetConnectedSocket()) or ok(old:GetConnectedSocket()) then return end
+    if not to then return true end
+    if not Cable.sample(c, s, h) or not Cable.canMoor(s, to, c) then return end
+    if not first then s, to = to, s end
+    return nativeLink(s, to, h)
+  end))
 end
 function api.link(s, o, fallback)
-  try(function()
-    if not (ok(s) and ok(o)) then return end
-    local good, res = pcall(nativeLink, s, o)
-    if good and res then return end
-    if not good then log("cable error: " .. tostring(res)) end
-    if not fallback then
-      if not freeHands() then return end
-      local c, sp = cableAt(s)
-      local to = o
-      if not c then
-        c, sp = cableAt(o)
-        to = s
-      end
-      local item = c and c.CableItem or (W.lastItem and asset(W.lastItem)) or nil
-      borrow(item, function()
-        if c then
-          thaw(c:GetAddress())
-          letGo(true)
-          pawn.PhysicsGrabber:GrabSelected(sp, sp:K2_GetComponentLocation(), none())
-        elseif item then
-          log("creating the cable")
-          plug(s, pawn)
-          to = o
-        end
-        local hc = heldCable(pawn)
-        if hc then
-          plug(to, pawn)
-          remember(s, hc)
-          remember(o, hc)
-          local ca = hc:GetAddress()
-          still[ca] = still[ca] or { c = hc, s = s, t = os.clock() }
-          if ok(s:GetConnectedSocket()) then pcall(fixEnds, hc, s, o) end
-          if ok(pawn:GetGrabbedObject()) then pawn.PhysicsGrabber:ReleaseObject(false) end
-        else
-          log("cable end not grabbed")
-        end
-      end)
-      log("connected with the real cable = " .. tostring(api.peer(s) == sockKey[o:GetAddress()]))
+  return try(function()
+    if not Cable.pair(s, o) then return end
+    if Cable.linked(s, o) then return true end
+    if ok(s:GetConnectedSocket()) or ok(o:GetConnectedSocket()) then return end
+    -- Only a missing asset/library is retryable. A failed physical transition
+    -- must never be followed by another native grab or a fallback on stale ends.
+    local done = nativeLink(s, o)
+    if done == false and (Cable.physicalOnly(s) or Cable.physicalOnly(o)) then
+      log("cable7 socket requires a physical cable")
       return
     end
-    if not (s:IsSocketAvailable() and o:IsSocketAvailable()) then return end
-    letGo(true)
+    if done ~= false or not fallback then return done end
+    if not Cable.pair(s, o) or not s:IsSocketAvailable() or not o:IsSocketAvailable()
+        or s:IsSocketConnectedOrHasCable() or o:IsSocketConnectedOrHasCable()
+        or cableOf(s) or cableOf(o) then return end
     log("cable connected (fallback): " .. tostring(sockKey[s:GetAddress()]))
     s:EstablishConnection(o, 1)
-    if not cableAt(s) and not cableAt(o) then try(drawCable, s, o) end
+    if Cable.linked(s, o) then
+      if not cableOf(s) and not cableOf(o) then try(drawCable, s, o) end
+      return true
+    end
   end)
 end
-function api.unlink(s, hold)
+function api.unlink(s)
   try(function()
-    if not ok(s) then return end
-    local uc = cableOf(s)
-    if uc then thaw(uc:GetAddress()) end
-    log("cable disconnected: " .. tostring(sockKey[s:GetAddress()]))
+    if not Cable.socket(s) then return end
+    local peer = s:GetConnectedSocket()
+    if not Cable.linked(s, peer) then return end
+    local c = cableOf(s) or cableOf(peer)
+    local sa, oa = s:GetAddress(), peer:GetAddress()
+    if c then
+      if Cable.localHand(c) or inHand and inHand.ca == c:GetAddress() then return end
+      thaw(c:GetAddress())
+      if not Cable.sample(c, s) or not Cable.sample(c, peer) or not Cable.linked(s, peer)
+          or claimedByOther(c, s, peer) then return end
+    elseif not cables[sa] and not cables[oa] then return end
+    known[sa], known[oa] = nil, nil
+    log("cable disconnected: " .. tostring(sockKey[sa]))
     s:BreakConnection(nil)
   end)
+end
+
+function api.forgetSocket(key)
+  if inHand and inHand.key == key then Cable.stop(inHand, "socket ended") end
+  Cable.items[key] = nil
+  for a, e in pairs(known) do if e.key == key then known[a] = nil end end
+  for a, e in pairs(still) do if e.key == key then still[a] = nil end end
+end
+function Cable.retire(addr, reason)
+  if core and core.berth then core.berth:retire(addr) end
+  if core and core.mooringRecovery then core.mooringRecovery:retire(core, addr, reason) end
+  if core and core.moor and core.moor.id == addr then core.moor = nil end
+  if inHand and (inHand.ca == addr or inHand.aa == addr) then
+    if inHand.ca == addr then inHand.snap = nil end
+    Cable.stop(inHand, "actor ended")
+  end
+  for k, e in pairs(known) do if e.ca == addr then known[k] = nil end end
+  still[addr], Cable.blocked[addr] = nil, nil
+end
+function api.resetCables()
+  if inHand then try(letGo, true) end
+  for addr in pairs(still) do try(thaw, addr) end
+  inHand, known, still, Cable.items = nil, {}, {}, {}
+  nextGrow, lastShape, nextStill, nextSweep = 0, 0, 0, 0
 end
 
 function api.lever(a)
@@ -2017,10 +2890,18 @@ end
 
 local skySync = require("weather_sync").new(log)
 W.field5=require("weather_field").new(log)
-W.water5=require("wave_clock").new(log)
-function W.weatherReset()
-  try(W.field5.reset,W.field5)
-  try(W.water5.reset,W.water5)
+W.water5=require("wave_clock").new(log,require("ship_readback").new(log,W.boatPose))
+function W.weatherExpiry(now)
+  if W.field5.interrupted and not try(W.field5.keepsLink,W.field5,now,world,pawn,Net) then
+    try(W.field5.reset,W.field5)
+  end
+end
+function W.weatherReset(link)
+  if not (link and try(W.field5.linkChange,W.field5,os.clock(),world,pawn,Net,skySync)) then
+    try(W.field5.reset,W.field5)
+  end
+  if link then try(W.water5.reset,W.water5,Net,world,pawn,os.clock())
+  else try(W.water5.reset,W.water5) end
   skySync:reset()
 end
 
@@ -2063,17 +2944,24 @@ local function velOf(a)
   return { X = v.X, Y = v.Y, Z = v.Z }
 end
 local boatVel = {}
-local function speedOf(a)
-  local v = velOf(a)
-  if not v then return 0 end
+local function speedOf(a, pass)
+  local root = a:K2_GetRootComponent()
+  if not ok(root) then return 0 end
+  local primitive = pass.primitive or StaticFindObject("/Script/Engine.PrimitiveComponent")
+  if not primitive or not root:IsA(primitive) then return 0 end
+  -- Only a successful class match can populate this pass-local lookup.
+  pass.primitive = primitive
+  if not root:IsSimulatingPhysics(none()) then return 0 end
+  local v = root:GetPhysicsLinearVelocity(none())
+  local x, y, z = v.X, v.Y, v.Z
   local l = a:K2_GetActorLocation()
   for _, b in ipairs(boatVel) do
     if (l.X - b.X) ^ 2 + (l.Y - b.Y) ^ 2 + (l.Z - b.Z) ^ 2 < 3000 * 3000 then
-      v = { X = v.X - b.v.X, Y = v.Y - b.v.Y, Z = v.Z - b.v.Z }
+      x, y, z = x - b.v.X, y - b.v.Y, z - b.v.Z
       break
     end
   end
-  return math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
+  return math.sqrt(x * x + y * y + z * z)
 end
 -- Read only a verified box on the active barge. Keep the local component
 -- only between this sample and the immediate same-thread velocity update.
@@ -2154,27 +3042,28 @@ local function knocks(now)
   end
   local p = pawn:K2_GetActorLocation()
   local rt = core.remoteT or {}
-  for _, e in ipairs(nearList) do
+  local pass = {}
+  local function inspect(e)
     local key, a = e[1], e[2]
-    try(function()
-      -- The one-second proximity cache may outlive a streamed actor.
-      if not rawequal(core.items[key],a) and not rawequal(core.movers[key],a) then return end
-      if not ok(a) or dying(a) or core.trail[key] or (rt[key] and now - rt[key] < 2) then return end
-      if ok(a:GetAttachParentActor()) or onBoard(a) then return end
-      local sp = speedOf(a)
-      if sp < 25 or sp<68 and W.deckBoxes6:steering(key,now) then return end
-      local l = a:K2_GetActorLocation()
-      local mine = sp >= 40 and (l.X - p.X) ^ 2 + (l.Y - p.Y) ^ 2 + (l.Z - p.Z) ^ 2 < 600 * 600
+    -- The one-second proximity cache may outlive a streamed actor.
+    if not rawequal(core.items[key],a) and not rawequal(core.movers[key],a) then return end
+    if core.trail[key] or (rt[key] and now - rt[key] < 2) then return end
+    if not ok(a) or dying(a) then return end
+    if ok(a:GetAttachParentActor()) or onBoard(a) then return end
+    local sp = speedOf(a, pass)
+    if sp < 25 or sp<68 and W.deckBoxes6:steering(key,now) then return end
+    local l = a:K2_GetActorLocation()
+    local mine = sp >= 40 and (l.X - p.X) ^ 2 + (l.Y - p.Y) ^ 2 + (l.Z - p.Z) ^ 2 < 600 * 600
 
-      if mine or host then
-        core.trail[key] = now + 3
-        if knockLog < 30 then
-          knockLog = knockLog + 1
-          log(string.format("moving by itself, shared: %s (%.0f cm/s)", a:GetClass():GetFName():ToString(), sp))
-        end
+    if mine or host then
+      core.trail[key] = now + 3
+      if knockLog < 30 then
+        knockLog = knockLog + 1
+        log(string.format("moving by itself, shared: %s (%.0f cm/s)", a:GetClass():GetFName():ToString(), sp))
       end
-    end)
+    end
   end
+  for _, e in ipairs(nearList) do try(inspect, e) end
 end
 
 function W.extras(now)
@@ -2184,8 +3073,8 @@ function W.extras(now)
 
   local stamp=os.clock()
   try(skySync.tick,skySync,stamp,world,Net.role,core.connected and Net.connected,W.send,W.peer4.last,W.water5:lead(stamp))
-  try(W.water5.tick,W.water5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send)
-  try(W.field5.tick,W.field5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,skySync,W.peer4.last)
+  try(W.water5.tick,W.water5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,Net)
+  try(W.field5.tick,W.field5,os.clock(),world,pawn,Net.role,core.connected and Net.connected,W.send,skySync,W.peer4.last,Net)
 
   if now >= floatScan then
     floatScan = now + 10
@@ -2313,6 +3202,235 @@ function W.extraReceive(k, f)
   end
 end
 
+-- Exact, local readback for a single, plain item held over a recycler.
+-- Never infer an empty hand from an unknown owner or a stale pawn.
+function api.cargoRemoval(a,pid,item)
+  return try(function()
+    if not api.itemCurrent(a,pid) or not ok(pawn) or dying(pawn) or not pawn:IsAlive()
+        or not ok(pawn:GetWorld()) or pawn:GetWorld():GetAddress()~=world:GetAddress()
+        or not ok(subsystem) or not ok(subsystem:GetWorld()) or subsystem:GetWorld():GetAddress()~=world:GetAddress()
+        or not subsystem:IsPersistentActor(a) or core.l2n[pid] and not W.runtime.registered(subsystem,a,a:GetClass())
+        or a:GetClass():GetFName():ToString()~="BP_DynamicMeshActor_C"
+        or ok(a:GetAttachParentActor()) or onBoard(a) then return end
+    local root,inv=a:K2_GetRootComponent(),a.InternalInventory
+    if not ok(root) or not ok(root:GetOwner()) or root:GetOwner():GetAddress()~=a:GetAddress()
+        or ok(root:GetAttachParent()) or not ok(inv) or not ok(inv:GetOwner())
+        or inv:GetOwner():GetAddress()~=a:GetAddress() or inv:GetNumOccupiedSlots()~=1 then return end
+    local rows=xa.read({inv=inv,a=a})
+    if not rows then return end
+    local k,v=next(rows)
+    if not k or next(rows,k) or not v or v.path~=item or v.n~=1 or v.hex~="" then return end
+    local comp=pawn:GetGrabbedObject()
+    local state="free"
+    if ok(comp) then
+      local owner=comp:GetOwner()
+      if not ok(owner) or owner:GetAddress()~=a:GetAddress() then return end
+      state="same"
+    end
+    return state,table.concat({pawn:GetAddress(),root:GetAddress(),inv:GetAddress(),k,v.flags},"/")
+  end)
+end
+
+-- The game's static world root is an identity transform. A real throw
+-- can weld an item back onto that root before the first release packet.
+-- Never infer this parent from a world position or from a missing frame.
+function W.cargoPierParts(a,pid,item,observe)
+  if not api.cargoWorld() or not api.itemCurrent(a,pid) or core.held==pid
+      or not ok(pawn) or dying(pawn) or not pawn:IsAlive() or pawn:GetWorld():GetAddress()~=world:GetAddress()
+      or core.l2n[pid] or core.n2l[pid] or core.endQ[pid] or core.newQ[pid] or core.quietDestroy[pid]
+      or core.tomb[pid] or core.remoteQ[pid] or core.uncertainSpawn[pid] or not core.cargo:known(core,pid,pid)
+      or not core.cargo:raw(core,pid) or api.itemBasis(a,pid)~=core.cargo:raw(core,pid)
+      or a:GetClass():GetFName():ToString()~="BP_DynamicMeshActor_C" then return end
+  local comp=pawn:GetGrabbedObject()
+  if ok(comp) and (not ok(comp:GetOwner()) or comp:GetOwner():GetAddress()==a:GetAddress()) then return end
+  local root,inv=a:K2_GetRootComponent(),a.InternalInventory
+  if not ok(root) or root:GetFName():ToString()~="MeshComponent" or root.Mobility~=2
+      or not ok(root:GetOwner()) or root:GetOwner():GetAddress()~=a:GetAddress()
+      or not ok(inv) or not ok(inv:GetOwner()) or inv:GetOwner():GetAddress()~=a:GetAddress()
+      or inv:GetNumOccupiedSlots()~=1 then return end
+  local rows=xa.read({inv=inv,a=a})
+  if not rows then return end
+  local slot,v=next(rows)
+  if not slot or next(rows,slot) or v.path~=item or v.n~=1 or v.hex~="" then return end
+  local r={item=item,flags=v.flags,body=table.concat({a:GetAddress(),root:GetAddress(),inv:GetAddress(),slot},"/")}
+  local up,part=a:GetAttachParentActor(),root:GetAttachParent()
+  if not ok(up) and not ok(part) then r.loose=true;return r end
+  if observe and ok(up) and ok(part) and up:GetClass():GetFName():ToString()=="BP_Boat_Barge_C" then
+    return W.readCargoSupport(a,pid,root,up,part,r)
+  end
+  if not ok(up) or not ok(part) or dying(up) or up:GetFName():ToString()~="WorldStaticActor"
+      or up:GetClass():GetFName():ToString()~="BP_StaticWorldActor_C"
+      or up:GetWorld():GetAddress()~=world:GetAddress() or part:GetWorld():GetAddress()~=world:GetAddress()
+      or part:GetFName():ToString()~="Box" or part:GetClass():GetFName():ToString()~="BoxComponent"
+      or not ok(part:GetOwner()) or part:GetOwner():GetAddress()~=up:GetAddress()
+      or up:K2_GetRootComponent():GetAddress()~=part:GetAddress() or not subsystem:IsActorDetachable(a)
+      or not a:GetActorEnableCollision() or root:GetCollisionEnabled()~=3 or root:IsSimulatingPhysics(none()) then return end
+  local children=root.AttachChildren
+  if not children or #children<1 or #children>8 then return end
+  local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
+  if not ok(k) then return end
+  local tf=part:K2_GetComponentToWorld()
+  local t,s,rot=tf.Translation,tf.Scale3D,k:TransformRotation(tf,Rot.make(0,0,0))
+  if not (t.X^2+t.Y^2+t.Z^2<.01^2 and (s.X-1)^2+(s.Y-1)^2+(s.Z-1)^2<.001^2
+      and math.max(math.abs(Rot.p(rot)),math.abs(Rot.w(rot)),math.abs(Rot.r(rot)))<.01) then return end
+  local q,y=a:K2_GetActorLocation(),a:K2_GetActorRotation()
+  r.x,r.y,r.z,r.p,r.w,r.r=q.X,q.Y,q.Z,Rot.p(y),Rot.w(y),Rot.r(y)
+  local l,b=root.RelativeLocation,root.RelativeRotation
+  if not core.cargo.pierMatch(r,{x=l.X,y=l.Y,z=l.Z,p=Rot.p(b),w=Rot.w(b),r=Rot.r(b)}) then return end
+  r.anchor=table.concat({up:GetAddress(),part:GetAddress()},"/")
+  -- Extra children sometimes remain briefly after a real release.
+  -- A pending result grants no mesh and cannot authorize any write.
+  if #children>1 then r.pending=true;return r end
+  local child=children[1]
+  if type(child)=="userdata" and (child:type()=="RemoteUnrealParam" or child:type()=="LocalUnrealParam") then child=child:get() end
+  if not ok(child) or child:GetFName():ToString()~="VoyageInventory"
+      or not ok(child:GetOwner()) or child:GetOwner():GetAddress()~=a:GetAddress() then return end
+  r.fixture=r.anchor.."/"..child:GetAddress()
+  return r,root
+end
+function api.cargoPier(a,pid,item)
+  return (try(W.cargoPierParts,a,pid,item))
+end
+-- Independent readback only. A mount outside the placement envelope
+-- cannot satisfy cargoPier, deck_finish, cargoAlign or a wake-up request.
+function W.readCargoSupport(a,pid,root,up,part,r)
+  if part:GetClass():GetFName():ToString()~="VoyageFastSceneComponent"
+      or part:GetWorld():GetAddress()~=world:GetAddress() or not subsystem:IsActorDetachable(a)
+      or not a:GetActorEnableCollision() or root:GetCollisionEnabled()~=3 or not root:IsSimulatingPhysics(none()) then return end
+  local children=root.AttachChildren
+  if not children or #children~=1 then return end
+  local child=children[1]
+  if type(child)=="userdata" and (child:type()=="RemoteUnrealParam" or child:type()=="LocalUnrealParam") then child=child:get() end
+  if not ok(child) or child:GetFName():ToString()~="VoyageInventory"
+      or not ok(child:GetOwner()) or child:GetOwner():GetAddress()~=a:GetAddress() then return end
+  local q=W.cargoDeckParts(a,pid)
+  if not q or q.mode~="V" or q.boat~=up:GetAddress() or q.mesh~=part:GetAddress()
+      or q.root~=root:GetAddress() then return end
+  local tf=part:K2_GetComponentToWorld()
+  local s=tf.Scale3D
+  local p,v=root.RelativeLocation,root.RelativeRotation
+  if not ((s.X-1)^2+(s.Y-1)^2+(s.Z-1)^2<.001^2 and
+      core.cargo.pierMatch(q,{x=p.X,y=p.Y,z=p.Z,p=Rot.p(v),w=Rot.w(v),r=Rot.r(v)})) then return end
+  r.x,r.y,r.z,r.p,r.w,r.r=q.x,q.y,q.z,q.p,q.w,q.r
+  r.support,r.anchor="V",table.concat({q.boat,q.mesh,child:GetAddress()},"/")
+  return r
+end
+function api.cargoSupport(a,pid,item)
+  return (try(function()
+    if not ok(a) or dying(a) or not ok(a:GetAttachParentActor()) then return end
+    local q=W.cargoPierParts(a,pid,item,true)
+    if q and q.fixture then q.support,q.anchor="P",q.fixture end
+    if q and q.support then return q end
+  end))
+end
+function api.placePier(a,pid,check,h)
+  return try(function()
+    local before,goal=check.before,check.goal
+    local function same()
+      if not core or core.cargo.incoming[pid]~=h or h.pierCheck~=check or h.pierDone
+          or h.w~=api.cargoWorld() or h.a~=a or core.cargo.localUntil[pid] or core.cargo.turns[pid]
+          or core.cargo.yielding[pid] or not h.done or not h.pierSince or not check.placed then return end
+      local q,root=W.cargoPierParts(a,pid,before.item)
+      if q and root and q.fixture==before.fixture and q.body==before.body and q.flags==before.flags then
+        return q,root
+      end
+    end
+    local q,root=same()
+    if not q or not core.cargo.pierMatch(q,before) or math.abs(q.z-goal.z)>95
+        or (q.x-goal.x)^2+(q.y-goal.y)^2+(q.z-goal.z)^2>360^2 then return end
+    local function fit(mesh,p)
+      mesh:K2_SetRelativeLocationAndRotation({X=p.x,Y=p.y,Z=p.z},Rot.make(p.p,p.w,p.r),false,{},false)
+    end
+    -- Do not detach, teleport the parent, toggle simulation or overwrite
+    -- collision. Roll back a partial fit only while every handle matches.
+    local good=pcall(fit,root,goal)
+    local after,mesh=same()
+    if after and good and core.cargo.pierMatch(after,goal) then return true end
+    if after and not core.cargo.pierMatch(after,before) then fit(mesh,before) end
+  end)
+end
+
+-- Distinguish the original physical placement of a newly created replica
+-- from a grip, inventory change or a saved actor already on this deck.
+function W.cargoDeckParts(a,pid)
+  if not api.cargoWorld() or not api.itemCurrent(a,pid) or api.itemHeld(a)
+      or core.held==pid or core.endQ[pid] or core.newQ[pid] or core.quietDestroy[pid] or onBoard(a)
+      or a:GetClass():GetFName():ToString()~="BP_DynamicMeshActor_C" or not kindOf(a).item
+      or not ok(subsystem) or not ok(subsystem:GetWorld())
+      or subsystem:GetWorld():GetAddress()~=world:GetAddress()
+      or not W.runtime.registered(subsystem,a,a:GetClass()) then return end
+  local n=core:net(pid)
+  if not core.cargo:known(core,pid,n) or core.tomb[n] or core.remoteQ[n]
+      or core.uncertainSpawn[n] or core.cargo.blocked[pid] then return end
+  local b=boatPose("BP_Boat_Barge_C")
+  local boat=b and b.a
+  if not ok(boat) or dying(boat) or boat:GetWorld():GetAddress()~=world:GetAddress()
+      or boat:GetClass():GetFName():ToString()~="BP_Boat_Barge_C" then return end
+  local mesh,root=boat:K2_GetRootComponent(),a:K2_GetRootComponent()
+  if not ok(mesh) or mesh:GetFName():ToString()~="VehicleMesh" or not ok(mesh:GetOwner())
+      or mesh:GetOwner():GetAddress()~=boat:GetAddress() or not ok(root)
+      or not ok(root:GetOwner()) or root:GetOwner():GetAddress()~=a:GetAddress() then return end
+  local up,part=a:GetAttachParentActor(),root:GetAttachParent()
+  local mode
+  if ok(up) and ok(part) and up:GetAddress()==boat:GetAddress() and part:GetAddress()==mesh:GetAddress() then
+    mode="V"
+  elseif not ok(up) and not ok(part) then mode="L"
+  else return {mode="other"} end
+  local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
+  if not ok(k) then return end
+  local tf=mesh:K2_GetComponentToWorld()
+  local q=k:InverseTransformLocation(tf,a:K2_GetActorLocation())
+  local rot=k:InverseTransformRotation(tf,a:K2_GetActorRotation())
+  local r={mode=mode,boat=boat:GetAddress(),mesh=mesh:GetAddress(),root=root:GetAddress(),
+    x=q.X,y=q.Y,z=q.Z,p=Rot.p(rot),w=Rot.w(rot),r=Rot.r(rot)}
+  if mode=="V" then
+    local v,weld=root.RelativeLocation,root.RelativeRotation
+    if (q.X-v.X)^2+(q.Y-v.Y)^2+(q.Z-v.Z)^2>1
+        or not Rot.same(r,{p=Rot.p(weld),w=Rot.w(weld),r=Rot.r(weld)}) then return end
+  end
+  return r,{b=b,boat=boat,mesh=mesh,root=root}
+end
+function api.cargoDeck(a,pid)
+  return (try(W.cargoDeckParts,a,pid))
+end
+function api.cargoAlign(a,pid,goal,observed)
+  return try(function()
+    local r,v=W.cargoDeckParts(a,pid)
+    if not r or not v or r.mode~="L" or observed.boat~=r.boat or observed.mesh~=r.mesh
+        or observed.root~=r.root or core.cargo.localUntil[pid]
+        or core.cargo.touched[pid] and not core.cargo.deck:releasing(core,core:net(pid))
+        or not core.cargo.deck:busy(core:net(pid)) or not a:GetActorEnableCollision() then return "refused" end
+    if held[a:GetAddress()] then return end
+    local root=v.root
+    if not root:IsSimulatingPhysics(none()) or root:GetCollisionEnabled()==0 then return end
+    local children=root.AttachChildren
+    if not children or #children>24 then return "refused" end
+    for i=1,#children do
+      local q=children[i]
+      if type(q)=="userdata" and (q:type()=="RemoteUnrealParam" or q:type()=="LocalUnrealParam") then q=q:get() end
+      if not ok(q) or not ok(q:GetOwner()) or q:GetOwner():GetAddress()~=a:GetAddress() then return "refused" end
+    end
+    local deck=require("deck_finish")
+    local point=deck.point({f="BP_Boat_Barge_C",binding="V",weld=goal,
+      deck={goal.x,goal.y,goal.z,goal.w},stable=true},v.b)
+    if not point then return end
+    local l=a:K2_GetActorLocation()
+    local dx,dy,dz=point.x-l.X,point.y-l.Y,point.z-l.Z
+    local d=math.sqrt(dx*dx+dy*dy+dz*dz)
+    if d>360 or math.abs(dz)>110 or api.itemHeld(a) then return "refused" end
+    if d<7 then
+      local done=deck.finish(a,root,subsystem,v.boat,v.mesh,point)
+      return done and "attached" or "refused"
+    end
+    -- Keep collision on during the approach, in the vessel's velocity
+    -- frame. Only deck_finish may do the final sub-seven-centimetre fit.
+    local vel=v.mesh:GetPhysicsLinearVelocity(none())
+    local k=math.min(8,240/d)
+    root:SetPhysicsLinearVelocity({X=vel.X+dx*k,Y=vel.Y+dy*k,Z=vel.Z+dz*k},false,none())
+    root:SetPhysicsAngularVelocityInDegrees({X=0,Y=0,Z=0},false,none())
+    return "moving"
+  end)
+end
 function api.privateLoot(a)
   return mobs and mobs:isPrivateLoot(ma.pos(a)) or false
 end
@@ -2360,7 +3478,8 @@ function api.spawn(r)
     local good,pid=pcall(function()
       if not W.runtime.registered(subsystem,a,cls) or not kindOf(a).item then return end
       local pid=pidOf(a,true)
-      if not pid or core.items[pid] or core.l2n[pid] then return end
+      if not pid or core.items[pid] or core.l2n[pid] or core.endQ[pid] or core.cargo.blocked[pid]
+          or core.cargo.identity[pid] or core.tomb[pid] or core.quietDestroy[pid] then return end
       local inv=a.InternalInventory
       if not ok(inv) or inv:GetNumOccupiedSlots()~=0 then return end
       for _,it in ipairs(list) do
@@ -2377,7 +3496,9 @@ function api.spawn(r)
       return pid
     end)
     if good and pid then
-      byAddr[addr]={keys={},pid=pid}
+      local _,pc=pidOf(a,true)
+      core.cargo:stamp(core,pid,W.cargoStable(pc))
+      byAddr[addr]={keys={},pid=pid,cargoPC=ok(pc) and pc:GetAddress() or nil,cargoStable=W.cargoStable(pc)}
       return pid,a
     end
     log("cargo5 new item rejected "..(good and "verification" or tostring(pid):sub(1,145)))
@@ -2402,7 +3523,7 @@ function api.move(a, r)
     local now,reg=os.clock(),byAddr[addr]
     -- TCP can deliver the hand and the release in a single frame.
     -- Keep a short-lived, item-specific proof without replaying old poses.
-    if r.held and r.binding=="L" and reg and reg.pid then
+    if (r.held and r.binding=="L" or r.deferred and r.handRelease and r.binding) and reg and reg.pid then
       h.lift,h.liftAt=reg.pid,now
     elseif not r.handRelease or not r.binding then
       h.lift,h.liftAt=nil,nil
@@ -2457,7 +3578,8 @@ local function moveHeld(now)
     local reg = byAddr[addr]
     if not ok(h.a) or dying(h.a) then
       held[addr] = nil
-    elseif now - h.t > 0.5 or (core.held and reg and (reg.pid == core.held or reg.mover == core.held)) then
+    elseif now - h.t > 0.5 or (core.held and reg and (reg.pid == core.held or reg.mover == core.held))
+        or reg and reg.pid and core.api and core.api.itemHeld and core.api.itemHeld(h.a) then
       held[addr] = nil
       harden(h)
     else
@@ -2607,26 +3729,71 @@ function W.buildInit()
     end,log,function()return W.fab4.actors end)
 end
 
--- Only retry registration for an existing item that was independently
--- recorded by the initial persistent ID scan. Never invent a new network ID
--- or guess that two adjacent pieces of the same material are the same one.
+-- A native object can be grabbed before its BeginPlay reaches our batch,
+-- after a streamed reload, or after an initially empty component gained
+-- its ID. Rebuild only a local registration here. A previously unseen raw
+-- ID still needs the other game's independent m7 check before it can move.
 local function retryGrab(a, addr)
   local k = kindOf(a)
-  if not k.item then return end
+  if not k.item then return nil,"not cargo" end
   local pid = pidOf(a, true)
-  if not pid or not core.seen[pid] or not core:trusted(pid) or core.newQ[pid]
-    or core.endQ[pid] or core.tomb[core:net(pid)] or core.remoteQ[core:net(pid)] then return end
+  if not pid then return nil,"unregistered, native ID missing" end
+  if core.cargo.blocked[pid] then return nil,core.cargo.blocked[pid] end
+  local id=core:net(pid)
+  if core.endQ[pid] or core.tomb[id] or core.quietDestroy[pid] then return nil,"ending or tombstoned" end
+  if core.remoteQ[id] or core.uncertainSpawn[id] then return nil,"replica pending" end
   local prev = core.items[pid]
-  if ok(prev) and prev:GetAddress() ~= addr then return end
-  register(a, false)
-  return byAddr[addr]
-end
-local function skipped(a, reason)
-  local now = os.clock()
-  if core.connected and now >= (core.grabLogAt or 0) then
-    core.grabLogAt = now + 3
-    log("cargo: grab " .. reason .. " " .. a:GetClass():GetFName():ToString())
+  if ok(prev) and prev:GetAddress() ~= addr then return nil,"conflicting ID" end
+  if core.newQ[pid] and not ok(prev) then return nil,"local spawn pending" end
+  local fresh=false
+  if not core.seen[pid] and not core.l2n[pid] then
+    if not api.itemBasis(a,pid) then return nil,"unregistered, persistence not verified" end
+    -- Keep the birth indication when the regular 150-actor batch is
+    -- backlogged. A hand by itself is never permission to send a new N.
+    for _,e in ipairs(queue) do
+      if ok(e[1]) and e[1]:GetAddress()==addr then
+        fresh=not a:HasAnyFlags(RF_WAS_LOADED)
+        break
+      end
+    end
   end
+  register(a,fresh)
+  if byAddr[addr] and byAddr[addr].pid==pid then return byAddr[addr] end
+  return nil,"registration refused"
+end
+function api.lookupItem(pid)
+  return try(function()
+    local now=os.clock()
+    if not api.cargoWorld() or core.items[pid] or core.localBirth[pid] or core.cargo.blocked[pid]
+        or core.newQ[pid] or core.endQ[pid] or core.tomb[pid] or core.l2n[pid] or core.n2l[pid]
+        or now<(core.cargo.lookupAt or 0) then return end
+    core.cargo.lookupAt=now+.65
+    local found,n=nil,0
+    for _,a in pairs(FindAllOf("VoyageDynamicMeshActor") or {}) do
+      n=n+1
+      if n>512 then return end
+      if ok(a) and not dying(a) and ok(a:GetWorld()) and a:GetWorld():GetAddress()==world:GetAddress()
+          and pidOf(a,true)==pid then
+        if found and found:GetAddress()~=a:GetAddress() then return end
+        found=a
+      end
+    end
+    if found and not byAddr[found:GetAddress()] and api.itemBasis(found,pid) then
+      -- A remote hint can discover an existing actor. It must never cause
+      -- a queued birth, a native spawn or a destroy through registration.
+      for _,e in ipairs(queue) do
+        if ok(e[1]) and e[1]:GetAddress()==found:GetAddress() then return end
+      end
+      register(found,false)
+    end
+  end)
+end
+local function skipped(a,reason,pid)
+  local kind=a:GetClass():GetFName():ToString()
+  -- The native hand also reports the free end of a mooring cable.
+  -- It has its own registration and must not consume the item log budget.
+  if not pid and kind~="BP_DynamicMeshActor_C" and kind~="BP_PartsBox_C" then return end
+  core.cargo:notice(core,"grab "..reason,pid,kind)
 end
 function api.grabbed()
   return try(function()
@@ -2636,16 +3803,31 @@ function api.grabbed()
     if not ok(a) or dying(a) then return end
     local addr = a:GetAddress()
     local reg = byAddr[addr]
-    if not reg and core.connected and os.clock() >= (core.grabRetryAt or 0) then
-      core.grabRetryAt = os.clock() + 0.3
-      reg = retryGrab(a, addr)
+    if not reg and core.connected then
+      local g,now=core.cargo,os.clock()
+      if g.retryAddr~=addr or now>=(g.retryAt or 0) then
+        g.retryAddr,g.retryAt=addr,now+.12
+        reg,g.retryWhy=retryGrab(a,addr)
+        if reg then core.cargo:notice(core,"registered in hand",reg.pid,a:GetClass():GetFName():ToString()) end
+        if not reg and g.retryWhy=="unregistered, native ID missing" then try(W.observeCargo,now) end
+      end
+      if not reg then
+        skipped(a,g.retryWhy or "unregistered",kindOf(a).item and pidOf(a,true) or nil)
+        return
+      end
     end
     local pid = reg and (reg.pid or reg.mover)
     if not pid then skipped(a, "unregistered"); return end
     local tracked = reg.pid and core.items[pid] or core.movers[pid]
-    if not ok(tracked) or tracked:GetAddress() ~= addr then skipped(a, "conflicting ID"); return end
+    if not ok(tracked) or tracked:GetAddress() ~= addr then skipped(a, "conflicting ID",pid); return end
     if reg.pid then
-      if not core.newQ[pid] and not core.l2n[pid] and not core:trusted(pid) then skipped(a, "unmapped ID") end
+      if core.cargo.blocked[pid] then skipped(a,core.cargo.blocked[pid],pid);return end
+      if ok(world) and not api.itemCurrent(a,pid) then skipped(a,"native identity changed",pid);return end
+      if core.tomb[core:net(pid)] or core.endQ[pid] then skipped(a,"ending or tombstoned",pid);return end
+      if core.localBirth[pid] and not core.newQ[pid] and not core.l2n[pid] and not core.cargo.deferred[pid] then
+        skipped(a,"unmapped ID, birth not published",pid)
+        return
+      end
       return pid, a
     end
     if c:IsA(StaticFindObject("/Script/Engine.PrimitiveComponent")) then
@@ -2660,15 +3842,115 @@ function api.grabbed()
   end)
 end
 
+-- Record just the native identity of a real loose grip during the initial
+-- scan delay. Do not retain an engine object or derive a path from a pose.
+function W.observeCargo(now)
+  if not ok(world) or not ok(pawn) or dying(pawn) then return end
+  local comp=pawn:GetGrabbedObject()
+  if not ok(comp) then return end
+  local a=comp:GetOwner()
+  if not ok(a) or dying(a) or not ok(a:GetWorld()) or a:GetWorld():GetAddress()~=world:GetAddress()
+      or ok(a:GetAttachParentActor()) then return end
+  local kind=a:GetClass():GetFName():ToString()
+  if kind~="BP_DynamicMeshActor_C" and kind~="BP_PartsBox_C" then return end
+  local id,pc=pidOf(a,true)
+  if not id then
+    -- The real owner and the persistent ID can already be available
+    -- on a new component whose runtime number is still zero. This is
+    -- a local observation only. Never put an address on the wire.
+    pc=a.VoyagePersistentActor
+    if not ok(pc) or not ok(pc:GetOwner()) or pc:GetOwner():GetAddress()~=a:GetAddress()
+        or pc.PersistentUniqueIdRuntime~=0 or not W.cargoStable(pc) then return end
+  end
+  if not ok(pc) then return end
+  local t=W.earlyCargo or {count=0,items={}}
+  W.earlyCargo=t
+  local addr=a:GetAddress()
+  local provisional="pending/"..addr
+  local slot=t.items[provisional] and provisional or id or provisional
+  if t.items[slot] then
+    local old=t.items[slot]
+    if old.addr==addr and old.pc==pc:GetAddress() and old.stable==W.cargoStable(pc)
+        and (not old.pid or old.pid==id) then old.last,old.pid=now,id end
+    return
+  end
+  if t.count>=16 then return end
+  local sig=require("cargo").signature(api.describe(a))
+  if not sig then return end
+  t.count=t.count+1
+  t.items[slot]={pid=id,addr=addr,pc=pc:GetAddress(),stable=W.cargoStable(pc),
+    world=world:GetAddress(),role=Net.role,w=Net.worldId,last=now,sig=sig,kind=kind}
+end
+function api.cargoPending(a,pid,sig,now)
+  local early=W.earlyCargo
+  if not early or not ok(a) or not ok(world) then return end
+  local addr=a:GetAddress()
+  local e=early.items[pid] or early.items["pending/"..addr]
+  if e and e.role=="H" and e.world==world:GetAddress() and (not e.w or e.w==api.cargoWorld())
+      and e.addr==addr and e.sig==sig and now>=e.last and now-e.last<=28 then
+    -- Allow the local 0.14 s resume pass and one peer retry. Waiting
+    -- for the initial snapshot must not consume the other player's TTL.
+    e.grace=e.grace or now+.32
+    return now<=e.grace
+  end
+end
+function W.resumeCargo(now)
+  local early=W.earlyCargo
+  if not early or now<(early.at or 0) then return end
+  early.at=now+.14
+  local w=api.cargoWorld()
+  for slot,e in pairs(early.items) do
+    local reg=byAddr[e.addr]
+    local pid=e.pid or reg and reg.pid
+    if e.role~=Net.role or e.world~=world:GetAddress() or e.w and w and e.w~=w or now-e.last>28
+        or pid and (core.endQ[pid] or core.tomb[core:net(pid)] or core.cargo.blocked[pid]) then
+      early.items[slot]=nil
+      core.cargo:notice(core,"early grip expired or world changed",pid,e.kind)
+    elseif pid and w and not core.wantSnapshot then
+      if not core.items[pid] then api.lookupItem(pid) end
+      local a=core.items[pid]
+      if ok(a) and not core.newQ[pid] then
+        early.items[slot]=nil
+        local id,pc=pidOf(a,true)
+        if a:GetAddress()==e.addr and id==pid and ok(pc) and pc:GetAddress()==e.pc
+            and W.cargoStable(pc)==e.stable and api.itemCurrent(a,pid)
+            and (e.pid or e.stable~=id and reg and reg.cargoPC==e.pc and reg.cargoStable==e.stable)
+            and require("cargo").signature(api.describe(a))==e.sig then
+          local comp=pawn:GetGrabbedObject()
+          local owner=ok(comp) and comp:GetOwner() or nil
+          if not (ok(owner) and owner:GetAddress()==e.addr) and not core.cargo.turns[pid]
+              and not core.cargo.incoming[pid] and not (core.remoteT and core.remoteT[pid]) then
+            if core.cargo:grab(core,pid,now,true) then
+              core.cargo:unheld(core,pid)
+              core.cargo:notice(core,"early release queued",pid,e.kind)
+            end
+          end
+        else core.cargo:notice(core,"early actor changed",pid,e.kind) end
+      end
+    end
+  end
+  if not next(early.items) then W.earlyCargo=nil end
+end
 
-function W.reset() modKey = {}; known, still, unknownSock, capacity = {}, {}, {}, {}; inHand, cableClass, shapeLog = nil, nil, 0 end
+
+function W.reset()
+  modKey, capacity, unknownSock = {}, {}, {}
+  -- Map unload is not a normal drop. Do not call any of the old actors.
+  known, still, Cable.blocked, Cable.items = {}, {}, {}, {}
+  inHand, cableClass, shapeLog, stillLog = nil, nil, 0, 0
+  nextGrow, lastShape, nextStill, nextSweep = 0, 0, 0, 0
+end
 local function reset()
+  W.earlyCargo=nil
   for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
   try(W.fab4.reset, W.fab4)
   try(W.peer4.reset, W.peer4)
+  try(W.phone7.reset,W.phone7)
   try(W.shark6.reset,W.shark6)
   W.sharkHP:reset()
   W.printer6,W.inputs6=nil,nil
+  if W.recycler7 then try(W.recycler7.reset,W.recycler7) end
+  W.recycler7=nil
   try(W.helm6.release,W.helm6)
   try(W.watch5.reset,W.watch5)
   if core then log("world session closed") end
@@ -2676,6 +3958,7 @@ local function reset()
   sockKey, held, cables, allCables, moduleClass, sockClass = {}, {}, {}, {}, nil, nil
   W.reset()
   enemies,W.quests,W.chests,W.profile6,W.origin6 = nil,nil,nil,nil,nil
+  W.xp7=nil
   mobs, boxes, boats, power, handler, swarmLog = nil, nil, nil, nil, nil, false
   deckKey, baseCache, driving, helms = nil, {}, nil, {}
   lamps, lampLog = 0, 0
@@ -2735,6 +4018,14 @@ local function nativeDeath(ctx,_,param)
   end)
 end
 local function support()
+  if hooks.xp7==nil then
+    hooks.xp7,hooks.cap7=require("experience").hook(function()
+      if core and core.connected and Net.connected and W.profile6 and not W.profile6.ticket then
+        return W.xp7,W.controller,byAddr,core
+      end
+    end)
+    log("xp7 source hooks="..tostring(hooks.xp7).."/"..tostring(hooks.cap7))
+  end
   if hooks.questStep==nil then
     hooks.questStep=require("quests").hook(function()
       if core and core.connected and Net.connected then return W.quests,W.controller end
@@ -2766,7 +4057,8 @@ local function support()
           end
         end)
         if not enemies then W.origin6.v:spawnEvent(slot)
-        elseif slot or enemies:trackingInitial(os.clock()) then enemies:spawnEvent(slot) end
+        elseif slot or enemies:trackingInitial(os.clock()) then enemies:spawnEvent(slot)
+        elseif enemies.host then enemies:uncertainSpawn() end
       end)
     hooks.spawn=success and type(post)=="number" and post>0
     log("enemy4 spawn hook="..tostring(hooks.spawn))
@@ -2789,8 +4081,8 @@ function W.start()
       if not core or not core.build or not core.connected then return end
       try(function()
         local maker=ctx:get()
-        if not ok(maker) or maker:GetClass():GetFName():ToString()~="BP_Location_Fabricator_C" then return end
-        core.build.b.result(param:get())
+        if not Net.connected then return end
+        core.build.b.result(param:get(),maker)
       end)
     end)
     log("build4 result hook="..tostring(ready and h~=nil and h~=-1))
@@ -2802,14 +4094,17 @@ function W.start()
   RegisterEndPlayPreHook(function(ctx, reason)
     if not core then return end
     local addr = ctx:get():GetAddress()
+    if core.build then core.build.b.born[addr]=nil end
     local reg = byAddr[addr]
+    local why = reason:get()
+    if allCables[addr] or inHand and (inHand.ca == addr or inHand.aa == addr)
+        or reg and reg.cable then Cable.retire(addr, why) end
     if not reg then
-      if reason:get() == 0 then try(W.broken, ctx:get()) end
+      if why == 0 then try(W.broken, ctx:get()) end
       return
     end
     byAddr[addr] = nil
     if reg.loose then mobs:looseEnd(ctx:get(), addr) end
-    local why = reason:get()
     if why == 0 and (reg.pid or reg.mover or reg.egg) then
       local far = true
       try(function()
@@ -2823,6 +4118,7 @@ function W.start()
     if reg.egg then mobs:eggRemove(reg.egg, why) end
     if reg.npc then mobs:npcRemove(reg.npc) end
     if reg.box then W.chests:remove(reg.box);boxes:remove(reg.box) end
+    if reg.machine and W.recycler7 then W.recycler7:forget(reg) end
     for _, mk in ipairs(reg.machine or {}) do boxes:remove(mk) end
     if reg.boat then
       boats:remove(reg.boat)
@@ -2838,12 +4134,20 @@ function W.start()
     end
     modKey[addr] = nil
     for _, s in ipairs(reg.socks or {}) do
-      core:sockRemove(s[1])
-      sockKey[s[2]] = nil
+      local slot = core.socks[s[1]]
+      if slot and slot.registration == s then
+        core:sockRemove(s[1])
+        if sockKey[s[2]] == s[1] then sockKey[s[2]] = nil end
+      end
     end
     held[addr] = nil
     allCables[addr] = nil
-    if reg.pid then core:itemEnd(reg.pid, why, try(label, ctx:get())) end
+    if reg.pid then
+      local known=core.items[reg.pid]
+      if ok(known) and known:GetAddress()==addr then
+        core:itemEnd(reg.pid,why,try(label,ctx:get()))
+      end
+    end
   end)
   for _, fn in ipairs({ "OnFabricationStarted", "OnFabricationFinished", "OnFabricationCancelled", "OnFabricationPaused", "OnFabricationResumed" }) do
     local good, err = pcall(RegisterHook, "/Script/Voyage.VoyageFabricator:" .. fn, function(ctx) try(W.fabEvent, ctx:get(), fn) end)
@@ -2884,6 +4188,7 @@ function W.start()
     else pcall(RegisterHook,path,observeComponent) end
   end
   RegisterLoadMapPreHook(function()
+    Net.leave()
     reset()
     pawn = nil
     if W.onReset then W.onReset() end
@@ -2894,6 +4199,19 @@ end
 local lastFrame, slowFrames = 0, 0
 function W.frame()
   lastFrame = os.clock()
+  if W.field5.interrupted then W.weatherExpiry(lastFrame) end
+  if not Net.live(lastFrame) then
+    -- Without a pawn the normal tick can be absent for many frames.
+    -- Disable event hooks now and still force syncStart's reset on return.
+    if core and core.connected then
+      core:setConnected(false)
+      core.worldGeneration=nil
+      try(Tag.drop)
+      try(Gear.show,nil,world)
+      if W.onPeerGone then try(W.onPeerGone) end
+    end
+    return
+  end
   if next(W.shark6.active) then
     try(W.shark6.frame,W.shark6,lastFrame,world,pawn,W.peer4,core and core.connected and Net.connected and Net.role=="C")
   end
@@ -2971,7 +4289,7 @@ function xa.chestId(h)
   end)
 end
 function W.observeChests(now)
-  if not Net.connected or Net.role~="C" or W.profile6.ticket or not ok(world) or not ok(pawn) then return end
+  if not Net.worldId or Net.role~="C" or W.profile6.ticket or not ok(world) or not ok(pawn) then return end
   W.chests=W.chests or require("chests").new(xa)
   if now<(W.chests.nextEarly or 0) then return end
   W.chests.nextEarly=now+1
@@ -2993,15 +4311,29 @@ end
 function W.tick(p, w, onPeer, vehicle)
   driving = vehicle
   local now = os.clock()
-  Net.update(now)
+  Net.update(now,w)
+  if Net.loading then return end
+  if Net.blocked then
+    if core or W.profile6 then
+      if core then core:setConnected(false) end
+      try(Tag.drop)
+      try(Gear.show,nil,world)
+      if W.onPeerGone then try(W.onPeerGone) end
+      reset()
+    end
+    return
+  end
   pawn = p
   since = since or now
   world = w
   if not W.profile6 then
     W.profile6=require("guest_profile").new({bag=xa.bag,replace=xa.replace,send=W.send,log=log})
   end
-  try(W.profile6.early,W.profile6,now,Net.role,Net.connected)
+  -- Restoration uses the locally verified import during warmup. Waiting
+  -- for the peer here would consume the short pre-interaction window.
+  try(W.profile6.early,W.profile6,now,Net.role,Net.worldId~=nil)
   if now - since < WARMUP then
+    try(W.observeCargo,now)
     if now-since>=2 then try(W.observeChests,now) end
     if not W.origin6 then
       W.origin6=require("swarm_origin").new(log)
@@ -3030,6 +4362,7 @@ function W.tick(p, w, onPeer, vehicle)
       assignment=function(t,p) return W.night5.assignment(W,t,p) end,
       contact=W.night5.verify,
       shared=function() return W.watch5.active end,
+      hostOnline=function() return core and core.connected and Net.connected and Net.role=="H" end,
       lifetime=function()
       return hooks.blueprint==true and hooks.spawn==true
     end,now=ma.now,send=ma.send,log=log,
@@ -3046,10 +4379,11 @@ function W.tick(p, w, onPeer, vehicle)
       if r and not r.boat then return r.box end
     end)
     W.quests=require("quests").new(log,W.send,function()return W.chests and W.chests.session end)
+    W.xp7=require("experience").new(log,W.send)
     boxes = Boxes.new(xa)
+    W.recycler7=require("recycler").new(core,xa.recyclerApi())
     boats = Boats.new(ba)
     power = Power.new(pa)
-    Net.discard()
   end
   core.tag = Net.role
   mobs.host = Net.role == "H"
@@ -3058,6 +4392,52 @@ function W.tick(p, w, onPeer, vehicle)
   power.host = boats.host
   if not scanned then scan() end
 
+  -- Verify the other load before processing any gameplay message.
+  Net.syncStart(core, now, function()
+    if W.recycler7 then try(W.recycler7.reset,W.recycler7) end
+    try(W.fab4.reset, W.fab4)
+    try(W.peer4.reset, W.peer4)
+    try(W.phone7.reset,W.phone7)
+    try(W.shark6.reset,W.shark6)
+    W.sharkHP:reset()
+    try(W.helm6.release,W.helm6)
+    try(boats.reset,boats)
+    try(power.reset,power)
+    try(W.watch5.reset,W.watch5)
+    W.weatherReset(true)
+    for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
+    held={}
+    core.build:reset()
+    enemies:reset(mobs.host)
+    W.chests:reset(mobs.host)
+    W.xp7:link(Net.role,W.chests.session)
+    W.deckBoxes6:reset()
+    W.profile6:link()
+    W.quests:reset()
+    try(Tag.drop)
+    try(Gear.show,nil,world)
+    if W.onPeerGone then try(W.onPeerGone) end
+  end)
+  if Net.blocked then reset(); return end
+  if not Net.connected then
+    -- Preserve passive observation and pending chest receipts for the
+    -- same pair. Do not run deferred remote physics or spawn queues.
+    if W.field5.interrupted then W.weatherExpiry(os.clock()) end
+    if W.water5.debt then try(W.water5.offline,W.water5,os.clock(),world,pawn,Net) end
+    core.mooringRecovery:offline(core, Net.worldId)
+    if enemies.history then
+      try(enemies.history.offline,enemies.history,enemies,os.clock(),world,pawn,handler)
+    end
+    for _,e in pairs(helms) do
+      if e.off then
+        try(function()
+          e.off=nil
+          if ok(e.a) and not dying(e.a) then e.a:SetActorEnableCollision(true) end
+        end)
+      end
+    end
+    return
+  end
   local batch, keep = queue, {}
   queue = {}
   for i, e in ipairs(batch) do
@@ -3074,34 +4454,17 @@ function W.tick(p, w, onPeer, vehicle)
   for _, e in ipairs(queue) do keep[#keep + 1] = e end
   queue = keep
 
-  -- A peer may already have sent Q while this world was loading.
-  Net.syncStart(core, now, function()
-    try(W.fab4.reset, W.fab4)
-    try(W.peer4.reset, W.peer4)
-    try(W.shark6.reset,W.shark6)
-    W.sharkHP:reset()
-    try(W.helm6.release,W.helm6)
-    try(boats.reset,boats)
-    try(W.watch5.reset,W.watch5)
-    W.weatherReset()
-    for _,h in pairs(held) do if ok(h.a) then try(harden,h) end end
-    held={}
-    core.build:reset()
-    enemies:reset(mobs.host)
-    W.chests:reset(mobs.host)
-    W.deckBoxes6:reset()
-    W.profile6:link()
-    W.quests:reset()
-    if W.onPeerGone then try(W.onPeerGone) end
-  end)
   if Net.connected then Net.receive(function(l)
     if #l>65536 then return end
     local t = l:sub(1, 2)
     local k = t:sub(1, 1)
     if l:sub(1,3)=="p6\t" then try(W.profile6.receive,W.profile6,l,Net.role,os.clock())
+    elseif l:sub(1,3)=="x7\t" then try(W.xp7.receive,W.xp7,l,os.clock())
     elseif l:sub(1,3)=="d6\t" then try(W.deckBoxes6.receive,W.deckBoxes6,l,os.clock())
     elseif l:sub(1,3)=="v6\t" then try(W.sharkHP.receive,W.sharkHP,l,os.clock())
     elseif l:sub(1,3)=="f6\t" then try(W.printer6.receive,W.printer6,l,now)
+    elseif l:sub(1,3)=="t7\t" then try(W.phone7.receive,W.phone7,l,os.clock())
+    elseif l:sub(1,3)=="i7\t" then try(W.recycler7.receive,W.recycler7,l,now)
     elseif t == "P\t" or t == "E\t" then
       if k == "P" then try(W.peer4.pose, W.peer4, now, l:sub(3)) end
       onPeer(k, l:sub(3))
@@ -3162,10 +4525,16 @@ function W.tick(p, w, onPeer, vehicle)
       try(core.receive, core, l)
     end
   end) end
+  -- A handler can close the transport while attempting a reply. Do not
+  -- run a deferred world update after that failure, even on this tick.
+  if not Net.connected then core:setConnected(false); return end
+  if core.connected then try(W.resumeCargo,now)
+  elseif now-since<28 then try(W.observeCargo,now) end
   try(core.build.tick,core.build,now)
   try(W.fab4.tick, W.fab4, now, world, pawn, core.connected, try(avatar))
   try(W.peer4.tick, W.peer4, now, world, pawn, try(avatar), Net.role == "H", core.connected)
   core:tick()
+  try(W.recycler7.tick,W.recycler7,now)
   try(W.printer6.tick,W.printer6,now,Net.connected and enemies.epoch or nil,world)
   if core.held and core.movers[core.held] then
     local hr = byAddr[core.movers[core.held]:GetAddress()]
@@ -3186,36 +4555,33 @@ function W.tick(p, w, onPeer, vehicle)
     -- Claims are timestamped inside receive() above. The frame start can
     -- predate the newest report, making valid same-frame deaths look future.
     try(enemies.tick, enemies, os.clock(), world, pawn, handler, mobs)
-  elseif enemies.history then
-    try(enemies.history.offline,enemies.history,enemies,os.clock(),world,pawn,handler)
   end
   try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C",W.peer4.last or W.peer4.timerBeat)
   try(W.extras, now)
-  if not core.connected and next(helms) then
-    for _, e in pairs(helms) do
-      if e.off then
-        try(function()
-          e.off = nil
-          if ok(e.a) and not dying(e.a) then e.a:SetActorEnableCollision(true) end
-        end)
-      end
-    end
-  end
   if core.connected then
     try(W.inputs6.tick,W.inputs6,now,world,pawn,W.fab4.actors)
     try(W.chests.tick,W.chests,now)
     if Net.connected then try(W.deckBoxes6.tick,W.deckBoxes6,os.clock()) end
     try(W.profile6.tick,W.profile6,os.clock(),Net.role,W.chests)
     try(W.quests.tick,W.quests,now,W.controller)
+    if Net.connected then
+      local transfer=not W.profile6.ticket and Net.bridgeOnline and not Net.blocked and Net.worldId or nil
+      if transfer then
+        try(W.phone7.tick,W.phone7,os.clock(),world,pawn,Net.role,W.chests.session,transfer,W.controller)
+      elseif W.phone7.me then
+        try(W.phone7.reset,W.phone7)
+      end
+    end
+    if Net.connected and not W.profile6.ticket then try(W.xp7.tick,W.xp7,os.clock(),W.controller,world,W.fab4.sentHands) end
     try(boxes.tick, boxes, now)
     try(boats.tick, boats, os.clock())
-    try(power.tick, power, now)
+    try(power.tick, power, os.clock())
   end
   if core.connected and ok(pawn) then
     try(Gear.scan, pawn, now, Net.send)
     try(Gear.montages, pawn, now, Net.send)
   end
-  try(Gear.show, avatar(), world, W.aim)
+  try(Gear.show, avatar(), world, W.aim, W.peer4.last, core.connected and Net.connected, core.transportId)
   if now - lastFrame <= 0.15 and lastFrame > 0 then slowFrames = 0
   else
     slowFrames = slowFrames + 1
@@ -3225,8 +4591,10 @@ function W.tick(p, w, onPeer, vehicle)
   end
   moveHeld(os.clock())
   sweepCables(now)
-  try(growHeld, now)
-  try(settle, now)
+  if core.connected and Net.connected then
+    try(growHeld, now)
+    try(settle, now)
+  end
   Net.flush()
 end
 

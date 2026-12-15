@@ -2,6 +2,7 @@
 -- revision history. The private inventory never goes onto the wire.
 local Boxes=require("boxes")
 local C={};C.__index=C
+local WATCH,MAX_SENDS=14,8
 local function equal(a,b) return a==b or a and b and a.path==b.path and a.hex==b.hex and a.flags==b.flags and a.n==b.n end
 local function like(a,b) return not a or not b or a.path==b.path and a.hex==b.hex and a.flags==b.flags end
 local function count(e)return e and e.n or 0 end
@@ -60,10 +61,22 @@ local function fail(self,k,b,reason)
   b.blocked=true;self.api.log("chest4 suspended "..k.." "..reason)
   return false
 end
-local function save(self,h,s)
-  if data(self,h)==s then return true end
+local function save(self,h,s,expected)
+  local before=data(self,h)
+  if not before or expected and before~=expected then return false end
+  if before==s then return true end
   local want=canon(s)
-  return want and self.api.write(h,want)==true and data(self,h)==s
+  if not want then return false end
+  -- xa.write rechecks this preimage before its first native mutation.
+  local prior=h.observed
+  if prior and prior~=before then return false end
+  h.observed=before
+  local ok,written=pcall(self.api.write,h,want)
+  h.observed=prior
+  return ok and written==true and data(self,h)==s
+end
+local function sameNative(t,h)
+  return h and rawequal(t.h,h) and rawequal(t.inv,h.inv) and rawequal(t.a,h.a)
 end
 -- A transport can reconnect while both game worlds stay alive. Give the
 -- loaded world an identity independent of the TCP session and the save slot.
@@ -77,12 +90,29 @@ local function validId(v)
   return type(v)=="string" and #v<=40 and v:match("^%d+%-%d+%-%d+$") and v
 end
 local function sessionOwner(v)
-  return type(v)=="string" and #v<=52 and validId(v:match("^([%d%-]+)%.%d+$"))
+  if type(v)~="string" or #v>52 then return end
+  local owner,link=v:match("^([%d%-]+)%.(%d+)$")
+  local n=unsigned(link)
+  if validId(owner) and n and tostring(n)==link then return owner,n end
+end
+-- There is one remote player for the entire world. A delayed Q must never
+-- reopen an older link, including on a chest the current peer has not seen.
+local function watch(self,session)
+  local owner,link=sessionOwner(session)
+  if not owner or self.retired[owner] then return end
+  if self.viewer==session then return owner end
+  if self.owner==owner and link<=self.lastLink then return end
+  if self.owner and self.owner~=owner then self.retired[self.owner]=true end
+  self.owner,self.lastLink,self.viewer=owner,link,session
+  for _,list in ipairs({self.boxes,self.parked})do
+    for _,b in pairs(list)do b.viewer,b.watch=nil,0 end
+  end
+  return owner
 end
 function C.new(api)
   local id=newId()
   return setmetatable({api=api,boxes={},parked={},host=false,serial=os.time()*1000,due=0,
-    instance=id,link=0,session=id..".0"},C)
+    instance=id,link=0,session=id..".0",retired={}},C)
 end
 -- A locally built, empty player box can be filled before the one-second
 -- inventory warmup (or while disconnected). Observe the empty preimage
@@ -126,16 +156,54 @@ function C:observeStart(k,h)
   local r=self.start
   if r.n<32 then r.items[k]={id=id,stock=state};r.n=r.n+1 end
 end
+-- The last clean image is local evidence, never a revision an edit can
+-- spend. A guest can return while disconnected or open a streamed-in
+-- chest before the first poll. Keep native identity and a *private* bag
+-- image so the first changed sample cannot pass for a clean starting point.
+-- Only player-built storage has a private, reversible bag transfer.
+-- Fishing containers and generated loot can change while nobody is present.
+local function playerStorage(k,h)
+  local kind=k:match(":(BP_[%w_]+_C)$")
+  if not kind then
+    local ok,n=pcall(function()return h.a:GetClass():GetFName():ToString()end)
+    if not ok then return false end
+    kind=n
+  end
+  return type(kind)=="string" and kind:match("^BP_Inventory_PlayerBox[%w_]*_C$")~=nil
+end
+local function rest(self,b,d)
+  local h=b.h
+  local bag,id
+  if self.api.bag then bag,id=self.api.bag(true) end
+  b.rest={h=h,a=h.a,inv=h.inv,id=self.api.chestId and self.api.chestId(h),
+          stock=d,bag=format(bag),bagId=id}
+end
+local function unchanged(self,b,r)
+  return sameNative(r,b.h) and (not self.api.chestId or r.id and r.id==self.api.chestId(b.h))
+end
 local beforeRemoval
 function C:add(k,h,proposal)
   local b=self.boxes[k] or self.parked[k] or {rev=0,history={},lastSeq=0,watch=0}
-  if self.boxes[k] and not rawequal(b.h,h) then beforeRemoval(self,k,b,self.api.now()) end
-  b.check=nil
+  if self.boxes[k] and not rawequal(b.h,h) then
+    beforeRemoval(self,k,b,self.api.now())
+    -- A new native inventory cannot inherit the previous preimages. Keep
+    -- the receipt ledger so an already committed operation stays idempotent.
+    if self.host then b.current,b.history=nil,{}
+    elseif not b.pending and not b.pair and not b.blocked and not b.unsent and not b.primeCheck and not b.creating then
+      -- A newly loaded clone may contain the pre-save stock. Its contents
+      -- are not a player edit against the previous component's revision.
+      b.base,b.initial,b.resume,b.bag,b.bagId,b.closeRead=nil,nil,nil,nil,nil,nil
+      b.bagH,b.bagInv,b.bagActor=nil,nil,nil
+    end
+  end
+  if b.closed and not sameNative(b.closed,h) then fail(self,k,b,"unsubmitted edit on replaced chest") end
+  b.closed,b.check=nil,nil
   if self.start and not proposal and not b.h then
     local r=self.start.items[k]
     if r then
       r.bag,r.bagId=self.start.bag,self.start.id
       b.early=r
+      self.start.items[k]=nil
     end
   end
   if b.pair then
@@ -151,6 +219,12 @@ function C:add(k,h,proposal)
   end
   b.h,b.at,b.query,b.supply=h,self.api.now()+1,0,nil
   self.parked[k],self.boxes[k]=nil,b
+  if not self.host and not proposal and self.api.chestId and not b.early and not b.creating
+     and playerStorage(k,h)
+     and not b.base and not b.initial and not b.pending and not b.pair and not b.blocked
+     and not b.unsent and not b.rest then
+    rest(self,b,data(self,h))
+  end
   if proposal and not self.host and k:match("^newC%-?%d+:BP_Inventory_PlayerBox[%w_]*_C$") then
     b.creating,proposal.waitEmpty,proposal.handle,proposal.inv,proposal.box=proposal,true,h,h.inv,b
     if b.base or b.initial or b.pending or b.pair or b.blocked or b.reloaded~=nil then
@@ -165,7 +239,7 @@ function C:remove(k)
   beforeRemoval(self,k,b,self.api.now())
   if self.host then
     self.parked[k]={rev=b.rev,lastSeq=b.lastSeq,lastResult=b.lastResult,watch=0,
-      history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners}
+      history={},blocked=b.blocked,viewer=b.viewer,receipts=b.receipts,owners=b.owners,cut=b.cut}
   elseif b.pending or b.pair or b.blocked or b.unsent or b.primeCheck or b.creating then
     if b.creating then b.creating.failed=true end
     b.h=nil;self.parked[k]=b
@@ -173,12 +247,14 @@ function C:remove(k)
   self.boxes[k]=nil
 end
 function C:reset(host)
-  self.relayReceipt,self.start=nil,nil
+  self.relayReceipt,self.start,self.viewer=nil,nil,nil
   self.link=self.link+1
   if self.host~=host then
     -- Switching roles is not a continuation of the old session.
     self.instance=newId()
+    self.owner,self.lastLink,self.retired,self.authority=nil,nil,{},nil
     self.parked={}
+    self.host=host
     local prev=self.boxes;self.boxes={}
     for k,b in pairs(prev)do self:add(k,b.h) end
   end
@@ -187,6 +263,12 @@ function C:reset(host)
   for _,list in ipairs({self.boxes,self.parked}) do
     for _,b in pairs(list)do
       b.viewer,b.watch,b.query=nil,0,0
+      if not host and b.rest and b.rest.stock then
+        -- The player could have returned, used this box and gone away
+        -- again while there were no polling ticks. Check once even far away.
+        b.rest.probe=true
+        b.at=self.api.now()
+      end
       if not host and (b.pending or b.base or b.initial) then
         -- Keep the *previous* base even when the item moved just before the
         -- 160 ms poll. The first snapshot must not overwrite an unseen edit.
@@ -197,7 +279,11 @@ function C:reset(host)
   end
 end
 local function send(self,k,b,n,outcome)
-  if b.current and b.viewer then
+  if not b.viewer or b.viewer~=self.viewer then return end
+  if outcome=="fault" then
+    -- No authoritative postimage exists. The placeholder is never applied.
+    self.api.send("c","S",k,b.rev,n,"fault","-",self.instance,b.viewer)
+  elseif b.current and not b.blocked then
     self.api.send("c","S",k,b.rev,n or 0,outcome or "sync",b.current,self.instance,b.viewer)
   end
 end
@@ -206,11 +292,53 @@ local function current(self,k,b,d)
   b.current=d;b.rev=b.rev+1;b.history[b.rev]=d;b.history[b.rev-12]=nil
   return true
 end
-local function query(self,k,b)
-  self.api.send("c","Q",k,self.session,b.pending and b.pending.seq or 0)
+local function query(self,k,b,pair)
+  local p=pair or b.pending
+  if not p and b.rest and b.rest.seq then
+    self.api.send("c","Q",k,self.session,b.rest.seq,"R")
+    return
+  end
+  if p and p.closed then
+    -- A delayed original could arrive between Q and E? / T?. Revoke
+    -- permission to commit this sequence with the first such query.
+    self.api.send("c","Q",k,self.session,p.seq,"?")
+  else
+    self.api.send("c","Q",k,self.session,b.pending and b.pending.seq or 0)
+  end
+end
+local function revoked(b,owner,seq)
+  return b.cut and b.cut.owner==owner and seq<=b.cut.seq
+end
+-- E? / T? request a final decision without permission to write. If a
+-- matching receipt exists, replay it. Otherwise remember a denial under
+-- exactly this sequence and payload so an overtaken E / T cannot commit.
+local function expire(self,p,op,now,stale)
+  if not p.closed and (stale or now>=p.expires or (p.sent or 0)>=MAX_SENDS) then
+    p.closed=true
+    self.api.log("chest7 receipt only "..op.." seq="..p.seq)
+  end
+end
+local function recheck(self,k,b,now)
+  local p=b.pending
+  local delay=1.3
+  if p then
+    expire(self,p,"E",now,not sameNative(p,b.h))
+    if not p.delay then self.api.log("chest7 checking receipt seq="..p.seq) end
+    delay=p.delay or delay
+    p.delay=math.min(8,delay*2)
+  end
+  b.resume,b.query=true,now+delay
+  query(self,k,b)
+end
+local function request(self,p,op,now,stale)
+  expire(self,p,op,now,stale)
+  if p.closed then return op.."?" end
+  p.sent=(p.sent or 0)+1
+  return op
 end
 local function transmit(self,k,b,p)
-  self.api.send("c","E",k,p.seq,p.revision,p.cur,b.authority,self.session)
+  local op=request(self,p,"E",self.api.now(),not sameNative(p,b.h))
+  self.api.send("c",op,k,p.seq,p.revision,p.cur,b.authority,self.session)
 end
 local function remember(b,owner,r)
   if not b.receipts then b.receipts,b.owners={},{} end
@@ -240,9 +368,22 @@ local function paired(self,t,now)
   if not a or not b or a.blocked or b.blocked or a.pair~=t or b.pair~=t then return end
   if t.wait or t.link==self.session and now<t.due then return end
   if not t.seq then self.serial=self.serial+1;t.seq=self.serial end
-  if t.link or a.resume or b.resume then query(self,t.src,a);query(self,t.dst,b)end
-  t.link,t.due=self.session,now+1.25
-  self.api.send("c","T",t.src,t.dst,t.seq,t.spec,t.host,self.session)
+  local stale=t.streamed or not rawequal(t.lh,a.h) or not rawequal(t.rh,b.h)
+    or not rawequal(t.li,a.h.inv) or not rawequal(t.ri,b.h.inv)
+    or not rawequal(t.la,a.h.a) or not rawequal(t.ra,b.h.a)
+  if t.link and not stale and not t.unsafe then
+    -- Either box may be the first polled. Never resend a debit based on
+    -- just the unchanged half. A transient read gap keeps the old deadline.
+    local ok,l,r=pcall(function()return data(self,a.h),data(self,b.h)end)
+    if not ok or not l or not r then t.unreadable=true;return end
+    if l~=(t.nextL or t.left) or r~=(t.nextR or t.right) then t.unsafe=true end
+  end
+  local op=request(self,t,"T",now,stale or t.unsafe)
+  if t.link or a.resume or b.resume or t.closed then
+    query(self,t.src,a,t);query(self,t.dst,b,t)
+  end
+  t.link,t.due=self.session,now+(t.closed and 8 or 1.25)
+  self.api.send("c",op,t.src,t.dst,t.seq,t.spec,t.host,self.session)
 end
 local function beginPair(self,k,b,d,cur,key,other,x,otherCur,now,wait)
   -- A missing observation reserves the two identities, never a slot or a
@@ -250,7 +391,7 @@ local function beginPair(self,k,b,d,cur,key,other,x,otherCur,now,wait)
   local missing=not x
   if missing then x={e=d.e,n=-d.n} end
   if d.n>0 then k,key,b,other,d,x,cur,otherCur=key,k,other,b,x,d,otherCur,cur end
-  local t={src=k,dst=key,host=b.authority,left=cur,right=otherCur,
+  local t={src=k,dst=key,host=b.authority,left=cur,right=otherCur,expires=now+WATCH,
     ls=d.slot,rs=x.slot,item=d.e,lh=b.h,rh=other.h,li=b.h.inv,ri=other.h.inv,la=b.h.a,ra=other.h.a,
     spec=not missing and table.concat({b.rev,other.rev,d.slot,x.slot,-d.n},",")}
   -- A pending withdrawal can temporarily prevent a T. Reserve both
@@ -327,6 +468,25 @@ local function pairStart(self,k,b,prev,cur,now,leaving)
   end
   if not watched(b) or b.resume and not leaving or b.pending or b.base~=prev or not b.authority then return end
   local d=single(prev,cur)
+  -- If the other half has no live revision yet, a single E would settle
+  -- only the watched half. A temporarily unreadable peer can be retried.
+  for name,o in pairs(self.boxes) do
+    local r=o~=b and o.rest
+    if r and (r.seq or r.probe or (self.api.distance(o.h) or 1e9)<1600) then
+      local seen=readPair(self,o)
+      if not seen or not r.stock then
+        b.unsent,b.deferred=cur,true
+        return true
+      elseif seen~=r.stock then
+        local x=single(r.stock,seen)
+        if not d or not x or d.n*x.n<0 and like(d.e,x.e) then
+          if not o.blocked then fail(self,name,o,"unverified transfer on reopen") end
+          fail(self,k,b,"peer transfer before reopen")
+          return true
+        end
+      end
+    end
+  end
   if not d then return end
   -- A guest may fill a newly built box from an existing one before the
   -- host has assigned a revision. Wait for the first authoritative state
@@ -372,15 +532,28 @@ local function pairStart(self,k,b,prev,cur,now,leaving)
   end
   return beginPair(self,k,b,d,cur,missing,peer,nil,nil,now,true)
 end
--- EndPlay may run before the next 160 ms poll. Only inspect acknowledged
--- local edits that already exist at removal. Never write or send here.
+-- EndPlay may run before the next 160 ms poll, even between Q and the
+-- first S. Keep only an observed delta. Never write or send in this hook.
 beforeRemoval=function(self,k,b,now)
-  if self.host or not b.base or not b.authority or b.pair or b.pending or b.blocked then return end
+  if b.rest and not b.blocked then
+    local d=readPair(self,b)
+    if b.rest.seq or d and d~=b.rest.stock then
+      return fail(self,k,b,"unverified edit at idle unload")
+    end
+    b.rest=nil
+  end
+  if self.host or not (b.base or b.initial) or b.pair or b.pending or b.blocked or b.creating then return end
   local last=readPair(self,b)
   if last then
-    if last~=b.base then pairStart(self,k,b,b.base,last,now,b) end
+    if last~=(b.base or b.initial) then
+      if b.base and b.authority then pairStart(self,k,b,b.base,last,now,b) end
+      if not b.pair then
+        b.unsent,b.closed=last,{h=b.h,inv=b.h.inv,a=b.h.a}
+      end
+    end
     return
   end
+  if not b.base or not b.authority then return end
   for name,o in pairs(self.boxes)do
     if o~=b and o.base and o.authority==b.authority and not o.pair and not o.pending and not o.blocked then
       local cur=readPair(self,o)
@@ -511,16 +684,15 @@ local function receivePair(self,f,now)
   if not a or not b or a==b or a.h==b.h or #k>400 or #l>400 or not seq or seq==0 then return false end
   if self.host then
     local owner=sessionOwner(f[8])
-    if f[2]~="T" or #f~=8 or not owner or f[7]~=self.instance then return false end
-    local live=a.viewer==f[8] and b.viewer==f[8]
+    if (f[2]~="T" and f[2]~="T?") or #f~=8 or not owner or f[7]~=self.instance
+        or f[8]~=self.viewer or a.viewer~=f[8] or b.viewer~=f[8] then return false end
     local function reply(r) self.api.send("c","R",k,l,seq,r.result,r.revs,self.instance,f[8]) end
     local ra,rb=a.receipts and a.receipts[owner],b.receipts and b.receipts[owner]
     if (ra and seq<=ra.seq) or (rb and seq<=rb.seq) then
-      if ra and ra==rb and ra.seq==seq and ra.src==k and ra.dst==l and ra.spec==f[6]
-        and (live or ra.result=="fault") then reply(ra) end
+      if ra and ra==rb and ra.seq==seq and ra.src==k and ra.dst==l and ra.spec==f[6] then reply(ra) end
       return false
     end
-    if not live or a.blocked or b.blocked or #f[6]>56 then return false end
+    if a.blocked or b.blocked or #f[6]>56 then return false end
     local i,j,s,d,n=f[6]:match("^(%d+),(%d+),(%d+),(%d+),(%d+)$")
     i,j,s,d,n=unsigned(i),unsigned(j),unsigned(s),unsigned(d),unsigned(n)
     if not i or not j or not s or not d or not n or i==0 or j==0 or s>100000 or d>100000 or n<1 or n>1000000 then return false end
@@ -528,7 +700,10 @@ local function receivePair(self,f,now)
     if not x or not y then return false end
     current(self,k,a,x);current(self,l,b,y)
     local result="deny"
-    if i==a.rev and j==b.rev and s<self.api.cap(a.h) and d<self.api.cap(b.h) then
+    if f[2]=="T" and now<a.watch and now<b.watch
+        and not revoked(a,owner,seq) and not revoked(b,owner,seq)
+        and i==a.rev and j==b.rev and s<self.api.cap(a.h) and d<self.api.cap(b.h) then
+      a.watch,b.watch=now+WATCH,now+WATCH
       local u,v=canon(x),canon(y)
       local e=u[s]
       if e and e.n>=n and like(e,v[d]) and count(v[d])+n<=1000000 then
@@ -763,7 +938,8 @@ local function sendEdit(self,k,b,prev,cur,now,proof,guard,linked)
   if b.primeCheck or (b.craftUntil and now<=b.craftUntil) then proof=nil end
   b.primeCheck,b.unsent,b.deferred=nil,nil,nil
   self.serial=self.serial+1
-  local p={seq=self.serial,revision=b.rev,prev=prev,cur=cur,proof=proof,at=now+1.2}
+  local p={seq=self.serial,revision=b.rev,prev=prev,cur=cur,proof=proof,at=now+1.2,
+    h=b.h,inv=b.h.inv,a=b.h.a,expires=now+WATCH,proofId=proof and b.bagId}
   local debit=b.printDebit
   b.printDebit=nil
   if debit and rawequal(debit.h,b.h) and debit.session==self.session and now>=debit.t
@@ -854,7 +1030,28 @@ local function settleForward(self,p,before,d,rev,status,now)
   end
   return true
 end
+-- A delayed S from the previous watch may have the same revision. Ask
+-- for a fresh, read-only echo before committing a previously unseen move.
+local function reopen(self,k,b,d,now)
+  local r=b.rest
+  if not r.seq and d==r.stock and unchanged(self,b,r) then b.rest=nil;return true end
+  if not r.seq then
+    self.serial=self.serial+1
+    r.seq,r.seen,r.expires=self.serial,d,now+WATCH
+    b.initial,b.unsent,b.query=r.stock or d,d,0
+    if r.stock then
+      local bag,id=readBag(self)
+      r.after=format(bag)
+      if not unchanged(self,b,r) or not id or id~=r.bagId or not transfer(r.stock,d,r.bag,r.after) then
+        return fail(self,k,b,"unverified transfer on reopen")
+      end
+    end
+  end
+  if now>=r.expires or d~=r.seen then return fail(self,k,b,"reopen changed or expired") end
+  if now>=b.query then query(self,k,b);b.query=now+1.3 end
+end
 local function client(self,k,b,d,now)
+  if b.rest and not reopen(self,k,b,d,now) then return end
   if b.hold then
     if b.hold.right~=d then b.hold.bad=true end
     return
@@ -879,13 +1076,19 @@ local function client(self,k,b,d,now)
     p.followup=(d~=p.cur and d or nil)
   end
   if b.resume then
-    if now>=b.query then query(self,k,b);b.query=now+1.3 end
+    if now>=b.query then recheck(self,k,b,now) end
     return
   end
   if p then
     if now>p.at then
-      p.at=now+2
-      transmit(self,k,b,p)
+      if (p.sent or 0)>=2 or p.closed then
+        -- A lost viewer or a restarted host will not answer E. Recheck
+        -- this exact sequence before issuing another mutating request.
+        recheck(self,k,b,now)
+      else
+        p.at=now+2
+        transmit(self,k,b,p)
+      end
     end
     return
   end
@@ -929,6 +1132,12 @@ function C:source(k,h,now,prime,paired)
     if p then p.recipe=true end
     local cold=not p and not b.base and not b.initial and not b.resume
     local before=(cold or paired) and data(self,h)
+    if b.rest then
+      if b.rest.seq or not before or b.rest.stock~=before or not unchanged(self,b,b.rest) then
+        return fail(self,k,b,"unverified pre-craft inventory on reopen")
+      end
+      b.rest=nil
+    end
     if cold then
       b.initial=before
       if not b.initial then return fail(self,k,b,"cannot verify pre-craft inventory") end
@@ -980,6 +1189,7 @@ function C:tick(now)
       elseif open then
         local d=sample(self,b)
         if d then
+          b.closeRead=nil
           if self.host then
             if current(self,k,b,d) and b.watch>now then send(self,k,b) end
           else client(self,k,b,d,now) end
@@ -989,13 +1199,22 @@ function C:tick(now)
           b.pending.midpoint=nil
           if b.pending.forward then b.pending.forward.bad=true end
         end
+      elseif b.rest and b.rest.probe then
+        local d=sample(self,b)
+        if d then
+          b.rest.probe=nil
+          if d~=b.rest.stock then client(self,k,b,d,now) end
+        end
       elseif not self.host and (b.base or b.initial) then
         -- Leaving range can happen between two polls. Drop the base only
         -- after a final clean read. Preserve an unconfirmed first debit.
         local d=sample(self,b)
+        b.closeRead=not d or nil
         if d and d==(b.base or b.initial) then
+          if not b.early and playerStorage(k,b.h) then rest(self,b,d) end
           b.base,b.initial,b.bag=nil,nil,nil;b.query=0
-        elseif d then client(self,k,b,d,now) end
+        elseif d then client(self,k,b,d,now)
+        else b.at=now+.16 end
       end
     end
   end
@@ -1008,14 +1227,15 @@ end
 function C:quiet()
   for _,list in ipairs({self.boxes,self.parked})do
     for _,b in pairs(list)do
-      if b.pending or b.pair or b.blocked or b.resume or b.unsent or b.primeCheck or b.creating then return false end
+      if b.pending or b.pair or b.blocked or b.resume or b.unsent or b.primeCheck or b.creating or b.closeRead then return false end
+      if b.rest and (b.rest.probe or (self.api.distance(b.h) or 1e9)<1600) then return false end
     end
   end
   return true
 end
 function C:snapshot()
   for k,b in pairs(self.boxes)do
-    if self.host and b.watch>self.api.now() then
+    if self.host and not b.blocked and b.watch>self.api.now() then
       local d=data(self,b.h);if d then current(self,k,b,d);send(self,k,b) end
     end
   end
@@ -1124,46 +1344,70 @@ local function firstSnapshot(self,k,b,before,d,now,host)
 end
 function C:receive(f)
   local k,op=f[3],f[2]
-  if op=="T" or op=="R" then return receivePair(self,f,self.api.now()) end
+  if op=="T" or op=="T?" or op=="R" then return receivePair(self,f,self.api.now()) end
   local b=k and self.boxes[k]
-  if not b or b.blocked or #k>400 then return false end
+  if not b or #k>400 or b.blocked and not self.host then return false end
   if b.creating and (not b.creating.confirmed or not observeNew(self,k,b)) then return false end
   local now=self.api.now()
   if self.host then
-    if op~="Q" and op~="E" then return false end
-    local d=data(self,b.h)
-    if not d then return false end
-    current(self,k,b,d)
-    if op=="Q" and #f==5 then
-      local owner,want=sessionOwner(f[4]),unsigned(f[5])
-      if not owner or not want then return false end
-      b.viewer,b.watch,b.at=f[4],now+14,now
+    local refresh=#f==6 and f[6]=="R"
+    if op=="Q" and (#f==5 or #f==6 and f[6]=="?" or refresh) then
+      local want=unsigned(f[5])
+      if not want or #f==6 and want==0 then return false end
+      local owner=watch(self,f[4])
+      if not owner then return false end
+      if #f==6 and not refresh and not revoked(b,owner,want) then b.cut={owner=owner,seq=want} end
       local receipt=b.receipts and b.receipts[owner]
-      if receipt and not receipt.src and want>0 and receipt.seq==want then
-        send(self,k,b,want,receipt.result)
-      else send(self,k,b) end
+      local match=receipt and not receipt.src and want>0 and receipt.seq==want
+      if b.blocked then
+        -- A lost fault is still replayable even when the native inventory
+        -- cannot be read again. A pair waits for its matching T / T?.
+        if not receipt or receipt.result~="fault" then return false end
+        b.viewer=f[4]
+        if match then send(self,k,b,want,"fault") end
+        return true
+      end
+      local d=sample(self,b)
+      if not d then return false end
+      -- Reopening after an idle watch must not re-authorize requests
+      -- anchored to the old snapshot, even if the inventory looks equal.
+      if b.watch>0 and now>=b.watch then b.current,b.history=nil,{} end
+      current(self,k,b,d)
+      b.viewer,b.watch,b.at=f[4],now+WATCH,now
+      if refresh then send(self,k,b,want,"refresh")
+      elseif match then send(self,k,b,want,receipt.result) else send(self,k,b) end
       return true
     end
     local owner=sessionOwner(f[8])
-    if op~="E" or #f~=8 or not owner or f[7]~=self.instance or f[8]~=b.viewer then return false end
+    if (op~="E" and op~="E?") or #f~=8 or not owner or f[7]~=self.instance
+        or f[8]~=self.viewer or f[8]~=b.viewer then return false end
     local seq,rev,change=unsigned(f[4]),unsigned(f[5]),canon(f[6])
-    if not seq or seq==0 or not rev or not change then return false end
+    if not seq or seq==0 or not rev or rev==0 or not change then return false end
     local receipt=b.receipts and b.receipts[owner]
-    if receipt and seq<=receipt.seq then
-      if seq==receipt.seq and rev==receipt.rev and f[6]==receipt.body then
-        send(self,k,b,seq,receipt.result)
-      end
+    local duplicate=receipt and seq<=receipt.seq
+    if duplicate and (seq~=receipt.seq or rev~=receipt.rev or f[6]~=receipt.body) then return false end
+    if b.blocked then
+      if duplicate and receipt.result=="fault" then send(self,k,b,seq,"fault") end
       return false
     end
-    b.watch=now+14
-    local base=b.history[rev] and canon(b.history[rev])
+    local d=sample(self,b)
+    if not d then return false end
+    current(self,k,b,d)
+    if duplicate then send(self,k,b,seq,receipt.result);return false end
+    local base=op=="E" and now<b.watch and not revoked(b,owner,seq)
+      and b.history[rev] and canon(b.history[rev])
     local desired=base and C.merge(base,canon(d),change,self.api.cap(b.h))
     local combined=format(desired)
     local status="deny"
-    if combined and save(self,b.h,combined) then current(self,k,b,combined);status="ok"
-    elseif data(self,b.h)~=d then return fail(self,k,b,"write verification") end
+    if combined then
+      b.watch=now+WATCH
+      local ok,written=pcall(save,self,b.h,combined,d)
+      if ok and written then current(self,k,b,combined);status="ok"
+      elseif sample(self,b)~=d then status="fault" end
+    end
     remember(b,owner,{seq=seq,rev=rev,result=status,body=f[6]})
     b.lastSeq,b.lastResult=seq,status
+    if status=="fault" then fail(self,k,b,"write verification") end
     self.api.log("chest4 "..status.." seq="..seq.." rev="..b.rev)
     send(self,k,b,seq,status);return true
   end
@@ -1192,31 +1436,58 @@ function C:receive(f)
   if not rev or rev<1 or not ack or not canon(d) then return false end
   local p=b.pending
   local sync=ack==0 and status=="sync"
+  local r=b.rest
+  if r then
+    if not r.seq or p or status~="refresh" or ack~=r.seq then return false end
+    sync=true
+  end
   if p then
+    if status=="fault" and p.seq==ack and b.authority==f[8] and rev>=b.rev and d=="-" then
+      return fail(self,k,b,"host write unconfirmed")
+    end
     if not (b.resume and sync) and
-        (ack~=p.seq or (status~="ok" and status~="deny")) then return false end
+        (ack~=p.seq or (status~="ok" and status~="deny")
+          or status=="ok" and rev<=(p.revision or b.rev)) then return false end
   elseif not sync or not b.initial then return false end
   local before=data(self,b.h)
   if not before then
     if p and p.forward then p.forward.bad=true end
     return false
   end
-  if b.authority and b.authority~=f[8] then
+  -- All chests belong to the one loaded host. A fresh-looking snapshot
+  -- from another process cannot rebase even a currently clean inventory.
+  if b.authority and b.authority~=f[8] or self.authority and self.authority~=f[8] then
     if not sync then return false end
-    if p or before~=(b.base or b.initial) then
-      return fail(self,k,b,"different host world with unconfirmed changes")
-    end
-    b.rev,b.base,b.initial,b.bag=0,nil,before,nil
+    local changed=p or before~=(b.base or b.initial)
+    return fail(self,k,b,changed and "different host world with unconfirmed changes" or "different host world")
   end
   if rev<b.rev or (rev==b.rev and b.base and b.base~=d) then return false end
+  if r then
+    -- An unreadable registration cannot prove a transfer. Only an
+    -- already equal image may settle it, with no write at either end.
+    if now>=r.expires or before~=r.seen or not sameNative(r,b.h) or d~=(r.stock or before) then
+      return fail(self,k,b,"changed chest on reopen")
+    end
+    if r.stock then
+      local bag,id=readBag(self)
+      if not unchanged(self,b,r) or id~=r.bagId or format(bag)~=r.after
+        or b.primeCheck or not othersQuiet(self,b) then
+        return fail(self,k,b,"changed transfer on reopen")
+      end
+    end
+    b.rest=nil
+  end
   if not p and not b.base and b.early and not firstSnapshot(self,k,b,before,d,now,f[8]) then return false end
-  b.authority,b.resume,b.creating=f[8],nil,nil
+  self.authority,b.authority,b.resume,b.creating=f[8],f[8],nil,nil
   if p and sync then
     -- Same running host, no receipt. Retry the original operation ID and
     -- original base revision. A coincident local change is not an ACK.
-    p.at=now+1.2
     transmit(self,k,b,p)
+    p.at=now+(p.closed and 8 or 1.2)
     return true
+  end
+  if p and p.h and not sameNative(p,b.h) and not (status=="ok" and before==d and not p.followup) then
+    return fail(self,k,b,"replaced chest during pending edit")
   end
   if p and p.forward then return settleForward(self,p,before,d,rev,status,now) end
   -- A positive receipt may arrive between two observed deposits. Keep a
@@ -1251,6 +1522,14 @@ function C:receive(f)
       return fail(self,k,b,"conflict without transfer proof")
     end
     undo,prev,guard=p.proof,p.prev,step or p.guard
+    if p.proofId then
+      local bag,id=readBag(self)
+      local final=format(bag)
+      if id~=p.proofId or not final or p.reopened and final~=p.reopened then
+        return fail(self,k,b,"backpack changed during pending edit")
+      end
+      guard=guard or {id=id,final=final}
+    end
   elseif before~=anchor then
     if not p and b.base then
       -- A new host update arrived before the UI edit could be polled.
@@ -1267,11 +1546,11 @@ function C:receive(f)
   if undo and before==prev and (not guard or guard.final~=format(undo)) then
     return fail(self,k,b,"unverified return")
   end
-  if not save(self,b.h,target) then return fail(self,k,b,"client write verification") end
+  if not save(self,b.h,target,before) then return fail(self,k,b,"client write verification") end
   if undo and before~=prev then
     local pass,undone=pcall(self.api.undo,undo,canon(prev),canon(before),guard)
     if not pass or not undone then
-      local restored=data(self,b.h)==d and save(self,b.h,before)
+      local restored=data(self,b.h)==d and save(self,b.h,before,d)
       return fail(self,k,b,"unconfirmed inverse, chest restored="..tostring(restored))
     end
     self.api.log("chest4 conflict reversed "..ack)
@@ -1288,7 +1567,12 @@ function C:receive(f)
     -- destination poll. Do not misclassify the funded leg as a direct T.
     local q=p and p.midpoint
     local viaBag=q and q.moves>1 and q.direction<0 and not q.reversed and q.last==before
-    sendEdit(self,k,b,d,target,now,step and canon(step.mid) or nil,step,viaBag)
+    if r then
+      local proof=canon(r.bag)
+      rememberBag(self,b,now,proof,r.bagId)
+      sendEdit(self,k,b,d,target,now,proof,nil,true)
+      if b.pending then b.pending.reopened=r.after end
+    else sendEdit(self,k,b,d,target,now,step and canon(step.mid) or nil,step,viaBag) end
   else
     rememberBag(self,b,now,readBag(self))
   end

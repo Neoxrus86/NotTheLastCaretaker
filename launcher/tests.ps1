@@ -7,7 +7,10 @@ $bad = 0
 function Check($name, $got, $want) { if ("$got" -ceq "$want") { "ok   $name" } else { "FAIL $name : got '$got' want '$want'"; $script:bad++ } }
 
 # same fingerprint as the bridge
-$t = Get-ChildItem (Join-Path $GameDir 'ue4ss\Mods\LastCaretakerCoop\Scripts') -Filter *.lua | Sort-Object Name | ForEach-Object { $_.Name + ([IO.File]::ReadAllText($_.FullName) -replace "`r", '') }
+$scriptRoot = Join-Path $GameDir 'ue4ss\Mods\LastCaretakerCoop\Scripts'
+[string[]]$files = [IO.Directory]::GetFiles($scriptRoot, '*.lua')
+[Array]::Sort($files, [StringComparer]::OrdinalIgnoreCase)
+$t = foreach ($path in $files) { [IO.Path]::GetFileName($path) + ([IO.File]::ReadAllText($path) -replace "`r", '') }
 $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes(($t -join "`n")))
 Check 'fingerprint = bridge' ($L::ModFingerprint($GameDir)) ([BitConverter]::ToString($h, 0, 4).Replace('-', ''))
 Check 'fingerprint, no mod' ($L::ModFingerprint($env:TEMP)) 'none'
@@ -34,5 +37,8 @@ $lt = (New-Object IO.StreamReader(($z.Entries | Where-Object Name -eq 'launcher.
 Check 'logs zip has the game log' ($names -match 'UE4SS.log') 'True'
 Check 'logs zip has no settings' ($names -match 'settings|launcher.txt.*password') 'False'
 Check 'ip hidden' $lt 'hello x.x.x.x world'
-Remove-Item $out -Recurse
+# Only the newly created archive and its now-empty temporary directory.
+if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($zip)) -ne [IO.Path]::GetFullPath($out)) { throw 'Unexpected output directory' }
+[IO.File]::Delete($zip)
+[IO.Directory]::Delete($out, $false)
 if ($bad) { "ERRORS $bad"; exit 1 } else { 'ALL OK' }

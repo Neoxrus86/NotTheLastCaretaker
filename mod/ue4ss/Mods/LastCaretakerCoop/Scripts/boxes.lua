@@ -6,8 +6,21 @@ local B = {}
 B.__index = B
 local CHECK, FULL, SETTLE, MAXLINE = 0.25, 1.5, 2.5, 60000
 
+-- The recycler's three buffers are active engine queues. Replaying even a
+-- host-authored snapshot into a running queue can manufacture a second output.
+-- Reserve its exact class even before registration and after stream-out.
+local function recycler(key)
+  return type(key)=="string" and key:match(":BP_Module_Recycler_C#inv%d+$")~=nil
+end
 function B.new(api) return setmetatable({ api = api, boxes = {}, shared = {}, rev = {}, host = false, next = 0 }, B) end
 function B:add(key, h)
+  if recycler(key) or h.recycler then
+    -- Keep the registered handles available for native identity checks and
+    -- restore_ids rekeying, but never treat these buffers as storage boxes.
+    self.shared[key],self.rev[key]=nil,nil
+    self.boxes[key]={h=h,recycler=true}
+    return
+  end
   self.boxes[key] = { h = h, quiet = self.api.now() + SETTLE, full = 0, pos = 0, fix = self.shared[key] and 0 or nil }
 end
 function B:remove(key) self.boxes[key] = nil end
@@ -45,16 +58,21 @@ local function read(self, box)
   return t and B.format(t) or nil
 end
 function B:write(box, data)
+  if box.recycler then return false end
   local want = B.parse(data)
   if not want then return end
   if self.api.write(box.h, want)==false then box.last=nil;return false end
   box.last, box.sig = read(self, box), self.api.quick(box.h)
 end
-function B:post(key) self.api.send("i", key, tostring(self.rev[key]), self.shared[key]) end
+function B:post(key)
+  if recycler(key) or self.boxes[key] and self.boxes[key].recycler then return end
+  self.api.send("i", key, tostring(self.rev[key]), self.shared[key])
+end
 function B:tick(now)
   if now < self.next then return end
   self.next = now + CHECK
   for key, box in pairs(self.boxes) do
+    if box.recycler then goto continue end
     if now >= box.pos then
       local d = self.api.distance(box.h)
       box.near = d ~= nil and d < 1500
@@ -87,10 +105,12 @@ function B:tick(now)
         end
       end
     end
+    ::continue::
   end
 end
 function B:receive(f)
   local key, rev, data = f[2], math.tointeger(tonumber(f[3] or "")), f[4]
+  if recycler(key) or self.boxes[key] and self.boxes[key].recycler then return end
   if #f~=4 or not key or key == "" or #key > 400 or not rev or rev < 1 or rev>1000000000 or not B.parse(data) then return end
   local mine = self.rev[key] or 0
   if data == self.shared[key] then

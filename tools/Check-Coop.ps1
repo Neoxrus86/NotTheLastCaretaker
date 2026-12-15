@@ -22,6 +22,15 @@ function Get-CoopLocalPath([string]$Name, [bool]$Folder = $false) {
     return $part
 }
 
+function Get-CoopSha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $inputFile = [IO.File]::Open($Path,'Open','Read','Read')
+        try { return [BitConverter]::ToString($sha.ComputeHash($inputFile)).Replace('-','') }
+        finally { $inputFile.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 function Test-CoopPackage {
     $root = Get-CoopLocalPath $PSScriptRoot $true
     $game = Get-CoopLocalPath $Win64 $true
@@ -44,7 +53,7 @@ function Test-CoopPackage {
     }
     foreach ($required in 'Check-Coop.ps1','LICENSE','INSTALL-RU.txt','CODEX-RU.txt') {
         $file = Get-CoopLocalPath "$root\$required"
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $entries[$required]) { throw 'package' }
+        if ((Get-CoopSha256 $file) -ne $entries[$required]) { throw 'package' }
     }
     foreach ($base in $root,$mod) {
         $folder = Get-CoopLocalPath "$base\Scripts" $true
@@ -54,12 +63,12 @@ function Test-CoopPackage {
             $leaf = [IO.Path]::GetFileName($item)
             if ($lua -cnotcontains $leaf) { throw 'extra' }
             $file = Get-CoopLocalPath $item
-            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $entries["Scripts/$leaf"]) { throw 'lua' }
+            if ((Get-CoopSha256 $file) -ne $entries["Scripts/$leaf"]) { throw 'lua' }
         }
     }
     foreach ($base in $root,$game) {
         $bridge = Get-CoopLocalPath "$base\CoopBridge.ps1"
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $bridge).Hash -ne $entries['CoopBridge.ps1']) { throw 'bridge' }
+        if ((Get-CoopSha256 $bridge) -ne $entries['CoopBridge.ps1']) { throw 'bridge' }
     }
 }
 
@@ -93,7 +102,49 @@ function Read-CoopTail($File,[long]$Offset,[int]$Count) {
     return [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
 }
 
+function Read-CoopStatus([string]$Name) {
+    $path = Get-CoopLocalPath "$Win64\$Name"
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $file = [IO.File]::Open($path,'Open','Read',$share)
+    try {
+        $size = $file.Length
+        if ($size -lt 1 -or $size -gt 256) { throw 'status length' }
+        $line = Read-CoopTail $file 0 $size
+        if ($file.Length -ne $size) { throw 'status changed' }
+        return $line
+    } finally { $file.Dispose() }
+}
+
+# Only the host's READY state permits a save check. The selected launch
+# slot identifies the source. A new save can use a different destination.
+function Get-CoopPair {
+    $report = Get-CoopLocalPath "$Win64\coop_world.txt"
+    $written = [IO.File]::GetLastWriteTimeUtc($report)
+    $age = ([DateTime]::UtcNow - $written).TotalSeconds
+    if ($age -lt 0 -or $age -gt 12) { throw 'stale world' }
+    $world = Read-CoopStatus 'coop_world.txt'
+    if ($world -cnotmatch '\A([1-9][0-9]{0,23}) H READY\n\z') { throw 'not ready' }
+    $sid = $Matches[1]
+    $session = Read-CoopStatus 'coop_session.txt'
+    # On a short reconnect the bridge keeps its local id. Its previous READY
+    # heartbeat can still be fresh by age, yet belong to the old connection.
+    $linked = [IO.File]::GetLastWriteTimeUtc((Get-CoopLocalPath "$Win64\coop_session.txt"))
+    if ($written -lt $linked) { throw 'previous connection' }
+    if ($session -cnotmatch '\A([1-9][0-9]{0,23}) H 1\r?\n[^\x00-\x1f]{0,20}\r?\nST7 ([0-9a-f]{32}) ([0-9a-f]{32}) [0-9A]\r?\nL7 [1-9][0-9]{0,8}\r?\n\z' -or
+        $Matches[1] -cne $sid) { throw 'different session' }
+    $transfer = $Matches[2]
+    $outbox = Get-CoopLocalPath "$Win64\coop_out_$sid.log"
+    $file = [IO.File]::Open($outbox,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+        $claim = Read-CoopTail $file 0 57
+        if ($claim -cnotmatch '\As7\tB\tH\t([0-9a-f]{32})\t[0-9a-f]{16}\n\z' -or
+            $Matches[1] -cne $transfer) { throw 'different load' }
+    } finally { $file.Dispose() }
+    return $session + $claim
+}
+
 function Watch-CoopSave {
+    $pair = Get-CoopPair
     $log = Get-CoopLocalPath "$Win64\ue4ss\UE4SS.log"
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     $stamp = [IO.File]::GetCreationTimeUtc($log)
@@ -105,8 +156,13 @@ function Watch-CoopSave {
         if ($old.ReadByte() -ne 10) { throw 'partial start' }
         $prefix = Get-CoopPrefix $old $start
         $ready = [DateTime]::Now
-        Write-Output "Хост, сохраните мир вручную в слот $Slot один раз. Оба оставайтесь в игре. Проверка через $Seconds с."
+        if ($Slot -eq 'AutoSave_0') {
+            Write-Output "Хост, дождитесь одной автозаписи AutoSave_0. Оба оставайтесь в игре. Проверка через $Seconds с."
+        } else {
+            Write-Output "Хост, сохраните мир вручную в слот $Slot один раз. Оба оставайтесь в игре. Проверка через $Seconds с."
+        }
         Start-Sleep -Seconds ([int]$Seconds)
+        if ((Get-CoopPair) -cne $pair) { throw 'different pair' }
         $null = Get-CoopLocalPath $log
         if ([IO.File]::GetCreationTimeUtc($log) -ne $stamp) { throw 'rotated' }
         $new = [IO.File]::Open($log,'Open','Read',$share)
@@ -119,7 +175,7 @@ function Watch-CoopSave {
             if (!$text.EndsWith([string][char]10) -or !$text.Equals((Read-CoopTail $old $start $count))) { throw 'tail' }
         } finally { $new.Dispose() }
     } finally { $old.Dispose() }
-    if ($text -match 'SAVE IMPORT FAILED|chest4 suspended|\[Coop\] state:') { throw 'interrupted' }
+    if ($text -match 'SAVE IMPORT FAILED|chest4 suspended|\[Coop\] (state:|session7 )') { throw 'interrupted' }
     $events = [regex]::Matches($text,'(?im)^[^\n]*profile6[^\n]*$')
     if ($events.Count -ne 2) { throw 'event count' }
     $expect = @('checkpoint offered',"guest checkpoint confirmed for slot $Slot")
@@ -134,21 +190,22 @@ function Watch-CoopSave {
 }
 
 $status = 1
-$message = 'Укажите полный локальный путь -Win64. Для проверки сохранения у хоста добавьте -Slot от 0 до 9 и при желании -Seconds от 1 до 300.'
+$message = 'Укажите полный локальный путь -Win64. Для проверки сохранения у хоста добавьте -Slot от 0 до 9 или A для AutoSave_0 и при желании -Seconds от 1 до 300.'
 try {
-    if (!$Win64 -or $Role -notin '','Host','Guest' -or ($Slot -and ($Role -eq 'Guest' -or $Slot -cnotmatch '^[0-9]$')) -or
+    if ($Slot -in 'A','AutoSave_0') { $Slot = 'AutoSave_0' }
+    if (!$Win64 -or $Role -notin '','Host','Guest' -or ($Slot -and ($Role -eq 'Guest' -or $Slot -cnotmatch '\A(?:[0-9]|AutoSave_0)\z')) -or
         $Seconds -notmatch '^[1-9][0-9]{0,2}$' -or [int]$Seconds -gt 300 -or (!$Slot -and $PSBoundParameters.ContainsKey('Seconds'))) { throw 'arguments' }
     $message = 'Не удалось сверить файлы. Проверьте путь Win64, комплект обновления, Scripts, CoopBridge.ps1 и enabled.txt. До выяснения не запускайте совместную игру.'
     Test-CoopPackage
     Write-Output 'Локальные Lua и мост совпадают со списком SHA256SUMS. Файл enabled.txt найден. Игра и второй ПК не проверялись.'
     if ($Slot) {
         $status = 2
-        $message = 'Новое подтверждение не установлено. Проверьте журнал хоста и номер слота. Дождитесь окончания обмена и повторите проверку перед новым сохранением.'
+        $message = 'Новое подтверждение не установлено. Проверьте готовность обоих игроков, журнал хоста и выбранный слот. Повторите проверку перед новым сохранением.'
         Watch-CoopSave
     } elseif ($Role -eq 'Guest') {
         Write-Output 'Гость, подтверждение сохранения проверяет хост. При следующем входе сверьте свой рюкзак и общий ящик.'
     } else {
-        Write-Output 'Сохранение не проверялось. Для проверки на ПК хоста укажите -Slot с номером ручного слота.'
+        Write-Output 'Сохранение не проверялось. Для проверки на ПК хоста укажите -Slot с номером ручного слота или A для AutoSave_0.'
     }
     exit 0
 } catch {

@@ -94,10 +94,14 @@ local function stop(m)
   if m.visual then m.a:StopFabVisualization() end
 end
 local function mannequin(a,wid,own)
-  return valid(a) and a:GetAddress()~=own and not a:IsActorBeingDestroyed()
+  if not (valid(a) and a:GetAddress()~=own and not a:IsActorBeingDestroyed()
     and a:GetClass():GetFName():ToString()=="BP_FirstPersonCharacter_New_C"
     and a:GetWorld():GetAddress()==wid and not valid(a:GetController())
-    and a:GetActorEnableCollision()==false and a.bCanBeDamaged==false
+    and a:GetActorEnableCollision()==false and a.bCanBeDamaged==false) then return false end
+  -- A real job, even a paused one, retains its animation and effects.
+  local c=a.VoyageFabricator
+  return valid(c) and c:GetOwner():GetAddress()==a:GetAddress() and c:HasWork()==false
+    and (c.ItemQueue==nil or #c.ItemQueue==0) and a.bCraftingFXActive~=true
 end
 local function animator(a)
   local anim=a.Mesh:GetAnimInstance()
@@ -109,19 +113,21 @@ local function craftEffect(a)
   if valid(fx) and fx:GetClass():GetFName():ToString()=="NiagaraComponent"
     and fx:GetOwner():GetAddress()==a:GetAddress() then return fx end
 end
-local function stopHands(self)
+local function stopEffect(h)
+  if not h.fxId then return end
+  local fx=craftEffect(h.a)
+  if fx and fx:GetAddress()==h.fxId and fx:IsActive() then fx:Deactivate() end
+  h.fxId=nil
+end
+local function stopHands(self,own)
   local h=self.playing
   self.playing=nil
-  if not h or not safe(mannequin,h.a,h.world,h.own) then return end
+  if not h or h.id==own or not safe(mannequin,h.a,h.world,h.own) then return end
   safe(function()
     local anim=animator(h.a)
     if anim and anim:GetAddress()==h.animId then anim.CraftWeight=h.before end
   end)
-  safe(function()
-    if not h.fxId then return end
-    local fx=craftEffect(h.a)
-    if fx and fx:GetAddress()==h.fxId and fx:IsActive() then fx:Deactivate() end
-  end)
+  safe(stopEffect,h)
 end
 function V:reset()
   stopHands(self)
@@ -154,6 +160,11 @@ function V:receive(line,now)
       (mode~="run" and (mode~="end" or weight~=0)) then return false end
     self.lastSeq,self.rx=seq,now
     self.remoteHands=mode=="run" and {at=now,weight=weight/1000} or nil
+    local h=self.playing
+    if h then
+      if mode=="run" then h.endAt=nil
+      elseif not h.endAt then h.endAt=now end
+    end
     return true
   end
   if not goodKey(f[3]) then return false end
@@ -180,6 +191,125 @@ local function localHands(pawn)
   local w=anim and anim.CraftWeight
   if type(w)=="number" and w>=0 and w<=1 then return math.floor(w*1000+.5) end
 end
+
+-- Only the already verified, controllerless replica. Read before and after
+-- writing so native animation changes between frames are distinguishable
+-- from a new transmitted weight. Never (re)start a job or FX here.
+local function weight(h,target,now)
+  local anim=animator(h.a)
+  if not anim then return end
+  local before=anim.CraftWeight
+  if not (before>=0 and before<=1) then return end
+  if anim:GetAddress()~=h.animId then
+    h.animId,h.before,h.last=anim:GetAddress(),before,nil
+    h.graphAt=nil
+    h.blend,h.weightAt,h.decays=safe(function() return anim.HasController end)==false,nil,0
+  end
+  if h.last then
+    local drift=math.abs(before-h.last)
+    if drift>.001 then
+      h.drifts=h.drifts+1
+      h.maxDrift=math.max(h.maxDrift,drift)
+    end
+    if h.last-before>.01 then h.decays=h.decays+1 end
+  end
+  if h.blend then
+    -- A first packet can already be at 80%. Advance from the previous
+    -- displayed weight, not the graph's repeated decay towards idle.
+    local dt=h.weightAt and math.max(0,math.min(.08,now-h.weightAt)) or .025
+    local old=h.last or before
+    target=math.max(old-5*dt,math.min(old+3.5*dt,target))
+    h.weightAt=now
+  end
+  h.goal=target
+  if math.abs(before-target)>.0001 then
+    anim.CraftWeight=target
+    h.writes=h.writes+1
+  end
+  h.last=anim.CraftWeight
+  return before,h.last
+end
+
+-- The queue is intentionally idle on this PC. BlueprintUpdateAnimation
+-- therefore blends the replica back towards idle on every update. Restore
+-- just this blend weight after the verified animation event, before the
+-- engine evaluates the pose. No character state or queue changes here.
+local EVENT="/Game/Characters/Mannequins/Animations/ABP_Manny_New.ABP_Manny_New_C:BlueprintUpdateAnimation"
+local function afterGraph(self,ctx)
+  local h,r=self.playing,self.remoteHands
+  if not h or not r or not h.goal or not h.blend or h.world~=self.world then return end
+  local anim=ctx:get()
+  if not valid(anim) or anim:GetAddress()~=h.animId or anim.HasController~=false then return end
+  local now=os.clock()
+  if now<r.at or now-r.at>2 or not mannequin(h.a,h.world,h.own)
+    or h.a:GetAddress()~=h.id or anim:TryGetPawnOwner():GetAddress()~=h.id
+    or h.a.Mesh:GetAnimInstance():GetAddress()~=h.animId then return end
+  local current=anim.CraftWeight
+  if not (current>=0 and current<=1) then return end
+  h.updates,h.graphAt=h.updates+1,now
+  local diff=math.abs(current-h.goal)
+  h.nativeMax=math.max(h.nativeMax,diff)
+  if diff>.0001 then
+    if h.goal-current>.01 then h.decays=h.decays+1 end
+    anim.CraftWeight=h.goal
+    h.repairs=h.repairs+1
+    if math.abs(anim.CraftWeight-h.goal)>.001 then h.missed,h.graphAt=h.missed+1,nil end
+  end
+end
+local function bindGraph(self)
+  self.bound=false
+  if type(RegisterHook)~="function" then return end
+  local ok,pre,post=pcall(RegisterHook,EVENT,function(ctx)
+    if self.playing and self.remoteHands then pcall(afterGraph,self,ctx) end
+  end)
+  self.bound=ok and ((type(pre)=="number" and pre>0) or (type(post)=="number" and post>0))
+end
+
+local function applyHands(self,now,h,r)
+  local before,after=safe(weight,h,r.weight,now)
+  if h.blend and self.bound==nil then bindGraph(self) end
+  h.n=h.n+1
+  if type(after)~="number" or not (math.abs(after-h.goal)<=.001) then h.missed=h.missed+1 end
+  if now>=(self.handReport or 0) then
+    self.handReport=now+1.5
+    self.log(("fab7 hands target=%.3f before=%.3f after=%.3f goal=%.3f samples=%d writes=%d drift=%d max=%.3f missed=%d bound=%s graph=%d repairs=%d nativeMax=%.3f")
+      :format(r.weight,before or -1,after or -1,h.goal or -1,h.n,h.writes,h.drifts,h.maxDrift,h.missed,tostring(self.bound==true),h.updates,h.repairs,h.nativeMax))
+    h.n,h.writes,h.drifts,h.maxDrift,h.missed=0,0,0,0,0
+    h.updates,h.repairs,h.nativeMax=0,0,0
+  end
+end
+
+-- The graph normally lowers both hands over about a second. On an
+-- explicit end allow that motion only if decay was actually observed.
+-- A disconnect, timeout, owner change or reset still stops immediately.
+local function finishHands(self,h,own,now)
+  if h and h.endAt and now>=h.endAt and now-h.endAt<1 and h.blend
+    and h.decays>=3 and h.before<=.001 then
+    safe(stopEffect,h)
+    local anim=safe(animator,h.a)
+    if anim and anim:GetAddress()==h.animId and anim.CraftWeight>.002 then
+      h.last,h.weightAt=anim.CraftWeight,now
+      return
+    end
+  end
+  stopHands(self,own)
+end
+
+function V:frame(now,pawn,a)
+  local h,r=self.playing,self.remoteHands
+  if not h then return end
+  if r and (now<r.at or now-r.at>2) then r=nil self.remoteHands=nil end
+  local own=valid(pawn) and pawn:GetAddress()
+  -- On a steady plateau the graph just checked the owner and applied
+  -- this exact weight. Keep the regular network poll as a second check.
+  if r and h.graphAt and h.goal==r.weight and now>=h.graphAt and now-h.graphAt<.04
+    and own==h.own and self.world==h.world and valid(a) and a:GetAddress()==h.id then return end
+  if own~=h.own or self.world~=h.world or not safe(mannequin,a,h.world,own)
+    or a:GetAddress()~=h.id then stopHands(self,own) return end
+  if not r then finishHands(self,h,own,now) return end
+  applyHands(self,now,h,r)
+end
+
 local function hands(self,now,pawn,a)
   if now>=self.next then
     local last=self.sentHands
@@ -188,25 +318,29 @@ local function hands(self,now,pawn,a)
       self.seq=self.seq+1
       self.send(table.concat({"v",self.seq,"@hands",weight and "run" or "end",weight or 0},"\t"))
       self.sentHands=weight and {weight=weight,at=now} or nil
-      if not last or not weight then self.log("fab4 hands send "..(weight and "run" or "end")) end
+      if (not last or not weight) and now>=(self.handSendLog or 0) then
+        self.handSendLog=now+1
+        self.log("fab4 hands send "..(weight and "run" or "end"))
+      end
     end
   end
   local r,h=self.remoteHands,self.playing
   local own=pawn:GetAddress()
   if r and (now<r.at or now-r.at>2) then r=nil self.remoteHands=nil end
-  if not r or not safe(mannequin,a,self.world,own) then stopHands(self) return end
-  if h and (h.id~=a:GetAddress() or h.own~=own) then stopHands(self) h=nil end
+  if not h and not r then return end
+  if not safe(mannequin,a,self.world,own) then stopHands(self,own) return end
+  if h and (h.id~=a:GetAddress() or h.own~=own) then stopHands(self,own) h=nil end
+  if not r then finishHands(self,h,own,now) return end
   if not h then
-    h={a=a,id=a:GetAddress(),world=self.world,own=own}
+    h={a=a,id=a:GetAddress(),world=self.world,own=own,n=0,writes=0,drifts=0,maxDrift=0,missed=0,
+      updates=0,repairs=0,nativeMax=0}
     self.playing=h
-    self.log("fab4 hands remote start")
+    if now>=(self.handStartLog or 0) then
+      self.handStartLog=now+1
+      self.log("fab4 hands remote start")
+    end
   end
-  safe(function()
-    local anim=animator(a)
-    if not anim then return end
-    if anim:GetAddress()~=h.animId then h.animId,h.before=anim:GetAddress(),anim.CraftWeight end
-    anim.CraftWeight=r.weight
-  end)
+  applyHands(self,now,h,r)
   safe(function()
     local fx=craftEffect(a)
     if fx and not h.fxId and fx:IsActive()==false then fx:Activate(false) h.fxId=fx:GetAddress() end
@@ -278,7 +412,7 @@ function V:tick(now,world,pawn,connected,avatar)
   local wid=world:GetAddress()
   if self.world and self.world~=wid then self:reset() end
   self.world=wid
-  if now>=self.next or self.playing then safe(hands,self,now,pawn,avatar) end
+  if now>=self.next or self.playing or self.remoteHands then safe(hands,self,now,pawn,avatar) end
   if now<self.next then return end
   self.next=now+.15
   if now>=self.scan then

@@ -62,7 +62,7 @@ local function parentIs(a,boat,mesh)
      and addr(root:GetAttachParent())==addr(mesh)
 end
 -- Boat heave, pitch and roll are local to each game. Neither subtracting
--- headings nor copying world pitch/roll preserves a mounted box's tilt.
+-- headings nor copying world pitch/roll preserves a mounted object's tilt.
 local function deckAngles(a,mesh)
   local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
   if not valid(k) then return end
@@ -80,28 +80,94 @@ local function supported(o,a)
 end
 function M.new(o)
   local b={born={}}
-  local function remember(a)
-    if not live(a,o.world()) or not Protocol.allowed(o.path(a:GetClass()),className(a)) then return end
-    local now=os.clock()
+  local function component(a,m)
+    local sub=o.subsystem()
+    if not Saved.runtime(m.id) or not valid(sub) or addr(sub:GetWorld())~=m.world
+        or not Runtime.registered(sub,a,a:GetClass()) then return nil,"runtime" end
+    local pc=sub:GetPersistentActorComponent(a)
+    if not valid(pc) or string.format("%d",pc.PersistentUniqueIdRuntime)~=m.id
+        or m.component and m.component~=addr(pc) then return nil,"runtime ID" end
+    return addr(pc)
+  end
+  -- OnActorSpawned and queued BeginPlay can straddle a tick. Keep only
+  -- scalar evidence from the callback. A UE address alone can be reused.
+  function b.result(a,maker)
+    local world,c=o.world(),o.core
+    if not c.connected or not live(maker,world) or className(maker)~="BP_Location_Fabricator_C"
+        or not live(a,world) or o.static(a) or o.known(a) or o.key(a)
+        or not Protocol.allowed(o.path(a:GetClass()),className(a)) then return end
+    local now=c.api.now()
     for k,m in pairs(b.born) do if now-m.t>3 then b.born[k]=nil end end
-    b.born[addr(a)]={t=now,c=className(a)}
+    local address=addr(a)
+    if b.born[address] then return end
+    local m={t=now,world=addr(world),side=c.tag,actor=address,instance=name(a),
+      class=addr(a:GetClass()),root=addr(a:K2_GetRootComponent()),id=o.id(a),
+      room=c.build.room and c.build.room()}
+    b.born[address]=m
+    -- A registered component may already exist in the native callback.
+    -- Pin it now if available. Missing setup can still finish in BeginPlay.
+    if m.id then
+      local ok,pc=pcall(component,a,m)
+      if ok then m.component=pc end
+    end
     o.log("build4 native result "..className(a))
   end
-  b.result=remember
+  local function identity(a,root,id,m)
+    local c=o.core
+    local room=c.build.room and c.build.room()
+    return c.tag==m.side and (not m.room or not room or room==m.room)
+      and live(a,o.world()) and addr(o.world())==m.world and not o.static(a)
+      and addr(a)==m.actor and name(a)==m.instance and addr(a:GetClass())==m.class
+      and valid(root) and (not m.root or addr(root)==m.root) and addr(root:GetOwner())==m.actor
+      and id and (not m.id or id==m.id) and not c.seen[id]
+  end
+  -- Beyond the ordinary discovery radius, require a registered runtime
+  -- result and a direct attachment to the unique current barge.
+  local function mounted(a,m)
+    local pc,why=component(a,m)
+    if not pc then return nil,why end
+    m.component=pc
+    if m.delivered then return true end
+    local boat,mesh=vessel(o,"BP_Boat_Barge_C",true)
+    if not boat or not parentIs(a,boat,mesh) then return nil,"barge" end
+    if m.boat and (m.boat~=addr(boat) or m.mesh~=addr(mesh)) then return nil,"changed mount" end
+    m.boat,m.mesh=addr(boat),addr(mesh)
+    return true
+  end
+  function b.sameResult(a,key,m)
+    if not live(a,o.world()) or o.key(a)~=key or not identity(a,a:K2_GetRootComponent(),o.id(a),m) then
+      return false
+    end
+    -- A later hand-off may legitimately change the mount after the ACK.
+    return not m.far or mounted(a,m)
+  end
   function b.notice(a)
     if live(a,o.world()) and className(a)=="BP_Location_Fabricator_C" then
       local l=a:K2_GetActorLocation()
       b.recent={t=os.clock(),x=l.X,y=l.Y,z=l.Z}
     end
   end
-  function b.eligible(a,root,physical)
-    if not live(a,o.world()) or not valid(root) then return false end
-    if not supported(o,a) then return false end
+  function b.eligible(a,root,physical,id,far)
+    if not live(a,o.world()) or not valid(root) or not supported(o,a) then return false end
     local m=b.born[addr(a)]
-    local witness=m and os.clock()-m.t<=3 and m.c==className(a)
-    -- Prior physical module detection is preserved. A non-physical result
-    -- additionally needs native provenance, not a timer or class name alone.
-    if witness or physical then return true end
+    if m then
+      local age=o.core.api.now()-m.t
+      if age<0 or age>3 or not o.core.connected or not identity(a,root,id,m) then
+        o.log("build7 refused stale result "..className(a))
+        return false
+      end
+      m.id,m.root,m.far=id,addr(root),m.far or far
+      if m.far then
+        local ok,why=mounted(a,m)
+        if not ok then
+          if m.wait~=why then o.log("build7 waiting for "..why.." "..className(a));m.wait=why end
+          return nil -- bounded BeginPlay retry, never fall back to a nearby body
+        end
+      end
+      return true,m
+    end
+    if far then return false end
+    if physical then return true end
     if b.recent and os.clock()-b.recent.t<2 and d2(a,b.recent)<=180^2 then
       return a:ActorHasTag(FName("Fabricated")) and a:ActorHasTag(FName("PersistentRuntimeSpawned"))
     end
@@ -174,7 +240,7 @@ function M.new(o)
       local boat,mesh=vessel(o,r.f,true)
       if not boat or not parentIs(a,boat,mesh) then return end
       r.mount="V"
-      if r.f=="BP_Boat_Barge_C" and className(a)=="BP_Inventory_PlayerBox_Small_C" then
+      if Protocol.deckRotation(className(a),r.f) then
         local ok,q=pcall(deckAngles,a,mesh)
         if ok then r.deckAngles=q end
       end
@@ -281,6 +347,7 @@ function M.new(o)
     if r.source~="" and r.source then
       local c=o.core
       local old=r.source..":"..r.name
+      if c.modTomb[old] or c.modEndQ[old] then return nil,"conflict" end
       local a=c.movers[old]
       if c.seen and c.seen[r.source] then
         -- This is an existing saved actor. A hand grab or its motion tail

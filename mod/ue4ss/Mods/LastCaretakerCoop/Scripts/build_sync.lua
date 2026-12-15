@@ -45,19 +45,25 @@ function B.allowed(path,name)
   end
   return false
 end
+-- R uses VehicleMesh-relative rotation. Only these direct barge mounts
+-- have a confirmed build path and native rotation readback.
+function B.deckRotation(name,frame)
+  return frame=="BP_Boat_Barge_C" and (name=="BP_Inventory_PlayerBox_Small_C"
+     or name=="BP_Module_WindTurbine_Small_C" or name=="BP_Module_Rotator_Solar_Panel_Level2_New_C")
+end
 function B.parse(line,role)
   if type(line)~="string" or #line>700 or line:find("[\r\n%z]") then return end
   local f={}
   for s in (line.."\t"):gmatch("([^\t]*)\t") do f[#f+1]=s end
   if #f<10 or #f>12 or f[1]~="u" then return end
-  local name,side=keyParts(f[2])
+  local name,side,id=keyParts(f[2])
   -- Guests may only propose new guest modules. Hosts can replay either origin.
   if not side or (role=="H" and side~="C") or not B.allowed(f[3],name) then return end
   local frame,mount,source=f[10],f[11] or "",f[12] or ""
   if frame~="" and (#frame>100 or not frame:match("^BP_Boat_[%w_]+_C$")) then return end
   local relative=mount=="R"
   if relative then
-    if name~="BP_Inventory_PlayerBox_Small_C" or frame~="BP_Boat_Barge_C" then return end
+    if not B.deckRotation(name,frame) then return end
     mount="V"
   end
   if mount~="" and not (mount=="V" and frame~="") then return end
@@ -66,7 +72,7 @@ function B.parse(line,role)
     room=source:sub(1,1)=="w" and arena(source:sub(2))
     if not room then return end
     source=""
-  elseif source~="" and (role~="C" or not pid(source)) then return end
+  elseif source~="" and (role~="C" or not pid(source) or side=="H" and id~=source) then return end
   local limit=frame=="" and 1e8 or 10000
   local r={class=f[3], x=numeric(f[4],limit), y=numeric(f[5],limit), z=numeric(f[6],limit),
     p=numeric(f[7],360), w=numeric(f[8],360), r=numeric(f[9],360),
@@ -78,8 +84,17 @@ end
 -- Keep the exact native result. An unrelated world or a replacement actor
 -- must never turn a delayed proposal into a new build. No inventory payload
 -- is replayed here. The chest protocol owns all container edits.
-function B:begin(key,a)
+function B:begin(key,a,proof)
   local c=self.c
+  local name,side,id=keyParts(key)
+  if not a or not name or c.tag~=side or c.seen[id] or proof and (proof.side~=side or proof.id~=id) then return end
+  local old=id..":"..name
+  if c.movers[key] or c.modTomb[key] or c.modEndQ[key] or c.modNewQ[key] or c.modOwn[key]
+      or self.attempted[key] or self.confirmed[key] or self.sent[key] or self.inbox[key] or self.origin[key]
+      or c.movers[old] or c.modEndQ[old] or c.modTomb[old] then
+    self:note("refused reused build key "..name)
+    return
+  end
   if c.tag=="C" and self.room then
     if not c.connected or not a or self.guest[key] or count(self.guest)>=CAP then return end
     self.guest[key]={actor=a,room=arena(self.room()),current=self.room,expires=c.api.now()+LIFETIME}
@@ -89,6 +104,7 @@ function B:begin(key,a)
     local born=c.api.now()
     self.placing[key]={actor=a,expires=born+2,unseen=self.guest[key] and born+16}
   end
+  self.origin[key]=proof
   c:modNew(key)
   return true
 end
@@ -123,6 +139,12 @@ function B:note(s)
     self.nextLog=now+0.35
   end
 end
+local function original(self,key,a)
+  local m=self.origin[key]
+  if not m then return true end
+  local ok,same=pcall(self.b.sameResult,a,key,m)
+  return ok and same==true
+end
 function B:publish(key,again)
   local c=self.c
   local a=c.movers[key]
@@ -139,6 +161,11 @@ function B:publish(key,again)
     if not checked or not same then stop(self,key);return false end
   end
   if not a or not side or c.modTomb[key] or c.modEndQ[key] then return false end
+  if not original(self,key,a) then
+    stop(self,key)
+    self:note("refused changed result "..name)
+    return false
+  end
   local ticket=self.placing[key]
   self.placing[key]=nil
   if ticket and not rawequal(a,ticket.actor) then stop(self,key);return false end
@@ -167,8 +194,11 @@ function B:publish(key,again)
     end
     return false
   end
-  if not B.allowed(r.class,name) or job and r.source~=id then
-    if job then stop(self,key) end
+  local proof=self.origin[key]
+  if not B.allowed(r.class,name) or (job or proof) and r.source~=id
+      or proof and (not rawequal(c.movers[key],a) or c.modTomb[key] or c.modEndQ[key]
+        or proof.far and not proof.delivered and (r.f~="BP_Boat_Barge_C" or r.mount~="V")) then
+    if job or proof then stop(self,key) end
     return false
   end
   self.describing[key]=nil
@@ -191,7 +221,7 @@ function B:publish(key,again)
 end
 function B:ack(key,a)
   local c=self.c
-  if c.movers[key]~=a or c.modTomb[key] or c.modEndQ[key] then return false end
+  if c.movers[key]~=a or c.modTomb[key] or c.modEndQ[key] or not original(self,key,a) then return false end
   self.inbox[key]=nil
   if c.tag=="H" then c.modOwn[key]=true end
   c:send("g","A",key)
@@ -203,8 +233,11 @@ function B:remove(key)
   if not name or c.modTomb[key] then return end
   local h=c.movers[key]
   if not h then
-    -- A delayed boat/asset can still have an outstanding offer. Cancel it only.
-    if self.inbox[key] or self.attempted[key] or c.modOwn[key] then
+    -- A deletion may overtake the first offer. The host can replay an
+    -- earlier guest's build to a fresh client. Only a guest-origin key
+    -- can be offered by a client. Never search for a body to destroy.
+    local remote=side and (c.tag=="C" or c.tag=="H" and side=="C")
+    if remote or self.inbox[key] or self.attempted[key] or c.modOwn[key] then
       self.inbox[key],self.sent[key],c.modOwn[key]=nil,nil,nil
       c.modTomb[key]=true
       c.cargo:forget(c,key)
@@ -214,7 +247,7 @@ function B:remove(key)
   if side and not (self.attempted[key] or self.confirmed[key] or self.sent[key]) then return end
   if not side and not (c.seen[id] and c:trusted(id)) then return end
   local ok,match=pcall(self.b.matches,h,key,name,side,id)
-  if not ok or not match then self:note("delete skipped: identity mismatch");return end
+  if not ok or not match or not original(self,key,h) then self:note("delete skipped: identity mismatch");return end
   self.sent[key],self.inbox[key],self.confirmed[key]=nil,nil,nil
   self.baseReceive(c,"x\t"..key)
 end
@@ -225,12 +258,14 @@ function B:receive(line)
   if not c.connected or #line>700 then return true end
   if t=="g\t" then
     local key=line:match("^g\tA\t([%w_:%-]+)$")
-    if key and self.sent[key] and c.movers[key] and not c.modTomb[key] then
+    if key and self.sent[key] and c.movers[key] and not c.modTomb[key] and not c.modEndQ[key]
+        and original(self,key,c.movers[key]) then
       local job=self.guest[key]
       if job then
         if not ready(self,key,job,c.api.now()) then return true end
         job.confirmed,self.guest[key]=true,nil
       end
+      if self.origin[key] then self.origin[key].delivered=true end
       self.sent[key],self.confirmed[key]=nil,true
       self:note("ack "..key)
     end
@@ -240,6 +275,7 @@ function B:receive(line)
   local key,r=B.parse(line,c.tag)
   if not key or c.modTomb[key] or c.modEndQ[key] then return true end
   if c.tag=="H" and self.room and (not r.room or r.room~=arena(self.room())) then return true end
+  if c.tag=="C" and self.room and r.source=="" then return true end
   if c.tag=="C" and self.guest[key] and not ready(self,key,self.guest[key],c.api.now()) then return true end
   if c.movers[key] then
     local ok,match=pcall(self.b.matches,c.movers[key],key,r.name,true)
@@ -254,7 +290,8 @@ function B:receive(line)
   local now=c.api.now()
   local pending=self.inbox[key]
   if pending then
-    if pending.r.class==r.class and pending.r.mount==r.mount then pending.r=r end
+    if pending.r.class==r.class and pending.r.mount==r.mount
+        and pending.r.source==r.source and pending.r.room==r.room then pending.r=r end
   elseif count(self.inbox)<CAP then
     self.inbox[key]={r=r,at=now,expires=now+LIFETIME}
   end
@@ -347,6 +384,7 @@ function B:tick(now)
 end
 function B:reset()
   self.inbox,self.nextTick={},0
+  self.b.born,self.b.recent={},nil
   -- Never carry a contact or retry an attachment across a connection.
   -- If a guest was interrupted *before* its very first sample, allow a
   -- new pair of measurements within the original absolute deadline.
@@ -363,7 +401,7 @@ function B:reset()
   for _,s in pairs(self.sent) do s.at=self.c.api.now()+1 end
 end
 function B.attach(c,b,room)
-  local self=setmetatable({c=c,b=b,room=room,placing={},guest={},inbox={},sent={},attempted={},confirmed={},describing={},
+  local self=setmetatable({c=c,b=b,room=room,origin={},placing={},guest={},inbox={},sent={},attempted={},confirmed={},describing={},
                             baseReceive=c.receive},B)
   c.sendMod=function(_,key) return self:publish(key,false) end
   c.build=self

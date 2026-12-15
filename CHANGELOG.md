@@ -1,5 +1,15 @@
 # Changelog
 
+## Sync Test 7 · 872020B5 (15 December 2026)
+
+Windows test build for one host and one guest. Use matching Lua and the updated bridge on both PCs. The new launcher is recommended. Start with copies of the world and both local profiles.
+
+- Verify the selected host save, guest import, live game processes and both loaded worlds. Pause on a broken link. End the old session after a game restart. Show readiness in the launcher and omit passwords from invitations.
+- Preserve the first hand-carried item during startup, track competing claims separately and check the resting position of cargo. Let the host process physical recycler inputs and account for each output once.
+- Match construction on the moving hull, record local angles and protect generator output from unrelated resource updates. Check time, hull motion and battery charge separately.
+- Share supported experience awards, including simultaneous hand crafting. Relay flashlight effects and smooth remote movement during crafting. Forward the early phone signal and verify one daily journal entry when both handsets agree. Dialogue and later story events can still differ.
+- Add regression tests, private-log collection checks and a [two-process test report](docs/sync/test-7.md). Native save-crash causality, some drops and story progress, wave drift and two-PC play remain open.
+
 ## Sync Test 6 · 2C2F0FF7 (14 December 2026)
 
 Windows preview for one host and one guest, tested with game 0.11.0.655540. Both players need the same Lua files and bridge. The launcher update is optional.

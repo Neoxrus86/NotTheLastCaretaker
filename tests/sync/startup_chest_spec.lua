@@ -73,7 +73,7 @@ local function prepare(t,h,g,mode)
   local oldRead=g.api.read
   g.api.read=function(o)if o.a and o.a.k and g[o.a.k] then return oldRead(g[o.a.k]) end;return oldRead(o)end
   local W={profile6={}}
-  local env=setmetatable({W=W,Net={connected=true,role="C"},xa=g.api,world=world,pawn={},
+  local env=setmetatable({W=W,Net={connected=false,worldId=("a"):rep(32),role="C"},xa=g.api,world=world,pawn={},
     FindAllOf=function(kind)assert(kind=="VoyageBaseInventoryComponent");return list end,
     try=function(fn,...)return fn(...)end,ok=function(o)return o~=nil end,dying=function()return false end,
     idOf=function(a)return a.k end},{__index=_G})

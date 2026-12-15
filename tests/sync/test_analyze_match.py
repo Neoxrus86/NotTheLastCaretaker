@@ -1,0 +1,613 @@
+"""Synthetic, offline tests for the standalone after-match report."""
+from contextlib import redirect_stdout
+import importlib.util
+from io import StringIO
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import warnings
+import zipfile
+
+TOOL = Path(__file__).resolve().parents[2] / "tools" / "analyze_match.py"
+SPEC = importlib.util.spec_from_file_location("match_reader", TOOL)
+reader = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(reader)
+START = "session7 LOADING checking selected save"
+HOST = "session7 host confirmed advancing world clock for guest"
+GUEST = "session7 LOADING live host confirmed, verifying guest import"
+LOCAL = "session7 WAITING local save verified, waiting for the other game"
+READY = "session7 READY both loads verified"
+OFFLINE = "session7 PAUSED bridge offline, waiting for the same games"
+RECHECK = "session7 PAUSED bridge reconnected, checking the same games"
+END = ". Close both games and bridges, then share the save again."
+MARKER = "NEVER_ECHO"
+
+
+def log(*messages, hour=8):
+    prefix = f"[2001-02-03 {hour:02d}:04:05.0000000] [Lua] [Coop] "
+    return "".join(prefix + message + "\n" for message in messages).encode("utf-8")
+
+
+def at(second, message):
+    mark = f"08:{second // 60:02}:{second % 60:02}.0000000".encode()
+    return log(message).replace(b"08:04:05.0000000", mark)
+
+
+def hull(roll="1.000", phase="0.500", opposite="2/6", n=10, missing=False, power=True):
+    wave = "waveMAE=missing wavePeak=missing" if missing else "waveMAE=2.00cm wavePeak=4.25cm"
+    battery = f" gridPairs={n} amountRawMAE=0.010 capacityRawMAE=0.000" if power else ""
+    return (f"hull7 pairs={n} phaseMAE={phase}s guestMinusHost=-0.123s {wave} "
+            f"zMAE=14.89cm pitchMAE=0.342deg rollMAE={roll}deg opposite={opposite}"
+            f"{battery} waveSamples={0 if missing else 2*n}/{4*n}")
+
+
+class AnalyzeMatchTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.raw = self.folder / (MARKER + ".log")
+        self.zip = self.folder / (MARKER + ".zip")
+
+    def archive(self, payload, mode=zipfile.ZIP_DEFLATED):
+        with zipfile.ZipFile(self.zip, "w", mode) as z:
+            z.writestr("launcher.txt", log(READY, MARKER))
+            z.writestr("coop_in.log", MARKER)
+            z.writestr("coop_out.log", MARKER)
+            z.writestr("UE4SS.log", payload)
+
+    def run_tool(self, *files, code=0):
+        output = StringIO()
+        with redirect_stdout(output):
+            status = reader.main([str(p) for p in files])
+        text = output.getvalue()
+        self.assertEqual(status, code, text)
+        self.assertNotIn(MARKER, text)
+        self.assertNotIn(str(self.folder), text)
+        self.assertNotIn("[Coop]", text)
+        self.assertNotIn("2001-02", text)
+        return text
+
+    def test_two_roles_two_clocks_no_pair_inference(self):
+        example = "7" * 17
+        self.raw.write_bytes(b"\xef\xbb\xbf" + log(
+            START, f"autoload: loading {example}/{example}_AutoSave_0: true", LOCAL, HOST, READY,
+            "profile6 checkpoint offered", "profile6 guest checkpoint confirmed for slot AutoSave_0",
+            hour=22).replace(b"\n", b"\r\n"))
+        self.archive(log(START, "session7 WAITING guest waiting in menu for two seconds of advancing host game time",
+                         GUEST, "autoload: loading <account>/<account>_0: true", LOCAL, READY,
+                         "profile6 restored verified guest bag", "profile6 saved local checkpoint", hour=2))
+        before = {p: p.read_bytes() for p in self.folder.iterdir()}
+        text = self.run_tool(self.raw, self.zip)
+        self.assertIn("признаки хоста", text)
+        self.assertIn("признаки гостя", text)
+        self.assertIn("не доказывают общую сессию", text)
+        self.assertEqual(text.count("подтверждения обеих загрузок (1)"), 2)
+        self.assertEqual(text.count("запрос перехода принят"), 2)
+        for phrase in ("ответы гостя с подтверждением", "местные записи", "восстановления"):
+            self.assertIn(phrase, text)
+        for fragment in (example, "AutoSave", "<account>", "READY", "profile6"):
+            self.assertNotIn(fragment, text)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.folder.iterdir()})
+
+    def test_pause_is_not_a_resumed_game_before_first_confirmation(self):
+        self.raw.write_bytes(log(START, OFFLINE, LOCAL, READY, OFFLINE, RECHECK, READY,
+                                 "session7 PAUSED no live reply, waiting for the same game"))
+        text = self.run_tool(self.raw)
+        for fragment in ("паузы (4)", "мост вне связи (2)", "повторные подтверждения после паузы (1)",
+                         "подтверждения обеих загрузок (2)", "отметка сессии — пауза"):
+            self.assertIn(fragment, text)
+
+    def test_new_load_resets_paused_segment(self):
+        self.raw.write_bytes(log(START, HOST, READY, OFFLINE, "session7 WORLD_CHANGED local world unloaded" + END,
+                                 START, GUEST, READY, "session7 PEER_CHANGED peer ended its world" + END))
+        text = self.run_tool(self.raw)
+        self.assertIn("признаки обеих ролей", text)
+        self.assertIn("выгрузка мира (2)", text)
+        self.assertNotIn("повторные подтверждения", text)
+        self.assertNotIn("изменение мира или участника", text)
+
+    def test_false_ready_and_torn_tail(self):
+        self.raw.write_bytes(log(START, "autoload: loading <account>/<account>_0: true", "state: active",
+                                 "ready", "name tag: " + READY, READY + " ignored", READY).rstrip(b"\n"))
+        text = self.run_tool(self.raw)
+        self.assertIn("о сверке обеих загрузок не найдено", text)
+        self.assertIn("неполные", text)
+        self.assertNotIn("подтверждения обеих загрузок", text)
+
+    def test_legacy_only_and_no_slot_inference(self):
+        self.raw.write_bytes(log("profile6 checkpoint offered", "profile6 guest checkpoint skipped for slot 8",
+                                 "profile6 save image timed out"))
+        text = self.run_tool(self.raw)
+        self.assertIn("Признаки версии ST7 не найдены", text)
+        self.assertIn("гость пропустил запись", text)
+        self.assertIn("проблемы при проверке сохранения", text)
+        self.assertNotIn("8", text)
+        self.raw.write_bytes(log("profile6 guest checkpoint confirmed for slot 10", START))
+        self.assertIn("роль не определена", self.run_tool(self.raw))
+
+    def test_noncanonical_data_and_unknown_events(self):
+        invalid = log(READY).replace(b"08:04:05", b"30:04:05")
+        self.raw.write_bytes(invalid + log("session7 FUTURE " + MARKER, START) +
+                             log(READY).replace(b"[Lua]", b"[Other]") +
+                             log(READY).replace(b"READY", b"\xffREADY"))
+        text = self.run_tool(self.raw)
+        self.assertIn("неполные", text)
+        self.assertNotIn("подтверждения обеих загрузок", text)
+
+    def test_truncated_new_segment_never_resumes_old_game(self):
+        self.raw.write_bytes(log(READY, OFFLINE, LOCAL, READY))
+        text = self.run_tool(self.raw)
+        self.assertIn("Возможны разные запуски", text)
+        self.assertNotIn("повторные подтверждения", text)
+
+    def test_blocked_and_failed_import(self):
+        self.raw.write_bytes(log("session7 BAD_SAVE save import failed" + END,
+                                 "autoload: SAVE IMPORT FAILED; staying in the main menu: " + MARKER,
+                                 "session7 BLOCKED no verified autoload in this game" + END,
+                                 "session7 REUSED bridge already used by a game" + END,
+                                 "session7 PEER_CHANGED peer game restarted" + END))
+        text = self.run_tool(self.raw)
+        for label in ("загрузка отклонена", "ошибка импорта", "блокировка обмена", "повторное использование",
+                      "изменение мира или участника"):
+            self.assertIn(label, text)
+
+    def test_night_gap_count_excludes_end_and_private_detail(self):
+        self.raw.write_bytes(log(HOST, READY, "enemy7 confirmed Night gap id=418132 birth=81722 seconds=5.24 frames=44 target=7",
+                                 "enemy7 Night gap end id=418132 birth=81722 observed=9.40 reason=offer",
+                                 "enemy7 queue scans=8 full=1 busy=0", "enemy5 survivor reoffer prior=418132 new=418133"))
+        text = self.run_tool(self.raw)
+        self.assertIn("проблема со сверкой противников (1)", text)
+        for hidden in ("418132", "81722", "418133", "target=", "enemy7"):
+            self.assertNotIn(hidden, text)
+
+    def test_danger_categories_never_echo_details(self):
+        self.raw.write_bytes(log("cargo7 delete unconfirmed — тест id=? state=tomb class=" + MARKER,
+                                 "chest4 suspended " + MARKER, "inventory4 write refused, restored=false engine=nil",
+                                 "slot7 warning, imported guest slot unavailable. " + MARKER,
+                                 "profile6 no checkpoint for this image, cannot restore guest bag, kept imported contents",
+                                 "profile6 restore failed, inspect the local checkpoint",
+                                 "build4 creation unconfirmed, no retry " + MARKER, "quests unconfirmed " + MARKER,
+                                 "recycler7 readback expired id=" + MARKER,
+                                 "enemy5 unconfirmed contact id=1 age=0.01s",
+                                 "cable7 length unconfirmed, left unchanged (" + MARKER + ")",
+                                 "phone7 journal readback event=1 index=2 matched=false", "error: " + MARKER))
+        text = self.run_tool(self.raw)
+        for label in ("удаление груза не подтверждено", "обмен с ящиком приостановлен", "возврат инвентаря",
+                      "импортированный слот", "нет точки", "восстановление не подтверждено", "проверка постройки",
+                      "задание не подтверждено", "измельчителя", "звонком", "ошибка мода", "До повторного подбора",
+                      "сверкой противников", "троса или кабеля"):
+            self.assertIn(label, text)
+
+    def test_xp_handshake_observations_are_not_sent_events(self):
+        self.raw.write_bytes(log("xp7 paired", "xp7 boundary local source=1 delta=137 unshared",
+                                 "xp7 boundary matched 41", "xp7 boundary ambiguous 42 skip",
+                                 "xp7 boundary local source=3 delta=" + MARKER + " unshared",
+                                 "xp7 boundary matched 43 " + MARKER))
+        text = self.run_tool(self.raw)
+        self.assertIn("оставлено локально при подключении (1)", text)
+        self.assertIn("совпадения при подключении (1)", text)
+        self.assertIn("расхождение или задержка сверки (1)", text)
+        self.assertNotIn("местные события (1)", text)
+        self.assertNotIn("подтверждённые начисления (1)", text)
+        self.assertNotIn("137", text)
+        self.assertNotIn(MARKER, text)
+
+    def test_xp_verification_is_not_a_sum(self):
+        self.raw.write_bytes(log("xp7 paired", "xp7 local 1 source=2 delta=137 keyed=true",
+                                 "xp7 verified 1 source=2 added=137", "xp7 received 1 source=2 delta=137 ok",
+                                 "xp7 receipt 2 native", "xp7 no receipt 3", "xp7 received 4 source=2 delta=137 skip",
+                                 "xp7 bilateral veto 4 skip", "xp7 suspended " + MARKER))
+        text = self.run_tool(self.raw)
+        for label in ("подтверждённые начисления (1)", "нет квитанции (1)", "получены квитанции (1)",
+                      "пропуски (1)", "обмен приостановлен (1)"):
+            self.assertIn(label, text)
+        self.assertNotIn("137", text)
+        self.assertNotIn("xp7", text)
+
+    def test_xp_checked_series_redact_protocol_and_keep_issue_counts_separate(self):
+        self.raw.write_bytes(log("xp7 paired", "xp7 bilateral span 1",
+                                 "xp7 ambiguous history source=1 total=137 local=1 peer=2 skip",
+                                 "xp7 ambiguous series source=1 retained=137",
+                                 "xp7 ambiguous components source=1 matched=2 retained=137",
+                                 "xp7 ambiguous remainder source=1 retain=137",
+                                 "x7\tE\tH\t" + MARKER + "\t2\t1\t1\t137\tu\t0\t0\t2.3"))
+        text = self.run_tool(self.raw)
+        self.assertIn("расхождение или задержка сверки (2)", text)
+        self.assertIn("разбор дополнительных наград (3)", text)
+        self.assertNotIn("подтверждённые начисления", text)
+        self.assertNotIn("137", text)
+        self.assertNotIn("2.3", text)
+        self.assertNotIn("xp7", text)
+
+    def test_hull_after_ready_thresholds_and_guest_without_samples(self):
+        rows = (at(0, HOST) + at(0, READY) + at(1, hull(n=1, opposite="1/1"))
+                + at(11, hull("4.000")) + at(21, hull()) + at(31, hull(phase="0.499", missing=True))
+                + at(41, hull("0.999", opposite="0/3", power=False)))
+        self.archive(rows)
+        self.raw.write_bytes(log(GUEST, READY))
+        text = self.run_tool(self.zip, self.raw)
+        self.assertIn("разница крена от 1° — 2 из 3, до 2 подряд", text)
+        self.assertIn("времени волн от 0,5 с — 2 из 3.", text)
+        self.assertIn("в разные стороны в 4 из 15 замеров", text)
+        self.assertEqual(text.count("недостаточно данных для сравнения"), 1)
+        self.assertNotIn("Требуют внимания", text)
+        for hidden in ("0.123", "0.342", "14.89", "4.25", "0.010", "hull7"):
+            self.assertNotIn(hidden, text)
+
+    def test_grid_weights_by_meter_pairs_and_excludes_missing(self):
+        a = hull().replace("0.010", "0.120")
+        b = hull().replace("gridPairs=10", "gridPairs=5").replace("0.010", "0.300")
+        b = b.replace("capacityRawMAE=0.000", "capacityRawMAE=0.090")
+        sparse = hull().replace("gridPairs=10", "gridPairs=4").replace("0.010", "900.000")
+        self.archive(at(0, READY) + at(10, sparse) + at(20, a) + at(30, hull(power=False))
+                     + at(40, b) + at(50, sparse))
+        text = self.run_tool(self.zip)
+        self.assertIn("пар замеров 15, интервалов 2 из 4", text)
+        self.assertIn("разница запаса — 0,18, ёмкости — 0,03", text)
+        self.assertIn("за интервал — 0,30", text)
+        self.assertIn("Мощность в кВт по ним определить нельзя", text)
+        for token in ("900", "gridPairs", "RawMAE", "Требуют внимания"):
+            self.assertNotIn(token, text)
+
+    def test_grid_silence_does_not_mean_a_match(self):
+        rows = at(0, READY) + at(10, hull()) + at(20, hull(power=False))
+        self.raw.write_bytes(rows + at(21, OFFLINE) + at(30, hull()) + at(31, READY)
+                             + at(41, hull()) + at(51, hull().replace("gridPairs=10", "gridPairs=1")))
+        text = self.run_tool(self.raw)
+        self.assertIn("мало парных замеров", text)
+        self.assertNotIn("разница запаса", text)
+        self.assertIn("разница крена от 1° — 2 из 2", text)
+        self.raw.write_bytes(log(GUEST, READY))
+        self.assertNotIn("разница запаса", self.run_tool(self.raw))
+
+    def test_grid_ignores_invalid_or_private_values(self):
+        for bad in ("100000000.001", "nan", "999999999.999", "-1.000", MARKER, "0.111 " + MARKER):
+            row = hull().replace("0.010", bad)
+            self.raw.write_bytes(at(0, READY) + at(10, hull()) + at(20, row))
+            text = self.run_tool(self.raw)
+            self.assertIn("неполные", text)
+            self.assertNotIn("разница запаса", text)
+        high = hull().replace("0.010", "98765432.123")
+        self.raw.write_bytes(at(0, READY) + at(10, hull()) + at(20, high))
+        text = self.run_tool(self.raw)
+        self.assertNotIn("98765432", text)
+        self.assertIn("от 1000", text)
+        self.assertIn("ёмкости — меньше 0,01", text)
+
+    def test_hull_chains_do_not_span_pauses_or_gaps(self):
+        rows = (at(0, READY) + at(10, hull()) + at(20, hull()) + at(30, hull())
+                + at(32, OFFLINE) + at(40, hull()) + at(41, READY)
+                + at(51, hull()) + at(61, hull()) + at(71, hull()) + at(90, hull())
+                + at(100, hull()) + at(110, hull()))
+        self.raw.write_bytes(rows)
+        text = self.run_tool(self.raw)
+        self.assertIn("разница крена от 1° — 6 из 6, до 2 подряд", text)
+        self.assertIn("времени волн от 0,5 с — 6 из 6, до 2 подряд", text)
+        self.assertIn("повторные подтверждения после паузы (1)", text)
+
+    def test_hull_no_tilt_or_partial_coverage_is_not_an_all_clear(self):
+        for rows in (at(1, hull()) + at(11, hull()) + at(21, hull()),
+                     at(1, READY) + at(2, hull()) + at(12, hull()),
+                     at(1, READY) + at(12, hull()) + at(22, hull(n=4, opposite="0/0")),
+                     at(1, READY) + at(12, hull()) + at(21, hull()).rstrip(b"\n"),
+                     at(1, READY) + at(12, hull()) + at(11, hull()),
+                     at(1, READY) + at(11, hull()) + at(12, START) + at(22, hull())):
+            self.raw.write_bytes(rows)
+            text = self.run_tool(self.raw)
+            self.assertIn("недостаточно данных для сравнения", text)
+            self.assertNotIn("разница крена от", text)
+        self.raw.write_bytes(at(1, READY) + at(11, hull()) + at(21, hull("0.000", opposite="0/0")))
+        text = self.run_tool(self.raw)
+        self.assertIn("разница крена от 1° — 0 из 1", text)
+        self.assertIn("недостаточно замеров с креном", text)
+
+    def test_hull_rejects_invalid_truncated_and_sensitive_values(self):
+        valid = hull()
+        for invalid in (hull("NaN"), hull("999.000"), hull(opposite="6/5"), hull(opposite="1/11"),
+                        hull(phase="0.001"), valid + " " + MARKER, valid.replace("20/40", "41/40"),
+                        valid.replace("20/40", "20/30"), valid.replace("20/40", "0/40"),
+                        valid.replace("gridPairs=10", "gridPairs=11"), valid.replace("4.25cm", "0.01cm"),
+                        valid.replace("pairs=10", "pairs=" + "1"*5000), valid[:-2]):
+            self.raw.write_bytes(at(0, READY) + at(10, valid) + at(20, invalid) + at(30, valid))
+            text = self.run_tool(self.raw)
+            self.assertIn("недостаточно данных для сравнения", text)
+            self.assertIn("неполные", text)
+            self.assertNotIn("разница крена от", text)
+        self.raw.write_bytes(at(0, READY) + at(10, valid) + at(20, "name tag: " + valid))
+        self.assertIn("недостаточно данных", self.run_tool(self.raw))
+
+    def test_night_tracking_pause_is_not_a_claim_or_gap(self):
+        self.raw.write_bytes(log(GUEST, READY, *["enemy6 suspended Night id=33947"] * 11))
+        text = self.run_tool(self.raw)
+        self.assertIn("приостановки сопровождения (11)", text)
+        for hidden in ("33947", "со сверкой противников", "Требуют внимания", "гибель противника"):
+            self.assertNotIn(hidden, text)
+
+    def test_four_independent_enemy_signals_and_no_extra_id(self):
+        self.archive(log(HOST, READY, "enemy6 suspended Night id=789123",
+                         "enemy7 confirmed Night gap id=789123 birth=82922 seconds=5.35 frames=27 target=3",
+                         "enemy7 Night gap end id=789123 birth=82922 observed=9.50 reason=offer",
+                         "enemy5 unconfirmed contact id=789123 age=0.70s",
+                         "enemy5 unconfirmed kill id=789123 age=0.50s",
+                         "enemy5 unconfirmed kill id=789123 age=0.50s " + MARKER,
+                         "enemy6 suspended Night id=" + MARKER))
+        text = self.run_tool(self.zip)
+        for label in ("приостановки сопровождения (1)", "подтверждённая проблема со сверкой противников (1)",
+                      "контакт не подтверждён сверкой противников (1)", "гибель противника не подтверждена (1)"):
+            self.assertIn(label, text)
+        self.assertNotIn("789123", text)
+        self.assertNotIn("82922", text)
+
+    def test_phone_call_context_and_journal_checks_are_independent(self):
+        self.raw.write_bytes(log(HOST, READY, "phone7 linked barge power=true ring=true counter=7 day=8",
+                                 "phone7 skipped unpaired or busy call", "phone7 idle journal reason=bound index=-"))
+        self.archive(log(GUEST, READY, "phone7 linked barge power=true ring=false counter=7 day=6",
+                         "phone7 native ring event=67893 counter=7 audio=true",
+                         "phone7 journal unavailable event=67893 reason=bound",
+                         "phone7 counters differ, mirror skipped", "phone7 idle journal reason=bound index=-"))
+        text = self.run_tool(self.raw, self.zip)
+        for label in ("телефон уже звонил (1)", "при проверке готовности (1)", "местный звонок (1)",
+                      "из-за состояния привязки телефона (1)", "счётчики звонков различаются"):
+            self.assertEqual(text.count(label), 1)
+        for hidden in ("67893", "phone7", "ring=", "counter=", "day=", "bound"):
+            self.assertNotIn(hidden, text)
+
+    def test_ordinary_phone_logs_do_not_expand_report_or_break_hull(self):
+        prefix = at(0, READY) + at(23, hull())
+        tail = at(33, hull())
+        self.raw.write_bytes(prefix + tail)
+        reference = self.run_tool(self.raw)
+        self.raw.write_bytes(prefix + at(25, "phone7 linked barge power=true ring=false counter=9 day=13")
+                             + at(26, "phone7 idle journal reason=bound index=-")
+                             + at(27, "phone7 native ring event=1 counter=9 audio=true")
+                             + at(28, "phone7 journal readback event=1 index=2 matched=true") + tail)
+        self.assertEqual(self.run_tool(self.raw), reference)
+
+    def test_phone_guard_reasons_are_fixed_labels_only(self):
+        self.raw.write_bytes(log(READY, "phone7 journal unavailable event=4 reason=pending-save",
+                                 "phone7 journal unavailable event=5 reason=peer-baseline",
+                                 "phone7 journal unavailable event=6 reason=example",
+                                 "phone7 skipped journal event=4 reason=changed",
+                                 "phone7 journal readback event=4 index=2 matched=false",
+                                 "phone7 mirror start unconfirmed"))
+        text = self.run_tool(self.raw)
+        for label in ("при сохранении (1)", "исходные данные журналов различаются (1)",
+                      "журнал недоступен при звонке (1)", "запись журнала пропущена (1)",
+                      "связанная со звонком запись не подтверждена (1)", "начало повторного звонка не подтверждено (1)"):
+            self.assertIn(label, text)
+        self.assertNotIn("example", text)
+
+    def test_early_signal_is_separate_from_hearing_and_failure(self):
+        self.raw.write_bytes(log(START, "phone7 early sound offered", READY,
+                                 "phone7 ended early offer on local change"))
+        self.archive(log(START, "phone7 early sound relayed", "phone7 released early sound on local change", READY))
+        text = self.run_tool(self.raw, self.zip)
+        for label in ("предложена передача сигнала", "предложение снято", "игра приняла сигнал",
+                      "сопровождение завершено"):
+            self.assertIn(label, text)
+        for hidden in ("услыш", "пропущен", "начало повторного звонка не подтверждено", "Ежедневный звонок"):
+            self.assertNotIn(hidden, text)
+        self.raw.write_bytes(log(READY, "phone7 mirror start unconfirmed"))
+        text = self.run_tool(self.raw)
+        self.assertIn("начало повторного звонка не подтверждено", text)
+        self.assertNotIn("игра приняла сигнал", text)
+
+    def test_daily_one_record_two_checks_and_separate_receipt(self):
+        pair = "phone7 daily paired index=5"
+        check = "phone7 daily readback index=5 matched=true"
+        self.raw.write_bytes(log(HOST, READY, pair, "phone7 daily index=5 recorded and stopped no retry", check, check))
+        text = self.run_tool(self.raw)
+        self.assertIn("местная игра подтвердила запись и остановила звонок (1)", text)
+        self.assertIn("успешные повторные проверки (2)", text)
+        self.assertNotIn("получено подтверждение", text)
+        for event, expected, absent in [
+            ("cancelled reason=expired", "срок ожидания истёк", "получено подтверждение"),
+            ("receipt index=5", "получено подтверждение напарника", "срок ожидания истёк"),
+        ]:
+            self.archive(log(GUEST, READY, pair, "phone7 daily answer observed index=5", "phone7 daily " + event))
+            text = self.run_tool(self.zip)
+            self.assertIn("звонки сопоставлены (1)", text)
+            self.assertIn("замечено действие ответа (1)", text)
+            self.assertIn(expected, text)
+            self.assertNotIn(absent, text)
+            self.assertNotIn("местная игра подтвердила запись", text)
+
+    def test_daily_local_transition_is_not_a_receipt(self):
+        for role in (HOST, GUEST):
+            self.raw.write_bytes(log(role, READY, "phone7 daily journal index=2 playbackDelta=1",
+                                     "phone7 daily journal index=0 playbackDelta=0",
+                                     "phone7 daily journal index=20 playbackDelta=1",
+                                     "phone7 daily journal index=2 playbackDelta=0 " + MARKER))
+            text = self.run_tool(self.raw)
+            self.assertIn("локальная запись с ростом счётчика (1)", text)
+            self.assertIn("локальная запись без роста счётчика (1)", text)
+            self.assertNotIn("получено подтверждение напарника", text)
+            self.assertNotIn("местная игра подтвердила запись", text)
+
+    def test_daily_unconfirmed_results_and_later_mismatch(self):
+        self.raw.write_bytes(log(READY, *("phone7 daily index=9 " + result + " no retry" for result in
+                                         ("changed", "uncertain", "unconfirmed", "stop withheld", "stop uncertain")),
+                                 "phone7 daily readback index=9 matched=true", "phone7 daily readback index=9 matched=false",
+                                 "phone7 daily unavailable reason=baseline", "phone7 daily unsupported local state",
+                                 "phone7 daily cancelled reason=peer"))
+        text = self.run_tool(self.raw)
+        for label in ("изменилось до записи (1)", "результат записи не подтверждён (2)", "не отправлена (1)",
+                      "остановка не подтверждена (1)", "успешные повторные проверки (1)", "несовпадение (1)",
+                      "сверка недоступна (1)", "местное состояние не поддерживается (1)", "сверка отменена (1)"):
+            self.assertIn(label, text)
+        for hidden in ("хост отметил запись", "срок ожидания истёк", "phone7", "index=", "baseline", "no retry"):
+            self.assertNotIn(hidden, text)
+
+    def test_daily_lookalikes_do_not_confirm(self):
+        self.raw.write_bytes(log(READY, "phone7 daily receipt index=2 " + MARKER, "phone7 daily paired index=-",
+                                 "phone7 daily index=2 recorded and stopped", "phone7 daily readback index=2 matched=true?"))
+        self.assertNotIn("Ежедневный звонок", self.run_tool(self.raw))
+
+    def test_contested_intake_and_output_are_independent_across_logs(self):
+        tag = f" id=910431 state=mapped class={MARKER}"
+        self.raw.write_bytes(log(HOST, READY, "cargo7 simultaneous grip, host wins" + tag,
+                                 "recycler7 host physical intake verified",
+                                 "recycler7 recycler output verified id=910431 count=3"))
+        self.archive(log(GUEST, READY, "cargo7 contested intake waiting for release" + tag,
+                         "cargo7 delete unconfirmed " + MARKER))
+        text = self.run_tool(self.raw, self.zip)
+        host, guest = text.split("Журнал 2")
+        self.assertIn("одновременный захват с приоритетом хоста (1)", host)
+        self.assertIn("хост отметил приём измельчителем (1)", host)
+        self.assertIn("сверка предмета на выходе (1)", host)
+        self.assertNotIn("после спора", host)
+        self.assertIn("ожидание отпускания после спора (1)", guest)
+        self.assertIn("удаление груза не подтверждено (1)", guest)
+        self.assertNotIn("на выходе", guest)
+        for hidden in ("910431", "снятия после отпускания", "успешно", "переработан"):
+            self.assertNotIn(hidden, text)
+
+    def test_both_intake_paths_share_only_a_release_notice(self):
+        tag = " id=? state=unregistered class=?"
+        self.raw.write_bytes(log(GUEST, READY, "cargo7 contested intake waiting for release" + tag,
+                                 "cargo7 recycler removal waiting for release" + tag,
+                                 "cargo7 recycler removal after release id=17 state=tomb class=?"))
+        text = self.run_tool(self.raw)
+        self.assertEqual(text.count("Груз (независимые отметки)"), 1)
+        self.assertIn("ожидание отпускания после спора (1)", text)
+        self.assertIn("ожидание отпускания при захвате гостя (1)", text)
+        self.assertIn("местная отметка снятия после отпускания (1)", text)
+        self.assertNotIn("приём измельчителем", text)
+
+    def test_cancelled_removal_warns_once_even_without_delete_notice(self):
+        for extra in ((), ("cargo7 delete unconfirmed " + MARKER,)):
+            self.raw.write_bytes(log(GUEST, READY, "cargo7 recycler removal cancelled id=12 state=mapped class=X", *extra))
+            text = self.run_tool(self.raw)
+            self.assertIn("снятие отменено (1)", text)
+            self.assertEqual(text.count("До повторного подбора"), 1)
+            self.assertNotIn("снятия после отпускания", text)
+
+    def test_no_intake_inferred_from_machine_material_grip_or_bad_suffix(self):
+        self.raw.write_bytes(log(READY, "recycler7 host machine verified", "recycler7 material verified id=8 count=1",
+                                 "recycler7 host physical intake verified " + MARKER,
+                                 "recycler7 recycler output verified id=8 count=0",
+                                 "cargo7 recycler removal after release id=8 state=tomb class=X " + MARKER))
+        self.assertNotIn("Груз (", self.run_tool(self.raw))
+        self.raw.write_bytes(log(READY, "cargo7 simultaneous grip, host wins id=2 state=mapped class=X"))
+        text = self.run_tool(self.raw)
+        self.assertIn("одновременный захват", text)
+        self.assertNotIn("приём измельчителем", text)
+        self.assertNotIn("снятия после отпускания", text)
+
+    def test_daily_conflict_is_distinct_from_expired_and_other_cancellation(self):
+        self.raw.write_bytes(log(READY, "phone7 daily cancelled reason=conflict",
+                                 "phone7 daily cancelled reason=expired", "phone7 daily cancelled reason=peer"))
+        text = self.run_tool(self.raw)
+        self.assertIn("сверка отменена из-за несовпадения данных (1)", text)
+        self.assertIn("срок ожидания истёк (1)", text)
+        self.assertIn("сверка отменена (1)", text)
+        self.assertNotIn("получено подтверждение", text)
+
+    def test_only_archive_root_log_is_read(self):
+        self.archive(log(START), zipfile.ZIP_STORED)
+        calls = []
+        original = zipfile.ZipFile.open
+
+        def spy(z, item, *args, **kwargs):
+            calls.append(item.filename)
+            return original(z, item, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "open", spy):
+            self.assertIn("сверке обеих загрузок не найдено", self.run_tool(self.zip))
+        self.assertEqual(calls, ["UE4SS.log"])
+
+    def test_unknown_or_corrupt_input_does_not_hide_other_side(self):
+        self.raw.write_bytes(log(READY))
+        for malformed in (b"", b"PK\x03\x04", log(READY), b"\x00\x01"):
+            self.zip.write_bytes(malformed)
+            text = self.run_tool(self.zip, self.raw, code=2)
+            self.assertEqual(text.count("подтверждения обеих загрузок (1)"), 1)
+        self.raw.write_bytes(log("state: active", "ready", "session7 FUTURE " + MARKER))
+        self.run_tool(self.raw, code=2)
+
+    def test_zip_rejects_missing_duplicate_extra_or_link(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for names in (("launcher.txt",), ("UE4SS.log", "UE4SS.log"), ("UE4SS.log", "../" + MARKER),
+                          ("UE4SS.log", "ue4ss.log")):
+                with zipfile.ZipFile(self.zip, "w") as z:
+                    for name in names:
+                        z.writestr(name, log(READY))
+                self.run_tool(self.zip, code=2)
+        item = zipfile.ZipInfo("UE4SS.log")
+        item.external_attr = (stat.S_IFLNK | 0o777) << 16
+        with zipfile.ZipFile(self.zip, "w") as z:
+            z.writestr(item, log(READY))
+        self.run_tool(self.zip, code=2)
+
+    def test_crc_failure_discards_partial_report(self):
+        self.archive(log(START, READY), zipfile.ZIP_STORED)
+        self.zip.write_bytes(self.zip.read_bytes().replace(START.encode(), b"x"*len(START)))
+        self.assertNotIn("подтверждения обеих загрузок", self.run_tool(self.zip, code=2))
+
+    def test_unsupported_zip_metadata_before_payload(self):
+        for field, value in [(8, 1), (10, 99)]:
+            with zipfile.ZipFile(self.zip, "w") as z:
+                z.writestr("UE4SS.log", log(READY))
+            data = bytearray(self.zip.read_bytes())
+            pos = data.index(b"PK\x01\x02")
+            struct.pack_into("<H", data, pos + field, value)
+            self.zip.write_bytes(data)
+            with patch.object(zipfile.ZipFile, "open") as opened:
+                self.run_tool(self.zip, code=2)
+                opened.assert_not_called()
+
+    def test_changing_input_and_errors_do_not_leak(self):
+        self.raw.write_bytes(log(READY))
+        scan = reader.scan
+
+        def changing(stream, size):
+            result = scan(stream, size)
+            self.raw.write_bytes(log(START, OFFLINE, READY))
+            return result
+
+        for action in (changing, OSError(MARKER)):
+            with patch.object(reader, "scan", side_effect=action):
+                text = self.run_tool(self.raw, code=2)
+                self.assertNotIn("подтверждения обеих загрузок", text)
+
+    def test_volume_and_directory_limits(self):
+        self.raw.write_bytes(log(START, READY))
+        self.archive(log(START, READY))
+        for target, field in [(self.raw, "LOG_LIMIT"), (self.zip, "LOG_LIMIT"),
+                              (self.zip, "ZIP_LIMIT"), (self.raw, "ROW_LIMIT")]:
+            with patch.object(reader, field, 1):
+                self.assertIn("лимит", self.run_tool(target, code=2))
+        blob = bytearray(self.zip.read_bytes())
+        length = struct.unpack_from("<I", blob, len(blob)-10)[0]
+        struct.pack_into("<I", blob, len(blob)-10, length + 8192)
+        blob[-22:-22] = bytes(8192)
+        self.zip.write_bytes(blob)
+        with patch.object(zipfile, "ZipFile") as opened:
+            self.assertIn("лимит", self.run_tool(self.zip, code=2))
+            opened.assert_not_called()
+
+    def test_oversized_line_never_becomes_an_event(self):
+        self.raw.write_bytes(log(START) + b"x" * reader.LINE_LIMIT + log(READY))
+        text = self.run_tool(self.raw)
+        self.assertIn("слишком длинные", text)
+        self.assertNotIn("подтверждения обеих загрузок", text)
+
+    def test_standalone_cli_and_private_errors(self):
+        self.raw.write_bytes(log(READY, "error: " + MARKER))
+        for args, expected in [([], 2), ([self.raw], 0), ([self.raw, self.zip], 2), ([self.zip]*3, 2)]:
+            result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(TOOL), *args],
+                                    capture_output=True, cwd=self.folder, timeout=10)
+            self.assertEqual(result.returncode, expected)
+            self.assertEqual(result.stderr, b"")
+            self.assertNotIn(MARKER.encode(), result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

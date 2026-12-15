@@ -1,4 +1,4 @@
-param([string]$Source,[string]$Role,[string]$Dir,[string]$SavePath,[string]$SaveDir,[int]$Port,[switch]$Playing,[string]$Build="fixture",[string]$GameBuild="1234")
+param([string]$Source,[string]$Role,[string]$Dir,[string]$SavePath,[string]$SaveDir,[int]$Port,[switch]$Playing,[switch]$Mismatch,[string]$Build="fixture",[string]$GameBuild="1234")
 $ErrorActionPreference='Stop'
 $text=[IO.File]::ReadAllText($Source)
 $match=[regex]::Match($text,'(?s)Add-Type -TypeDefinition @"\r?\n(.*?)\r?\n"@')
@@ -15,5 +15,7 @@ Add-Type -TypeDefinition $transport.Replace($listener,'new TcpListener(IPAddress
 if ($Playing) { [CoopBridge]::GameProcess=(Get-Process -Id $PID).ProcessName }
 [CoopBridge]::Strict=$true
 [CoopBridge]::SavePath=$SavePath
+if ($Role -eq 'H' -and $SavePath) { [CoopBridge]::SaveSlot='5'; [CoopBridge]::ExpectedSave=[CoopSave]::Hash([IO.File]::ReadAllBytes($SavePath)); $SaveDir=[IO.Path]::GetDirectoryName($SavePath) }
+if ($Mismatch -and $Role -eq 'H') { [CoopBridge]::ExpectedSave='0' * 64 }
 [CoopBridge]::SaveDir=$SaveDir
 [CoopBridge]::Run($Role,'127.0.0.1',$Port,'local-test-password',$Dir)

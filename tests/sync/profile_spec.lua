@@ -15,13 +15,13 @@ local state={stamp=1,slot=slot,valid=true,age=.05}
 local function valid()return state.valid end
 local last={IsValid=valid,GetSlotName=function()return text(state.slot)end,
   UE4SSLastSeenUtc={Ticks=1},
-  GetFullSaveGamePath=function()return text("C:/fixture/"..slot..".sav")end}
+  GetFullSaveGamePath=function(_,k)return text("C:/fixture/"..k..".sav")end}
 local game={IsValid=valid, GetLastSaveGame=function()return last end,HasPendingSaveGame=function()return false end,
   GetLastSaveSlotName=last.GetSlotName,GetTimeSinceLastSave=function()return state.age end}
 function FindFirstOf(k)assert(k=="VoyageGameStateSubsystem");return game end
 local open=io.open
 io.open=function(name,how)
-  if name=="C:/fixture/"..slot..".sav" then name=src end
+  if name=="C:/fixture/"..slot..".sav" or name=="C:/fixture/"..id.."/"..id.."_AutoSave_0.sav" then name=src end
   return open(name,how)
 end
 local function side(items)
@@ -58,6 +58,7 @@ local function attempt(data,slotName,starting,role)
   assert(B.format(g.items)==B.format(data or starting or host))
   g.p:link();g.p:early(t+1,"C",true)
   assert(g.changes==(data and 1 or 0))
+  return g.logs[#g.logs]
 end
 local first=string.rep("!ABCD",60001)
 put(first)
@@ -111,6 +112,8 @@ local function autoRun(n,guestSlot)
  state.slot=slot
 end
 assert(not Profile.incoming(src,auto))
+assert(Profile.incoming(src,auto,true).save==Profile.incoming(src,slot).save)
+assert(not Profile.incoming(src,auto:sub(1,-2).."1",true))
 local unknown=side(personal)
 state.slot=auto
 unknown.p:tick(t,"C",boxes)
@@ -133,11 +136,21 @@ end
 state.slot=slot
 run(8)
 local prior=#h.logs
-put("rotating host save")
+put("unsupported rotating slot")
 last.UE4SSLastSeenUtc.Ticks=7
-state.slot=auto
+state.slot=auto:sub(1,-2).."1"
 run(10)
 assert(#h.logs==prior and not h.p.offer and not h.p.job)
+put("selectable rotating host save")
+state.slot=auto
+run(12)
+assert(h.logs[#h.logs]:find("confirmed for slot AutoSave_0",1,true))
+state.slot=slot
+assert(attempt(c.items):find("restored verified guest bag",1,true))
+put("rotated without matching checkpoint")
+assert(attempt(nil):find("cannot restore guest bag",1,true))
+put("selectable rotating host save")
+attempt(c.items)
 state.slot=slot
 put("manual host save after two autosaves")
 last.UE4SSLastSeenUtc.Ticks=8

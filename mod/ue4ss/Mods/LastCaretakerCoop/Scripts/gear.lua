@@ -2,6 +2,7 @@
 -- What the other player holds/wears and their lights, shown on the avatar.
 -- Real equipment actors expect a player controller, so only their meshes and lights are copied.
 local Rot = require("rot")
+local Light = require("night_light")
 local G = {}
 local function ok(o) return type(o) == "userdata" and o:IsValid() end
 local function path(o) return (o:GetFullName():gsub("^%S+%s+", "")) end
@@ -98,20 +99,34 @@ local function meshes(a, out, sig)
     sig[#sig + 1] = path(mesh) .. sk
   end)
 end
-local function lights(a, out)
+local function lights(a, out, pawn)
   local spot = class("/Script/Engine.SpotLightComponent")
   local point = class("/Script/Engine.PointLightComponent")
+  local head = a ~= pawn and a:GetClass():GetFName():ToString() == "BP_Equipment_Headlight_C" and a.SpotLight
+  if head and a.bLightEnabled == false then out.headOff = true; return end
   each(a:K2_GetComponentsByClass(point), function(c)
     if #out >= 4 or not ok(c) or not c:IsVisible() or c.Intensity <= 0 then return end
     local isSpot = c:IsA(spot)
+    local suffix = ""
+    if isSpot and ok(head) and head:GetAddress() == c:GetAddress() then
+      if not a.bLightEnabled or c:GetOwner():GetAddress() ~= a:GetAddress() then return end
+      suffix = try(Light.sample, c, pawn, G.axes)
+      if not suffix then return end
+    end
     local col = c.LightColor
     out[#out + 1] = string.format("%s,%.1f,%d,%.0f,%.1f,%.1f,%d,%d,%d", isSpot and "spot" or "point", c.Intensity, c.IntensityUnits,
-      c.AttenuationRadius, isSpot and c.InnerConeAngle or 0, isSpot and c.OuterConeAngle or 0, col.R, col.G, col.B)
+      c.AttenuationRadius, isSpot and c.InnerConeAngle or 0, isSpot and c.OuterConeAngle or 0, col.R, col.G, col.B) .. suffix
   end)
 end
-local lastSig, lastLights, lastLayer, nextScan, offSince = nil, nil, nil, 0, nil
-function G.reset() lastSig, lastLights, lastLayer, nextScan = nil, nil, nil, 0 end
-function G.forget() lastSig, lastLights, lastLayer = nil, nil, nil end -- the other PC asks for everything again
+local BASE_LAYER = "/Game/Characters/Mannequins/Animations/ABP_Equipment_Base.ABP_Equipment_Base_C"
+local function unusedBase(pawn,layer)
+  local anim=pawn.Mesh:GetAnimInstance()
+  return ok(anim) and anim:GetClass():GetFName():ToString()=="ABP_Manny_New_C"
+    and anim.bHasActiveSlotActor==false and not ok(anim:GetLinkedAnimLayerInstanceByClass(layer,false))
+end
+local lastSig, lastLights, lastLayer, nextScan, offSince, refresh = nil, nil, nil, 0, nil, 0
+function G.reset() lastSig, lastLights, lastLayer, nextScan, offSince, refresh = nil, nil, nil, 0, nil, 0 end
+function G.forget() G.reset() end -- the other PC asks for everything again
 function G.scan(pawn, now, send)
   if now < nextScan then return end
   nextScan = now + 0.2
@@ -119,9 +134,9 @@ function G.scan(pawn, now, send)
   local m, sig, l = {}, {}, {}
   for _, a in ipairs(list) do
     try(meshes, a, m, sig)
-    try(lights, a, l)
+    try(lights, a, l, pawn)
   end
-  try(lights, pawn, l)
+  try(lights, pawn, l, pawn)
   -- tools animate the body through a linked layer (ABP_Equipment_*): without it attacks are not visible
   local layer = "-"
   local h = pawn.WeaponHolsterComponent
@@ -131,7 +146,17 @@ function G.scan(pawn, now, send)
       local a = h:GetSlotActor(i)
       if ok(a) and not a.bHidden and not a:IsActorBeingDestroyed() then
         local l = a.EquipmentAnimationBlueprint
-        if ok(l) then layer = path(l) end
+        if ok(l) then
+          local candidate=path(l)
+          -- A visible holster slot can advertise the base layer even
+          -- when it is absent from the source skeleton. Linking it to
+          -- empty hands overrides the crafting pose on the right arm.
+          if candidate==BASE_LAYER then
+            local good,unused=pcall(unusedBase,pawn,l)
+            if good and unused then return end
+          end
+          layer=candidate
+        end
       end
     end)
   end
@@ -147,14 +172,14 @@ function G.scan(pawn, now, send)
   end
   local ls = #l > 0 and table.concat(l, "|") or "-"
   -- a lamp with a low battery flickers: only a real switch-off is sent
-  if ls == "-" and lastLights and lastLights ~= "-" then
+  if ls == "-" and lastLights and lastLights ~= "-" and not l.headOff then
     offSince = offSince or now
     if now - offSince < 0.7 then return end
   else
     offSince = nil
   end
-  if ls ~= lastLights then
-    lastLights = ls
+  if ls ~= lastLights or (ls ~= "-" and now >= refresh) then
+    lastLights, refresh = ls, now + 1
     send("J\t" .. ls)
   end
 end
@@ -190,7 +215,6 @@ function G.montages(pawn, now, send)
   end
 end
 local playLog = 0
-local BASE_LAYER = "/Game/Characters/Mannequins/Animations/ABP_Equipment_Base.ABP_Equipment_Base_C"
 local wantLayer, linked, linkedOf, tempUntil = "-", nil, nil, 0
 local function setLayer(avatar, p)
   local body = avatar.Mesh
@@ -239,17 +263,20 @@ function G.play(avatar, data)
 end
 
 -- ---------- receiver ----------
-local want, wantLights, shown, shownLights, spawned, lamps, forAvatar = "-", "-", nil, nil, {}, {}, nil
+local want, shown, spawned, forAvatar = "-", nil, {}, nil
+local pending, wantLights, beams, received, shownLights, session, lightWorld
+local lamps, retry = {}, 0
 local function clear(list)
   for _, a in ipairs(list) do
     try(function() if ok(a) and not a:IsActorBeingDestroyed() then a:K2_DestroyActor() end end)
   end
 end
 function G.receive(t, data)
+  if t == "J" then pending = #data <= 640 and data or "-"; return end
   if #data > 20000 then return end
   if t == "B" then
     if data == "-" or data:match("^/Game/[%w_/%.%-]+_C$") then wantLayer = data end
-  elseif t == "A" then want = data elseif t == "J" then wantLights = data end
+  elseif t == "A" then want = data end
 end
 function G.parse(s)
   local out = {}
@@ -321,68 +348,98 @@ local function build(avatar, world)
   end
   log(string.format("avatar equipment shown: %d meshes", #spawned))
 end
-local function buildLights(avatar, world)
-  for _, f in ipairs(G.parse(wantLights)) do
-    if #lamps >= 4 then break end
-    try(function()
-      local v = numbers(f, 2, 9)
-      if not v then return end
-      local spot = f[1] == "spot"
-      local loc = avatar:K2_GetActorLocation()
-      local a = world:SpawnActor(class(spot and "/Script/Engine.SpotLight" or "/Script/Engine.PointLight"),
-        { X = loc.X, Y = loc.Y, Z = loc.Z }, Rot.make(0, 0, 0))
-      if not ok(a) then return end
-      lamps[#lamps + 1] = a
-      local c = spot and a.SpotLightComponent or a.PointLightComponent
-      c:SetMobility(2)
-      c.IntensityUnits = math.max(0, math.min(4, math.floor(v[2])))
-      c:SetIntensity(math.min(v[1], 1e6))
-      c:SetAttenuationRadius(math.min(v[3], 20000))
-      if spot then
-        c:SetOuterConeAngle(math.min(v[5], 80))
-        c:SetInnerConeAngle(math.min(v[4], 80))
-      end
-      local function lin(x) return (math.max(0, math.min(255, x)) / 255) ^ 2.2 end -- FColor is sRGB, SetLightColor wants linear
-      c:SetLightColor({ R = lin(v[6]), G = lin(v[7]), B = lin(v[8]), A = 1 }, true)
-    end)
-  end
-  log(string.format("avatar lights: %d", #lamps))
+-- Only actors created here can be retired. Extinguish the component before
+-- requesting destruction, which can be deferred to the end of the frame.
+local function owned(l)
+  return ok(l.a) and not l.a:IsActorBeingDestroyed() and l.a:GetAddress() == l.id and l.a:GetWorld():GetAddress() == l.wid
 end
--- every tick: rebuild when something changed, keep the lights on the avatar's head
-function G.show(avatar, world, aim)
-  local addr = avatar and avatar:GetAddress()
+local function clearLights()
+  for _,l in ipairs(lamps) do
+    if try(owned,l) then
+      try(function() if ok(l.c) and l.c:GetOwner():GetAddress() == l.id then l.c:SetIntensity(0); l.c:SetVisibility(false,false) end end)
+      try(function() l.a:K2_DestroyActor() end)
+    end
+  end
+  lamps, shownLights = {}, nil
+end
+local function resetLights()
+  clearLights()
+  wantLights, beams, received, session, lightWorld, retry = nil, nil, nil, nil, nil, 0
+end
+local function displayLights(world, loc, last, aim)
+  for i,b in ipairs(beams) do
+    local p,r = Light.pose(b.offset, loc, last, aim, G.axes)
+    local l = lamps[i]
+    if l then
+      if not owned(l) or l.a:K2_TeleportTo(p,r) == false then return false end
+    else
+      local a = world:SpawnActor(class(b.spot and "/Script/Engine.SpotLight" or "/Script/Engine.PointLight"),p,r)
+      if not ok(a) then return false end
+      l = {a=a, id=a:GetAddress(), wid=lightWorld}
+      lamps[i] = l
+      local c,v = b.spot and a.SpotLightComponent or a.PointLightComponent, b.v
+      if not ok(c) or c:GetOwner():GetAddress() ~= l.id then return false end
+      l.c = c
+      a:SetActorEnableCollision(false)
+      c:SetMobility(2)
+      c.IntensityUnits = v[2]
+      c:SetAttenuationRadius(v[3])
+      if b.spot then
+        c:SetOuterConeAngle(math.min(v[5],80))
+        c:SetInnerConeAngle(math.min(v[4],80))
+      end
+      c:SetLightColor({R=Light.linear(v[6]), G=Light.linear(v[7]), B=Light.linear(v[8]), A=1},true)
+      c:SetIntensity(v[1])
+      c:SetVisibility(true,false)
+    end
+  end
+  if not shownLights then log(string.format("avatar lights: %d", #lamps)) end
+  shownLights = wantLights
+  return true
+end
+function G.show(avatar, world, aim, last, connected, transport)
+  local now = os.clock()
+  local wid = ok(world) and world:GetAddress()
+  if not connected or not wid or lightWorld ~= wid or session ~= transport then resetLights() end
+  if connected and wid then
+    lightWorld, session = wid, transport
+    if pending then
+      wantLights, beams = Light.decode(pending, G.parse, numbers)
+      received = now
+    end
+    if received and (now < received or now-received > 2.5) then resetLights() end
+  end
+  pending = nil
+  local addr = ok(avatar) and not avatar:IsActorBeingDestroyed() and avatar:GetAddress()
   if addr ~= forAvatar then
     clear(spawned)
-    clear(lamps)
-    spawned, lamps, shown, shownLights, forAvatar = {}, {}, nil, nil, addr
+    clearLights()
+    spawned, shown, forAvatar = {}, nil, addr
   end
-  if not avatar then return end
-  try(G.layer, avatar, os.clock())
+  if not addr then return end
+  try(G.layer, avatar, now)
   if shown ~= want then
     shown = want
     clear(spawned)
     spawned = {}
     if want ~= "-" then try(build, avatar, world) end
   end
-  if shownLights ~= wantLights then
-    shownLights = wantLights
-    clear(lamps)
-    lamps = {}
-    if wantLights ~= "-" then try(buildLights, avatar, world) end
+  if shownLights ~= wantLights then clearLights() end
+  if not wantLights or now < retry then return end
+  local loc = avatar:K2_GetActorLocation()
+  if avatar:GetWorld():GetAddress() ~= wid or not Light.fresh(now,last,loc) then
+    if shownLights then clearLights() end
+    return
   end
-  if #lamps > 0 then
-    local p = avatar:K2_GetActorLocation()
-    local yaw, pitch = aim and aim.yaw or Rot.w(avatar:K2_GetActorRotation()), aim and aim.pitch or 0
-    local x = G.axes(pitch, yaw, 0)
-    for _, a in ipairs(lamps) do
-      try(function()
-        if ok(a) then a:K2_TeleportTo({ X = p.X + x[1] * 45, Y = p.Y + x[2] * 45, Z = p.Z + 65 + x[3] * 45 }, Rot.make(pitch, yaw, 0)) end
-      end)
-    end
+  if not try(displayLights,world,loc,last,aim) then
+    clearLights()
+    retry = now + .5
   end
 end
-function G.drop() -- new world: the old actors are gone with it
-  want, wantLights, shown, shownLights, spawned, lamps, forAvatar = "-", "-", nil, nil, {}, {}, nil
+function G.drop()
+  resetLights()
+  pending = nil
+  want, shown, spawned, forAvatar = "-", nil, {}, nil
   wantLayer, linked, linkedOf, tempUntil = "-", nil, nil, 0
   G.reset()
 end

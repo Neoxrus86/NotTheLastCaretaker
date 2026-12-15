@@ -4,7 +4,7 @@ Run the Lua import cases with Lua 5.4:
 
     lua tests/test_import.lua mod/ue4ss/Mods/LastCaretakerCoop/Scripts/save_import.lua
 
-On Windows with Windows PowerShell and Python 3, run the nine loopback cases
+On Windows with Windows PowerShell and Python 3, run the ten loopback cases
 without any game data. The two envelopes contain synthetic bytes that the game
 cannot load. These test the bridge framing, negotiation and staging only.
 
@@ -22,10 +22,10 @@ RemoteSigned applies only to the child Windows PowerShell process.
 A failed case must contain the expected reason. Process failure or a timeout
 alone cannot pass as a valid rejection. Checks include all existing slot bytes,
 the single incoming file, version mismatches and malformed data.
-The running-guest cases use the fixture's own PowerShell process to exercise that
-guard. They verify both peers return ONLINE, no import/autoload/backup is created,
-and a gameplay message is forwarded after the skipped save negotiation. Normal
-transfers and real transfer/storage failures remain covered by the other cases.
+The running-guest cases use a fixture process. An existing game with no
+matching session must refuse the import, including when all slots are full.
+The wider launcher check below covers a reconnect of the same live pair.
+It also checks a new AutoSave_0 transfer and rejects a stale game.
 
 Run the synchronization logic with Lua 5.4 through Lupa in Python 3.
 
@@ -38,32 +38,47 @@ substitute in-memory Unreal objects. The real-game native import and a
 two-player gameplay session require separate game testing.
 Never commit personal saves, credentials or runtime logs.
 
-## Sync Test 6 release checks
+## Sync Test 7 candidate checks
 
 Use Python 3 and Lua 5.4 through Lupa. From the repository root, the following
 commands select the release and run individual regressions or the entire set.
 
-    python tests/sync/run.py --expect 2C2F0FF7
+    python tests/sync/run.py --expect 872020B5
     python tests/sync/run.py --suite startup_chest_spec.lua
-    python tests/sync/run.py --suite night_sweep_spec.lua
+    python tests/sync/run.py --suite cargo7_spec.lua
+    python tests/sync/run.py --suite night_sparse_spec.lua
+    python tests/sync/run.py --suite experience_spec.lua
     python tests/sync/run.py --suite night_recheck_spec.lua
     python tests/sync/run.py --suite profile_spec.lua
 
 On Windows, run the packaging, save storage and read-only checker tests in a
-clean checkout. The last command requires PowerShell 7.
+clean checkout. Use Windows PowerShell 5.1 and PowerShell 7 for the last two checks.
 
     python tests/sync/test_package.py
     python tests/sync/test_package_launcher.py
     python tests/sync/test_guest_slot.py
+    python tests/sync/test_host_path.py
+    python tests/sync/test_save_exit.py
+    python tests/sync/test_launcher.py
+    python tests/sync/loopback_smoke.py --loopback-test --wide --pwsh PATH_TO_PWSH_EXE --work EXISTING_PRIVATE_FOLDER
     python tests/sync/test_readiness.py --engine pwsh.exe
+    python tests/sync/test_analyze_match.py
 
 To verify the main archive against the Git index, place the ZIP and its
 `.sha256` file in a separate folder, then run these commands with your paths.
 
-    python tools/package.py --out PATH_TO_ARCHIVES --expect 2C2F0FF7 --verify
-    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 2C2F0FF7
+    python tools/package.py --out PATH_TO_ARCHIVES --expect 872020B5 --verify
+    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 872020B5
 
-The optional launcher checks also require a locally trusted EXE and its full
-SHA-256. See [launcher tests](../docs/sync/launcher.md) and the
-[release observations](../docs/sync/test-6.md). The published tests do not
+The wider check starts two hidden WPF windows and two loopback-only
+bridge processes. It simulates game state in Lua. A successful result
+does not cover real game physics, public routing or separate PCs.
+
+Use a locally trusted build and its full SHA-256 to test the shipping EXE.
+
+    python tests/sync/test_launcher.py --exe PATH_TO_EXE --sha256 EXE_SHA256
+    python tests/sync/window_smoke.py --exe PATH_TO_EXE --sha256 EXE_SHA256
+
+See [launcher tests](../docs/sync/launcher.md) and the
+[release observations](../docs/sync/test-7.md). The published tests do not
 automate Steam, change the player's save or spawn enemies.

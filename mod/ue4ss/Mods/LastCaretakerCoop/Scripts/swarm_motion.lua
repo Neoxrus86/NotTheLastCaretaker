@@ -64,17 +64,22 @@ function M.decode(s,now,ms,v)
   if not valid(v) or not ms or ms<0 or ms>2900 or not s.start or now<s.start then return end
   return {v=v,base=s.start,ms=ms}
 end
+function M.age(s,now,r)
+  local f=r.motion
+  if not f or not s.ready or not s.lead or now<s.ready or now-s.ready>3.2
+      or now<r.t or now-r.t>.17 or not valid(f.v) then return end
+  local age=now-f.base-f.ms*.001+s.lead
+  if age>=-.04 and age<=.24 then return age end
+end
 
 -- Derive a short, bounded projection from the host sample. Never drive a
 -- particle through either player's capsule, across a discontinuity or on
 -- the strength of a template/proximity match. Keep native close combat.
 function M.target(s,now,dt,localPos,r,origin,mate)
   local f,prior=r.motion,r.previous
-  if not f or not s.ready or not s.lead or now<s.ready or now-s.ready>3.2
-      or not prior or not origin or not mate or dt<.035 or dt>.31
-      or now<r.t or now-r.t>.17 or not valid(f.v) then return end
-  local age=now-f.base-f.ms*.001+s.lead
-  if age<-.04 or age>.24 then return end
+  if not prior or not origin or not mate or dt<.035 or dt>.31 then return end
+  local age=M.age(s,now,r)
+  if not age then return end
   local p,v=r.p,f.v
   if length2(prior,p)>155^2 or length2(localPos,p)>520^2 or math.abs(localPos.z-p.z)>148
       or length2(p,origin)>2400^2 then return end
@@ -88,6 +93,45 @@ function M.target(s,now,dt,localPos,r,origin,mate)
   if not clear(localPos,dest,origin,232) or not clear(localPos,dest,mate,192)
       or length2(origin,p)<225^2 or length2(mate,p)<185^2 then return end
   return dest,v
+end
+
+-- Velocity alone can be cancelled by the native collision response on a
+-- ledge. Only a distant, continuously observed pair can take these small
+-- steps. Check the entire route against both the displayed and raw peer.
+function M.corridor(p,dest,origin,mate)
+  if not origin or not mate or mate.blockContact or not mate.reported then return false end
+  local d=length2(p,dest)
+  return d>600^2 and d<6400^2 and clear(p,dest,origin,650)
+      and clear(p,dest,mate,650) and clear(p,dest,mate.reported,650)
+end
+function M.approach(p,dest,dt,origin,mate)
+  if type(dt)~="number" or not (dt>=.035 and dt<=.48) or not M.corridor(p,dest,origin,mate) then return end
+  local length=math.sqrt(length2(p,dest))
+  local dx,dy,dz=dest.x-p.x,dest.y-p.y,dest.z-p.z
+  local f=math.min(70,600*dt)/length
+  local k=600/length
+  return {x=p.x+dx*f,y=p.y+dy*f,z=p.z+dz*f},{x=dx*k,y=dy*k,z=dz*k}
+end
+
+-- A native collision can cancel part of the preceding 600 cm/s approach.
+-- Fill only the measured shortfall on the same path. If native velocity
+-- did its job, write nothing. Never suppress collision or add velocity.
+function M.shortfall(l,dest,dt,origin,mate,from,step,elapsed)
+  if not (type(dt)=="number" and dt>=.001 and dt<=.085
+      and type(step)=="number" and step>=.035 and step<=.48
+      and type(elapsed)=="number" and elapsed>=.001 and elapsed<.17
+      and from and l and dest and M.corridor(from,dest,origin,mate)
+      and M.corridor(l,dest,origin,mate)) then return end
+  local x,y,z=dest.x-from.x,dest.y-from.y,dest.z-from.z
+  local length=math.sqrt(x*x+y*y+z*z)
+  x,y,z=x/length,y/length,z/length
+  local a,b,c=l.x-from.x,l.y-from.y,l.z-from.z
+  local done=a*x+b*y+c*z
+  local initial=math.min(70,600*step)
+  local missing=initial+600*elapsed-done
+  if missing<10 or done<initial-25 or a*a+b*b+c*c-done*done>85^2 then return end
+  local f=math.min(missing,26,600*math.min(dt,elapsed))/math.sqrt(length2(l,dest))
+  return {x=l.x+f*(dest.x-l.x),y=l.y+f*(dest.y-l.y),z=l.z+f*(dest.z-l.z)}
 end
 
 -- Called only while a freshly re-read, lifetime-checked native reference

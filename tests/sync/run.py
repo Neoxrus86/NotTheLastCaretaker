@@ -71,8 +71,12 @@ def main():
                         marker = "-- Insert the exact pose adapter here."
                         assert body.count(marker) == 1
                         body = body.replace(marker, pose)
-                lua.execute(body, arg, name="@tests/" + path.name, mode="t")
-                del lua
+                try:
+                    lua.execute(body, arg, name="@tests/" + path.name, mode="t")
+                finally:
+                    # Release Lua's open logs before Windows removes the fixture,
+                    # including when an assertion needs its original traceback.
+                    del lua
             finally:
                 os.chdir(home)
         print("PASS", path.name, flush=True)

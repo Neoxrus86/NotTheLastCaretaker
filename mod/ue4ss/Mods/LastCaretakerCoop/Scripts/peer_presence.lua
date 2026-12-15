@@ -89,7 +89,7 @@ function P:pose(now,raw)
   self.poseEpoch=prior+1
   self.last,self.timerBeat=nil,nil
   if type(raw)~="string" or #raw>500 or type(now)~="number" then return end
-  local n,x,y,z,jump,speed,deck,dx,dy,dz=0
+  local n,x,y,z,yaw,pitch,jump,crouch,speed,deck,dx,dy,dz=0
   for s in (raw..","):gmatch("([^,]*),") do
     n=n+1
     if n>13 then return end
@@ -99,12 +99,13 @@ function P:pose(now,raw)
     else
       local v=decimal(s)
       if not v or ((n==6 or n==7) and v~=0 and v~=1) then return end
-      if n==1 then x=v elseif n==2 then y=v elseif n==3 then z=v elseif n==6 then jump=v elseif n==8 then speed=v
+      if n==1 then x=v elseif n==2 then y=v elseif n==3 then z=v elseif n==4 then yaw=v elseif n==5 then pitch=v
+      elseif n==6 then jump=v elseif n==7 then crouch=v elseif n==8 then speed=v
       elseif n==10 then dx=v elseif n==11 then dy=v elseif n==12 then dz=v end
     end
   end
   if n==8 or n==13 then
-    local last={x=x,y=y,z=z,t=now,speed=speed,jump=jump==1,deck=deck,dx=dx,dy=dy,dz=dz}
+    local last={x=x,y=y,z=z,t=now,yaw=yaw,pitch=pitch,speed=speed,jump=jump==1,crouch=crouch==1,deck=deck,dx=dx,dy=dy,dz=dz}
     if not deck and speed>=0 and speed<4 then
       local start=previous and previous.anchor
       if start and previous.t<=now and now-previous.t<1.25
@@ -138,7 +139,11 @@ local function aligned(self,now,x,y,z)
     local w=self.sync
     local boat=w and w.boatPose(q.deck)
     if not boat then return false end
-    tx,ty,tz=w.deck.toWorld(boat,q.dx,q.dy,q.dz,0)
+    if w.avatarInWorld then
+      tx,ty,tz=w.avatarInWorld(boat,q.dx,q.dy,q.dz,q.crouch)
+    else
+      tx,ty,tz=w.deck.toWorld(boat,q.dx,q.dy,q.dz,0)
+    end
   end
   return (tx-x)^2+(ty-y)^2+(tz-z)^2<limit^2
 end

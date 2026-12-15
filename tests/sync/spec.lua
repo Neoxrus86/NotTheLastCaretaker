@@ -81,16 +81,17 @@ print("PASS chest pairs",total)
 local function put(path,s,mode)local f=assert(io.open(path,mode or "wb"));assert(f:write(s));f:close()end
 local inp="coop_in_37.log"
 put("coop_session.txt","37 C 1\r\nLocal\n");put(inp,"a\r\nerr\nb\npartial")
-local N=require"network";N.update(1);assert(N.connected and N.role=="C")
-local rec={}
-local function cb(s)if s=="err" then error("intentional")end;rec[#rec+1]=s end
-N.receive(cb);assert(table.concat(rec)=="ab")
-put(inp,"42\nbroken\0msg\r\n"..("x"):rep(300000).."\ndone\n","ab");N.receive(cb);N.receive(cb)
-assert(table.concat(rec)=="abpartial42done")
-put("coop_session.txt","");N.update(2);assert(N.connected);N.update(3);assert(not N.connected)
-put("coop_session.txt","38 H 1X");N.update(4);assert(not N.connected)
-put("coop_session.txt","38 H 1");put("coop_in_38.log","fresh\n");N.update(5);N.receive(cb);assert(N.connected and rec[#rec]=="fresh")
-print("PASS network stream, partial/oversize/callback/invalid session/reconnect")
+-- A stale ONLINE file never authorizes gameplay. The active stream,
+-- partial records, oversized messages and callbacks run in world_session_spec.
+local N=require"network";N.update(1);assert(N.bridgeOnline and not N.connected and N.role=="C")
+local count=0
+local function cb()count=count+1 end
+N.receive(cb);assert(count==0)
+put("coop_session.txt","");N.update(2);assert(not N.bridgeOnline and not N.connected)
+put("coop_session.txt","38 H 1X");N.update(4);assert(not N.bridgeOnline and not N.connected)
+put("coop_session.txt","38 H 1");put("coop_in_38.log","fresh\n");N.update(5);N.receive(cb)
+assert(N.bridgeOnline and not N.connected and count==0)
+print("PASS legacy bridge status is insufficient for gameplay")
 
 local box={};local n=0
 local bx=B.new({now=function()return 0 end,read=function()return box end,quick=function()return 1 end,write=function(h,d)n=n+1;if n==1 then return false end;box=d;return true end})

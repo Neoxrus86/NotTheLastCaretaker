@@ -28,8 +28,8 @@ using System.Windows.Threading;
 
 [assembly: AssemblyTitle("Not the Last Caretaker")]
 [assembly: AssemblyProduct("Not the Last Caretaker")]
-[assembly: AssemblyVersion("1.0.1.6")]
-[assembly: AssemblyFileVersion("1.0.1.6")]
+[assembly: AssemblyVersion("1.1.0.7")]
+[assembly: AssemblyFileVersion("1.1.0.7")]
 
 namespace NotTheLastCaretaker
 {
@@ -70,6 +70,7 @@ namespace NotTheLastCaretaker
     public class Peer
     {
         public string Name, Ip, State, Mod, Game, Nonce;
+        public bool Invitation;
         public int Port;
         public DateTime Seen;
     }
@@ -100,8 +101,9 @@ namespace NotTheLastCaretaker
         const string Site = "https://github.com/Neoxrus86/NotTheLastCaretaker";
         const string Releases = Site + "/releases";
         const string GameExe = "VoyageSteam-Win64-Shipping.exe";
-        const string LauncherVersion = "1.0.1-sync6";
+        const string LauncherVersion = "1.1.0-sync7";
         const int TcpPort = 27015, UdpPort = 27016;
+        const long ReadyExpiry = 12 * TimeSpan.TicksPerSecond;
 
         string dir, modVersion = "none", gameBuild = "0", userDir = "";
         readonly string nonce = Guid.NewGuid().ToString("N").Substring(0, 12);
@@ -112,6 +114,9 @@ namespace NotTheLastCaretaker
         string playSlot = "";        // slot to load in the game for this session
         string peerName = "";
         long bridgeSession;
+        long receiptTime, readyTime;
+        string lastWorld = "";
+        bool restartRequired;
         readonly Dictionary<string, Peer> peers = new Dictionary<string, Peer>();
         UdpClient udp;
         readonly object peerLock = new object();
@@ -151,7 +156,7 @@ namespace NotTheLastCaretaker
             LoadSaves();
             StartDiscovery();
             var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            t.Tick += (s, a) => { Announce(); RefreshPeers(); };
+            t.Tick += (s, a) => { RefreshWorld(); Announce(); RefreshPeers(); };
             t.Start();
         }
 
@@ -183,7 +188,9 @@ namespace NotTheLastCaretaker
                 {
                     var p = Path.Combine(d, b, m, "Scripts");
                     if (!Directory.Exists(p)) continue;
-                    var files = Directory.GetFiles(p, "*.lua").Select(f => new FileInfo(f)).OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase);
+                    var files = Directory.GetFiles(p, "*.lua").Select(f => new FileInfo(f))
+                        .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+                    if (files.Length == 0) return "none";
                     var parts = files.Select(f => f.Name + File.ReadAllText(f.FullName).Replace("\r", ""));
                     using (var h = SHA256.Create())
                     {
@@ -195,7 +202,32 @@ namespace NotTheLastCaretaker
         }
 
         // ---------------------------------------------------------------- saves
-        class SaveItem { public string Slot, Label; public override string ToString() { return Label; } }
+        class SaveItem
+        {
+            public string Slot, Label, PathName, Digest;
+            public override string ToString() { return Label; }
+        }
+
+        static string FileDigest(string path)
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+            using (var f = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var h = SHA256.Create())
+            {
+                if (f.Length < 4 || f.Length > 64 * 1024 * 1024) return null;
+                return BitConverter.ToString(h.ComputeHash(f)).Replace("-", "");
+            }
+        }
+
+        // Hash the exact images used to populate the selector. A cloud update or a
+        // replacement with the same length and write time must force a refresh.
+        string HostDigest(string slot)
+        {
+            var item = F<ComboBox>("Saves").Items.OfType<SaveItem>().SingleOrDefault(x => x.Slot == slot);
+            if (item == null || String.IsNullOrEmpty(item.Digest) || FileDigest(item.PathName) != item.Digest)
+                throw new IOException("Selected save changed. Refresh saves and confirm the world.");
+            return item.Digest;
+        }
 
         void LoadSaves()
         {
@@ -209,22 +241,42 @@ namespace NotTheLastCaretaker
             cb.Items.Clear();
             userDir = "";
             DirectoryInfo best = null; DateTime bestT = DateTime.MinValue;
+            FileInfo[] worlds = new FileInfo[0];
+            bool ambiguous = false;
             if (Directory.Exists(root))
                 foreach (var d in new DirectoryInfo(root).GetDirectories())
                 {
-                    if (!Regex.IsMatch(d.Name, "^[0-9]{17}$")) continue;
-                    var fs = d.GetFiles("*.sav");
-                    var t = fs.Length > 0 ? fs.Max(f => f.LastWriteTime) : DateTime.MinValue;
-                    if (best == null || t > bestT) { best = d; bestT = t; }
+                    if (!Regex.IsMatch(d.Name, "^[0-9]{17}$") || (d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    var fs = d.GetFiles("*.sav").Where(f => (f.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                        Regex.IsMatch(f.Name, "^" + d.Name + @"_([0-9]|AutoSave_0)\.sav$"))
+                        .OrderByDescending(f => f.LastWriteTimeUtc).ThenBy(f => f.Name, StringComparer.Ordinal).ToArray();
+                    var t = fs.Length > 0 ? fs[0].LastWriteTimeUtc : DateTime.MinValue;
+                    if (best == null || t > bestT) { best = d; bestT = t; worlds = fs; ambiguous = false; }
+                    else if (t == bestT) ambiguous = true;
                 }
-            if (best == null) { cb.Items.Add(new SaveItem { Slot = "N", Label = "No saves yet: start the game once" }); cb.SelectedIndex = 0; return; }
-            userDir = best.Name;
-            foreach (var f in best.GetFiles("*.sav").Where(f => Regex.IsMatch(f.Name, "^" + userDir + @"_[0-9]\.sav$", RegexOptions.IgnoreCase)).OrderByDescending(f => f.LastWriteTime))
+            if (ambiguous || best == null)
             {
-                var slot = Path.GetFileNameWithoutExtension(f.Name).Split('_')[1];
-                cb.Items.Add(new SaveItem { Slot = slot, Label = string.Format("Slot {0}   \u00b7   {1:dd MMM, HH:mm}   \u00b7   {2:0.0} MB", slot, f.LastWriteTime, f.Length / 1048576.0) });
+                cb.Items.Add(new SaveItem { Slot = "N", Label = ambiguous ?
+                    "Multiple accounts: save with the intended account and refresh" : "No saves yet: start the game once" });
+                cb.SelectedIndex = 0; return;
             }
-            cb.Items.Add(new SaveItem { Slot = "N", Label = "Don't send a save (we both have it already)" });
+            userDir = best.Name;
+            foreach (var f in worlds)
+            {
+                string digest = null;
+                try { digest = FileDigest(f.FullName); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                if (String.IsNullOrEmpty(digest))
+                {
+                    cb.Items.Add(new SaveItem { Slot = "N", Label = "Unreadable save. Check files and refresh saves." });
+                    continue;
+                }
+                var slot = f.Name.EndsWith("_AutoSave_0.sav", StringComparison.Ordinal) ? "A" : f.Name.Split('_')[1].Substring(0, 1);
+                var label = slot == "A" ? "Autosave" : "Slot " + slot;
+                cb.Items.Add(new SaveItem { Slot = slot, PathName = f.FullName, Digest = digest, Label = string.Format("{0}   \u00b7   {1:dd MMM, HH:mm}   \u00b7   {2:0.0} MB", label, f.LastWriteTime, f.Length / 1048576.0) });
+            }
+            if (cb.Items.Count == 0) cb.Items.Add(new SaveItem { Slot = "N", Label = "Save a world before hosting" });
             cb.SelectedIndex = 0;
         }
 
@@ -302,10 +354,14 @@ namespace NotTheLastCaretaker
         {
             F<TextBlock>("StateText").Text = text;
             F<Ellipse>("StateDot").Fill = new SolidColorBrush(good ? Color.FromRgb(0x5c, 0xd6, 0x7a) : role != "" ? Color.FromRgb(0xff, 0x9d, 0x1e) : Color.FromRgb(0x6b, 0x6f, 0x76));
-            bool busy = role != "";
+            bool busy = role != "" || restartRequired;
             F<Button>("HostBtn").IsEnabled = !busy; F<Button>("JoinBtn").IsEnabled = !busy;
+            F<TextBox>("JoinAddress").IsEnabled = !busy;
+            F<ComboBox>("Saves").IsEnabled = !busy;
+            F<Button>("RefreshSaves").IsEnabled = !busy;
             F<Button>("StopBtn").Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-            F<Button>("PlayBtn").IsEnabled = online || role == "";
+            F<Button>("PlayBtn").IsEnabled = !restartRequired && (role == "" || (online && !startedGame));
+            if (udp != null) RefreshPeers();
         }
 
         void Log(string line)
@@ -321,11 +377,12 @@ namespace NotTheLastCaretaker
 
         bool ReadyToPlay()
         {
+            if (role != "" || restartRequired) return false;
             if (F<TextBox>("Password").Text.Trim().Length < 3) { MessageBox.Show(win, "Choose a password of at least 3 characters. Your friend uses the same one.", "Not the Last Caretaker"); return false; }
             if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(GameExe)).Length > 0)
             {
-                var r = MessageBox.Show(win, "The game is already open. Close it first, so the save can be sent and loaded.\n\nContinue anyway?", "Not the Last Caretaker", MessageBoxButton.YesNo);
-                if (r != MessageBoxResult.Yes) return false;
+                MessageBox.Show(win, "Close the game before connecting. Both players must load the same shared save.", "Not the Last Caretaker");
+                return false;
             }
             return true;
         }
@@ -335,11 +392,13 @@ namespace NotTheLastCaretaker
             if (!ReadyToPlay()) return;
             var item = F<ComboBox>("Saves").SelectedItem as SaveItem;
             string slot = item == null ? "N" : item.Slot;
+            if (!Regex.IsMatch(slot, "^[0-9A]$")) { SetState("Save a world first, then refresh saves.", false); return; }
             RunBridge("H", null, F<TextBox>("Password").Text.Trim(), slot);
         }
 
         void JoinTyped()
         {
+            if (role != "" || restartRequired || !F<Button>("JoinBtn").IsEnabled) return;
             var t = F<TextBox>("JoinAddress").Text.Trim();
             string ip; int port;
             if (!ParseAddress(t, out ip, out port)) { MessageBox.Show(win, "Type the host's address (for example 25.12.34.56) or the invite code they gave you.", "Not the Last Caretaker"); return; }
@@ -368,8 +427,12 @@ namespace NotTheLastCaretaker
             // Local only. The bridge must resolve the same profile before it can send or store a save.
             psi.EnvironmentVariables.Remove("NTLC_SAVE_PROFILE");
             if (r == "C" || slot != "N") psi.EnvironmentVariables["NTLC_SAVE_PROFILE"] = userDir;
+            psi.EnvironmentVariables.Remove("NTLC_SAVE_SHA256");
+            if (r == "H" && slot != "N" && !String.IsNullOrEmpty(userDir))
+                psi.EnvironmentVariables["NTLC_SAVE_SHA256"] = HostDigest(slot);
             playSlot = r == "H" && slot != "N" ? slot : "";
             role = r; online = false; startedGame = false; peerName = "";
+            lastWorld = ""; restartRequired = false;
             return psi;
         }
 
@@ -382,7 +445,10 @@ namespace NotTheLastCaretaker
                 return;
             }
             SaveSettings();
-            var psi = PrepareBridge(r, ip, password, slot, CleanName());
+            ProcessStartInfo psi;
+            try { psi = PrepareBridge(r, ip, password, slot, CleanName()); }
+            catch (IOException) { SetState("Selected save changed or unavailable. Refresh saves.", false); return; }
+            catch (UnauthorizedAccessException) { SetState("Cannot read the selected save. Check access and refresh.", false); return; }
             F<TextBox>("LogBox").Clear();
             bridge = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var me = bridge;
@@ -405,13 +471,14 @@ namespace NotTheLastCaretaker
             using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 long length = stream.Length;
-                if (length < 1 || length > 96) return null;
+                if (length < 1 || length > 176) return null;
                 bytes = new byte[(int)length];
                 if (stream.Read(bytes, 0, bytes.Length) != bytes.Length) return null;
             }
             var match = Regex.Match(new UTF8Encoding(false, true).GetString(bytes),
-                @"\A([1-9][0-9]{17,18}) ([HC]) 1\n([\p{L}\p{N} _.-]{1,20})\n\z");
-            if (!match.Success || match.Groups[2].Value != role) return null;
+                @"\A([1-9][0-9]{17,18}) ([HC]) 1\n([\p{L}\p{N} _.-]{1,20})\nST7 [a-f0-9]{32} [a-f0-9]{32} ([0-9A])\nL7 [1-9][0-9]{0,8}\n\z");
+            if (!match.Success || match.Groups[2].Value != role || match.Groups[4].Value != playSlot ||
+                (playSlot == "A" && role != "H")) return null;
             string id = match.Groups[1].Value;
             long sid;
             if (!long.TryParse(id, out sid) || sid < started || sid > DateTime.UtcNow.Ticks ||
@@ -419,7 +486,53 @@ namespace NotTheLastCaretaker
                 !File.Exists(Path.Combine(dir, "coop_in_" + id + ".log")) ||
                 !File.Exists(Path.Combine(dir, "coop_out_" + id + ".log"))) return null;
             bridgeSession = sid;
+            receiptTime = File.GetLastWriteTimeUtc(path).Ticks;
             return match.Groups[3].Value;
+        }
+
+        void RequireRestart(string reason)
+        {
+            if (!restartRequired) Log("! " + reason + " Both players must close the game, stop the bridge and share the save again.");
+            restartRequired = true;
+            online = false;
+            SetState("Session ended. Close both games and reconnect.", false);
+        }
+
+        void RefreshWorld()
+        {
+            if (!online || restartRequired || bridgeSession == 0) return;
+            long now = DateTime.UtcNow.Ticks;
+            // A frozen game may leave a perfectly valid READY file behind.
+            if (lastWorld == "READY" && (now < readyTime || now - readyTime > ReadyExpiry))
+            {
+                lastWorld = "PAUSED";
+                Log("[world] PAUSED (no recent confirmation)");
+                SetState("World sync paused. Waiting for both games...", false);
+            }
+            try
+            {
+                var f = new FileInfo(Path.Combine(dir, "coop_world.txt"));
+                if (!f.Exists || f.Length > 64 || (f.Attributes & FileAttributes.ReparsePoint) != 0) return;
+                var result = Regex.Match(File.ReadAllText(f.FullName), @"\A" + bridgeSession + " " + role +
+                    @" (LOADING|WAITING|READY|PAUSED|BLOCKED|BAD_SAVE|REUSED|WORLD_CHANGED|PEER_CHANGED)\n\z");
+                if (!result.Success) return;
+                if (result.Groups[1].Value == "READY")
+                {
+                    long written = f.LastWriteTimeUtc.Ticks;
+                    if (written < receiptTime || written > now || now - written > ReadyExpiry) return;
+                    readyTime = written;
+                }
+                if (result.Groups[1].Value == lastWorld) return;
+                lastWorld = result.Groups[1].Value;
+                Log("[world] " + lastWorld);
+                if (lastWorld == "READY") SetState("Playing with " + peerName + ". Shared world verified.", true);
+                else if (lastWorld == "LOADING") SetState("Loading the shared save...", false);
+                else if (lastWorld == "WAITING") SetState("Waiting for both worlds to load...", false);
+                else if (lastWorld == "PAUSED") SetState("World sync paused. Waiting for your friend...", false);
+                else RequireRestart("World check failed (" + lastWorld + ").");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         void OnBridgeLine(string l)
@@ -428,26 +541,36 @@ namespace NotTheLastCaretaker
             Match m;
             if (l.StartsWith("[ONLINE]"))
             {
+                if (restartRequired) return;
                 online = true;
+                lastWorld = "";
+                readyTime = 0;
                 m = Regex.Match(l, "connected to (.*) \\(");
                 peerName = m.Success ? m.Groups[1].Value : "your friend";
                 try
                 {
-                    if (bridge != null && !bridge.HasExited)
-                        peerName = SessionPeer(bridge.StartTime.ToUniversalTime().Ticks) ?? peerName;
+                    if (bridge != null)
+                    {
+                        var confirmed = bridge.HasExited ? null : SessionPeer(bridge.StartTime.ToUniversalTime().Ticks);
+                        if (confirmed == null) { RequireRestart("Missing or incorrect transfer receipt."); return; }
+                        peerName = confirmed;
+                    }
                 }
-                catch (Exception) { } // Busy, missing or malformed status. Keep the original display.
-                SetState("Online with " + peerName + ".", true);
+                catch (Exception) { RequireRestart("Cannot verify the bridge receipt."); return; }
+                SetState("Connected to " + peerName + ". Waiting for shared world...", false);
                 if (F<CheckBox>("AutoStart").IsChecked == true && !startedGame) StartGame();
             }
             else if (l.StartsWith("[OFFLINE]"))
             {
                 online = false;
+                readyTime = 0;
                 if (role == "C") playSlot = "";
+                if (restartRequired) return;
                 SetState(role == "H" ? "Waiting for your friend..." : "Connection lost: trying again...", false);
             }
-            else if (role == "C" && l.StartsWith("[save] skipped:")) playSlot = "";
-            else if (role == "C" && (m = Regex.Match(l, @"^\[save\] ready: start the game and load SLOT ([0-9])$")).Success) playSlot = m.Groups[1].Value;
+            else if (l.StartsWith("[network] restart required:") || l.StartsWith("[save] skipped:")) RequireRestart("This pair cannot resume.");
+            else if (role == "C" && (m = Regex.Match(l, @"^\[save\] resumed: same pair, slot ([0-9])$")).Success) playSlot = m.Groups[1].Value;
+            else if (role == "C" && (m = Regex.Match(l, @"^\[save\] ready: wait for ONLINE, then start the game for automatic load of SLOT ([0-9])$")).Success) playSlot = m.Groups[1].Value;
             else if (l.Contains("DIFFERENT MOD VERSIONS")) Fatal("Different mod versions. Install the same Sync Test package on both PCs.");
             else if (l.Contains("DIFFERENT GAME VERSIONS")) Fatal("Different game versions: update the game on both PCs.");
             else if (l.Contains("Wrong password")) Fatal("Wrong password: use the same one on both PCs.");
@@ -464,7 +587,8 @@ namespace NotTheLastCaretaker
         void StopBridge()
         {
             var b = bridge; bridge = null; role = ""; online = false;
-            playSlot = ""; startedGame = false; peerName = ""; bridgeSession = 0;
+            playSlot = ""; startedGame = false; peerName = ""; bridgeSession = receiptTime = readyTime = 0;
+            lastWorld = ""; restartRequired = false;
             if (b == null) return;
             try { if (!b.HasExited) b.Kill(); if (!b.WaitForExit(3000)) return; }
             catch (Exception) { return; }
@@ -491,12 +615,14 @@ namespace NotTheLastCaretaker
             var pending = Path.Combine(dir, "coop_import.txt");
             if (playSlot == "")
             {
+                if (role != "" || restartRequired) throw new IOException("A fresh shared save is required. Reconnect first.");
                 if (File.Exists(request)) throw new IOException("An earlier autoload is pending. Reconnect with the intended save first.");
                 return;
             }
-            if (!online || !Regex.IsMatch(userDir, "^[0-9]{17}$") || !Regex.IsMatch(playSlot, "^[0-9]$"))
+            if (!online || restartRequired || (role != "H" && role != "C") ||
+                !Regex.IsMatch(userDir, "^[0-9]{17}$") || !Regex.IsMatch(playSlot, role == "H" ? "^[0-9A]$" : "^[0-9]$"))
                 throw new IOException("No active save selection. Reconnect first.");
-            var prefix = "slot=" + userDir + "/" + userDir + "_" + playSlot + "\ntime=";
+            var prefix = "slot=" + userDir + "/" + userDir + "_" + (playSlot == "A" ? "AutoSave_0" : playSlot) + "\ntime=";
             var now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
             if (role == "C")
             {
@@ -518,12 +644,14 @@ namespace NotTheLastCaretaker
 
         void StartGame()
         {
+            if (role != "" && (restartRequired || startedGame)) { Log("Stop and reconnect before starting a new game."); return; }
             if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(GameExe)).Length > 0) { Log("The game is already open."); startedGame = true; return; }
             try
             {
                 PrepareAutoload();
                 Process.Start(new ProcessStartInfo(Path.Combine(dir, GameExe)) { WorkingDirectory = dir, UseShellExecute = true });
                 startedGame = true;
+                if (role != "") F<Button>("PlayBtn").IsEnabled = false;
                 Log("Game started.");
             }
             catch (Exception ex) { Log("! Could not start the game: " + ex.Message); }
@@ -571,10 +699,13 @@ namespace NotTheLastCaretaker
                 ip = string.Join(".", Enumerable.Range(0, 4).Select(i => Convert.ToInt32(h.Substring(i * 2, 2), 16).ToString()));
                 return true;
             }
-            m = Regex.Match(t, "^(\\d{1,3}(?:\\.\\d{1,3}){3})(?::(\\d{2,5}))?$");
+            m = Regex.Match(t, @"^([0-9]{1,3}(?:\.[0-9]{1,3}){3})(?::([0-9]{1,5}))?$");
             IPAddress a;
-            if (m.Success && IPAddress.TryParse(m.Groups[1].Value, out a)) { ip = a.ToString(); if (m.Groups[2].Success) port = int.Parse(m.Groups[2].Value); return true; }
-            return false;
+            if (!m.Success || !IPAddress.TryParse(m.Groups[1].Value, out a)) return false;
+            if (m.Groups[2].Success) port = int.Parse(m.Groups[2].Value);
+            if (port < 1 || port > 65535) return false;
+            ip = a.ToString();
+            return true;
         }
 
         void StartDiscovery()
@@ -588,22 +719,71 @@ namespace NotTheLastCaretaker
                 var th = new Thread(Listen) { IsBackground = true };
                 th.Start();
             }
-            catch (SocketException ex) { Log("Friends on the network are not available: " + ex.Message); }
+            catch (SocketException ex)
+            {
+                if (udp != null) udp.Close();
+                udp = null;
+                Log("Friends on the network are not available. Join by address or code. " + ex.Message);
+            }
         }
 
-        string MyState() { return role == "" ? "I" : online ? "O" : role; }
+        // Only an unpaired host accepts a new guest. A broken connection
+        // belongs to the original pair until both sides stop their bridges.
+        string MyState()
+        {
+            if (role == "") return "I";
+            if (restartRequired) return role + "R";
+            if (!online) return bridgeSession == 0 ? role : role + "P";
+            if (lastWorld == "PAUSED") return role + "P";
+            if (lastWorld != "READY") return role + "W";
+            long age = DateTime.UtcNow.Ticks - readyTime;
+            return role + (age >= 0 && age <= ReadyExpiry ? "O" : "P");
+        }
+
+        static string StateLabel(string state)
+        {
+            if (state == "I") return "in the launcher";
+            if (state == "H") return "host, waiting for a guest";
+            if (state == "C") return "guest, connecting";
+            string who = state[0] == 'H' ? "host, " : "guest, ";
+            if (state[1] == 'O') return who + "playing";
+            if (state[1] == 'W') return who + "waiting for both worlds";
+            if (state[1] == 'P') return who + "sync paused";
+            return who + "restart required";
+        }
+
+        // NTLC7 discovery is independent of the TCP bridge and NTLC- address
+        // codes. Older INVITE packets carried a password. Never parse them.
+        string DiscoveryMessage(string recipient)
+        {
+            string state = MyState();
+            if (recipient != null && (state != "H" || !Regex.IsMatch(recipient, @"\A[0-9a-f]{12}\z"))) return null;
+            string msg = string.Join("\t", "NTLC7", recipient == null ? "HELLO" : "INVITE",
+                nonce, CleanName(), state, modVersion, gameBuild, TcpPort.ToString());
+            return recipient == null ? msg : msg + "\t" + recipient;
+        }
+
+        Peer ReadDiscovery(string message, string from)
+        {
+            var f = message.Split('\t');
+            if (f.Length < 8 || f[0] != "NTLC7" || f[2] == nonce || !Regex.IsMatch(f[2], @"\A[0-9a-f]{12}\z")) return null;
+            bool invite = f[1] == "INVITE";
+            if (invite ? f.Length != 9 || f[8] != nonce || f[4] != "H" : f.Length != 8 || f[1] != "HELLO") return null;
+            if (!Regex.IsMatch(f[3], @"\A[\p{L}\p{N} _.-]{1,20}\z") || !Regex.IsMatch(f[4], @"\A(?:I|[HC][WOPR]?)\z")
+                || !Regex.IsMatch(f[5], @"\A(?:none|[0-9A-F]{8})\z") || !Regex.IsMatch(f[6], @"\A[0-9]{1,19}\z")) return null;
+            int port;
+            if (!int.TryParse(f[7], out port) || port < 1 || port > 65535) return null;
+            return new Peer { Nonce = f[2], Name = f[3], State = f[4], Mod = f[5], Game = f[6],
+                Ip = from, Port = port, Seen = DateTime.UtcNow, Invitation = invite };
+        }
 
         void Announce()
         {
             if (udp == null) return;
-            var msg = string.Join("\t", "NTLC1", "HELLO", nonce, B64(CleanName()), MyState(), modVersion, gameBuild, TcpPort.ToString());
-            var data = Encoding.UTF8.GetBytes(msg);
+            var data = Encoding.UTF8.GetBytes(DiscoveryMessage(null));
             var targets = LocalAddresses().Select(a => a.Item2).Concat(new[] { IPAddress.Broadcast }).Distinct();
             foreach (var t in targets) { try { udp.Send(data, data.Length, new IPEndPoint(t, UdpPort)); } catch (Exception) { } }
         }
-
-        static string B64(string s) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(s)); }
-        static string UnB64(string s) { try { return Encoding.UTF8.GetString(Convert.FromBase64String(s)); } catch (FormatException) { return "?"; } }
 
         void Listen()
         {
@@ -613,47 +793,60 @@ namespace NotTheLastCaretaker
                 byte[] d;
                 try { d = udp.Receive(ref any); } catch (Exception) { return; }
                 if (d.Length > 600) continue;
-                var f = Encoding.UTF8.GetString(d).Split('\t');
-                if (f.Length < 3 || f[0] != "NTLC1" || f[2] == nonce) continue;
-                var from = any.Address.ToString();
-                if (f[1] == "HELLO" && f.Length >= 8)
-                {
-                    var p = new Peer { Nonce = f[2], Name = UnB64(f[3]), State = f[4], Mod = f[5], Game = f[6], Ip = from, Seen = DateTime.UtcNow };
-                    int.TryParse(f[7], out p.Port);
-                    lock (peerLock) peers[p.Nonce] = p;
-                }
-                else if (f[1] == "INVITE" && f.Length >= 7 && f[6] == nonce)
-                {
-                    string name = UnB64(f[3]), pass = UnB64(f[5]); int port; int.TryParse(f[4], out port);
-                    win.Dispatcher.BeginInvoke(new Action(() => OnInvite(from, name, port, pass)));
-                }
+                var p = ReadDiscovery(Encoding.UTF8.GetString(d), any.Address.ToString());
+                if (p == null) continue;
+                lock (peerLock) peers[p.Nonce] = p;
+                if (p.Invitation) win.Dispatcher.BeginInvoke(new Action(() => OnInvite(p)));
             }
         }
 
-        bool asking;
-        void OnInvite(string ip, string name, int port, string pass)
+        bool Available(Peer p, string state)
         {
-            if (role != "" || asking) return;
+            if (restartRequired || p.State != state || Problem(p) != null) return false;
+            Peer current;
+            lock (peerLock)
+                return peers.TryGetValue(p.Nonce, out current) && current.State == state && current.Ip == p.Ip
+                    && current.Port == p.Port && current.Name == p.Name && Problem(current) == null
+                    && (DateTime.UtcNow - current.Seen).TotalSeconds <= 7;
+        }
+
+        bool asking;
+        void OnInvite(Peer p)
+        {
+            if (role != "" || asking || !Available(p, "H")) return;
             asking = true;
-            Log("Invite from " + name + " (" + ip + ").");
-            win.Activate();
-            var r = MessageBox.Show(win, name + " invites you to play together. Join now?", "Not the Last Caretaker", MessageBoxButton.YesNo);
-            asking = false;
-            if (r != MessageBoxResult.Yes || role != "") return;
-            F<TextBox>("Password").Text = pass;
-            F<TextBox>("JoinAddress").Text = ip;
-            Join(ip, port <= 0 ? TcpPort : port, pass);
+            try
+            {
+                Log("Invite from " + p.Name + " (" + p.Ip + ").");
+                win.Activate();
+                var r = MessageBox.Show(win, p.Name + " (" + p.Ip + ") invites you to play. Fill in the address?\n\n"
+                    + "Check the address with your friend. Enter the password you agreed privately, then click Join.",
+                    "Not the Last Caretaker", MessageBoxButton.YesNo);
+                if (r == MessageBoxResult.Yes) AcceptInvite(p);
+            }
+            finally { asking = false; }
+        }
+
+        void AcceptInvite(Peer p)
+        {
+            if (!p.Invitation || role != "" || !Available(p, "H")) return;
+            F<TextBox>("JoinAddress").Text = p.Ip + (p.Port == TcpPort ? "" : ":" + p.Port);
+            F<TextBox>("Password").Focus();
+            F<TextBox>("Password").SelectAll();
         }
 
         void Invite(Peer p)
         {
-            // addressed to that launcher only, sent to it and to the whole network (two launchers on one PC share the port)
-            var msg = string.Join("\t", "NTLC1", "INVITE", nonce, B64(CleanName()), TcpPort.ToString(), B64(F<TextBox>("Password").Text.Trim()), p.Nonce);
+            if (udp == null || !Available(p, "I")) return;
+            var msg = DiscoveryMessage(p.Nonce);
+            if (msg == null) return;
             var data = Encoding.UTF8.GetBytes(msg);
-            var targets = new[] { IPAddress.Parse(p.Ip) }.Concat(LocalAddresses().Select(a => a.Item2)).Concat(new[] { IPAddress.Broadcast }).Distinct();
-            int sent = 0;
-            foreach (var t in targets) { try { udp.Send(data, data.Length, new IPEndPoint(t, UdpPort)); sent++; } catch (Exception) { } }
-            Log(sent > 0 ? "Invite sent to " + p.Name + "." : "! Invite not sent.");
+            try
+            {
+                udp.Send(data, data.Length, new IPEndPoint(IPAddress.Parse(p.Ip), UdpPort));
+                Log("Invite sent to " + p.Name + ". Share the password privately.");
+            }
+            catch (SocketException) { Log("! Invite not sent."); }
         }
 
         string Problem(Peer p)
@@ -677,7 +870,7 @@ namespace NotTheLastCaretaker
             foreach (var p in list)
             {
                 var problem = Problem(p);
-                string what = p.State == "H" ? "hosting a game" : p.State == "C" ? "joining someone" : p.State == "O" ? "playing" : "in the launcher";
+                string what = StateLabel(p.State);
                 var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
                 row.ColumnDefinitions.Add(new ColumnDefinition());
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -686,12 +879,13 @@ namespace NotTheLastCaretaker
                 texts.Children.Add(new TextBlock
                 {
                     Text = p.Ip + "   \u00b7   " + what + (problem != null ? "   \u00b7   " + problem : ""),
+                    TextWrapping = TextWrapping.Wrap,
                     Foreground = (Brush)win.FindResource(problem != null ? "Warn" : "Muted"), FontSize = 13, Margin = new Thickness(0, 2, 0, 0)
                 });
                 row.Children.Add(texts);
                 Button b = null;
-                if (p.State == "H" && role == "") { b = new Button { Content = "Join" }; var pp = p; b.Click += (s, e) => TryJoinPeer(pp); }
-                else if (role == "H" && !online && p.State == "I") { b = new Button { Content = "Invite" }; var pp = p; b.Click += (s, e) => Invite(pp); }
+                if (!restartRequired && p.State == "H" && role == "") { b = new Button { Content = "Join" }; var pp = p; b.Click += (s, e) => TryJoinPeer(pp); }
+                else if (MyState() == "H" && p.State == "I") { b = new Button { Content = "Invite" }; var pp = p; b.Click += (s, e) => Invite(pp); }
                 if (b != null)
                 {
                     b.Style = (Style)win.FindResource("Small");
@@ -707,10 +901,9 @@ namespace NotTheLastCaretaker
 
         void TryJoinPeer(Peer p)
         {
-            var problem = Problem(p);
-            if (problem != null) { MessageBox.Show(win, "You can't join " + p.Name + ": " + problem + ". Both players need the same versions.", "Not the Last Caretaker"); return; }
-            F<TextBox>("JoinAddress").Text = p.Ip;
-            Join(p.Ip, p.Port <= 0 ? TcpPort : p.Port, F<TextBox>("Password").Text.Trim());
+            if (role != "" || !Available(p, "H")) return;
+            F<TextBox>("JoinAddress").Text = p.Ip + (p.Port == TcpPort ? "" : ":" + p.Port);
+            Join(p.Ip, p.Port, F<TextBox>("Password").Text.Trim());
         }
 
         // ---------------------------------------------------------------- local logs
@@ -738,18 +931,72 @@ namespace NotTheLastCaretaker
                     var e = z.CreateEntry(name);
                     using (var w = new StreamWriter(e.Open(), new UTF8Encoding(false))) w.Write(text);
                 };
-                Func<string, string> read = f =>
+                var account = new Regex(@"(?<!\d)\d{17}(?!\d)");
+                var userPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                Func<string, string> scrub = line =>
                 {
-                    using (var st = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (var rd = new StreamReader(st)) return rd.ReadToEnd();
+                    string local = string.IsNullOrEmpty(userPath) ? line :
+                        line.Replace(userPath, "%USERPROFILE%").Replace(userPath.Replace('\\','/'), "%USERPROFILE%");
+                    return account.Replace(ip.Replace(local, "x.x.x.x"), "<account>");
                 };
-                add("launcher.txt", ip.Replace(launcherLog ?? "", "x.x.x.x"));
-                var ue = Path.Combine(gameDir, "ue4ss", "UE4SS.log");
-                if (File.Exists(ue)) add("UE4SS.log", ip.Replace(read(ue), "x.x.x.x"));
-                foreach (var kind in new[] { "in", "out" })
+                // A long night can produce hundreds of MB of telemetry. Stream
+                // one line at a time, and leave the network files untouched.
+                Action<string, string, bool> include = (name, path, wire) =>
                 {
-                    var f = new DirectoryInfo(gameDir).GetFiles("coop_" + kind + "_*.log").OrderByDescending(x => x.LastWriteTime).FirstOrDefault();
-                    if (f != null) add("coop_" + kind + ".log", read(f.FullName));
+                    if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+                    using (var input = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var reader = new StreamReader(input))
+                    using (var w = new StreamWriter(z.CreateEntry(name).Open(), new UTF8Encoding(false)))
+                    {
+                        w.NewLine = "\n";
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
+                        {
+                            if (!wire) { w.WriteLine(scrub(line)); continue; }
+                            if (line.StartsWith("s7\t", StringComparison.Ordinal))
+                            {
+                                string op = line.Length >= 5 && line[4] == '\t' && "BGHRX".IndexOf(line[3]) >= 0
+                                    ? line[3].ToString() : "?";
+                                w.WriteLine("s7\t" + op + "\t<session>");
+                                continue;
+                            }
+                            int pos = line.LastIndexOf("\t@7", StringComparison.Ordinal);
+                            if (pos >= 0 && line.Length - pos <= 19) line = line.Substring(0, pos);
+                            // Cargo, recycler and extended removal records also
+                            // carry the transfer ID. Keep p6 image fingerprints.
+                            int key = line.StartsWith("m7\t", StringComparison.Ordinal) ||
+                                line.StartsWith("i7\t", StringComparison.Ordinal) ? 2 :
+                                line.StartsWith("D\t", StringComparison.Ordinal) ? 4 : -1;
+                            if (key >= 0)
+                            {
+                                string[] fields = line.Split('\t');
+                                if (fields.Length > key)
+                                {
+                                    fields[key] = "<session>";
+                                    line = string.Join("\t", fields);
+                                }
+                            }
+                            w.WriteLine(line);
+                        }
+                    }
+                };
+                add("launcher.txt", scrub(launcherLog ?? ""));
+                include("UE4SS.log", Path.Combine(gameDir, "ue4ss", "UE4SS.log"), false);
+                // Never mix the inbound traffic of one run with another run.
+                var paired = new DirectoryInfo(gameDir).GetFiles("coop_in_*.log")
+                    .Select(f => Regex.Match(f.Name, @"\Acoop_in_([1-9][0-9]{17,18})\.log\z"))
+                    .Where(m => m.Success).Select(m => m.Groups[1].Value)
+                    .OrderByDescending(x => x.Length).ThenByDescending(x => x, StringComparer.Ordinal);
+                foreach (string id in paired)
+                {
+                    var incoming = new FileInfo(Path.Combine(gameDir, "coop_in_" + id + ".log"));
+                    var outgoing = new FileInfo(Path.Combine(gameDir, "coop_out_" + id + ".log"));
+                    if (!incoming.Exists || !outgoing.Exists ||
+                        ((incoming.Attributes | outgoing.Attributes) & FileAttributes.ReparsePoint) != 0 ||
+                        (incoming.Length == 0 && outgoing.Length == 0)) continue;
+                    include("coop_in.log", incoming.FullName, true);
+                    include("coop_out.log", outgoing.FullName, true);
+                    break;
                 }
             }
             return zip;

@@ -156,7 +156,7 @@ class Probe
             if(row.StartsWith("Waiting for your friend")) last="listening";
             if(row.StartsWith("Connecting to ")) last="connecting";
             if(row.StartsWith("[save] ready:")) { last="ready"; Console.WriteLine("READY"); }
-            if(row.StartsWith("[save] skipped:")) { last="skipped"; Console.WriteLine("SKIPPED"); }
+            if(row.StartsWith("[save] resumed:")) Console.WriteLine("RESUMED");
             if(row.StartsWith("[network]")) { last="network"; retries++; }
             Call("OnBridgeLine", row);
             if(row.StartsWith("[ONLINE]"))
@@ -165,7 +165,10 @@ class Probe
                 Check((bool)Get("online"),"launcher did not see online");
                 var peer=(string)Get("peerName");
                 var disk=File.ReadAllLines(PathHere("coop_session.txt"));
-                Check(disk.Length==2 && disk[0].EndsWith(" "+role+" 1"),"online file");
+                Check(disk.Length==4 && disk[3]=="L7 "+online && disk[0].EndsWith(" "+role+" 1"),"online file");
+                Check(System.Text.RegularExpressions.Regex.IsMatch(disk[2],
+                    @"\AST7 [a-f0-9]{32} [a-f0-9]{32} [0-9A]\z") &&
+                    disk[2].EndsWith(" "+(string)Get("playSlot")),"transfer receipt");
                 Check(disk[1]==Peer(),"native peer encoding");
                 Console.WriteLine("ONLINE nickUI="+(peer==Peer()?"ok":"different")+" nickDisk=ok seq="+online+" slot="+(string)Get("playSlot"));
             }
@@ -189,6 +192,18 @@ class Probe
         }
         Console.WriteLine(expected?"UP":"DOWN");
     }
+    static void WaitForRefusal()
+    {
+        var timer=Stopwatch.StartNew();
+        while(!(bool)Get("restartRequired"))
+        {
+            Drain();
+            Check(timer.ElapsedMilliseconds<17000,"refusal timeout");
+            Thread.Sleep(20);
+        }
+        Check(!up && !(bool)Get("online"),"continued after incompatible load");
+        Console.WriteLine("REFUSED");
+    }
     [STAThread]
     static int Main(string[] args)
     {
@@ -198,7 +213,7 @@ class Probe
             dir=Environment.CurrentDirectory; mode=args[1]; role=args[2]; port=args[3]; slot=args[4];
             race=args[5]=="race"; wide=args[5]=="wide";
             Check((mode=="ps5" || mode=="ps7") && (role=="C" || role=="H") &&
-                  (slot=="3" || slot=="N") && int.Parse(port).ToString()==port, "arguments");
+                  (slot=="3" || slot=="A") && int.Parse(port).ToString()==port, "arguments");
             Check(File.Exists(PathHere("only.fixture")) && !File.Exists(PathHere("VoyageSteam-Win64-Shipping.exe")),"folder");
             Setup();
             if (race) { TestProfileChange(); return 0; }
@@ -207,6 +222,7 @@ class Probe
             while((cmd=Console.ReadLine())!=null)
             {
                 if(cmd=="up") WaitFor(true);
+                else if(cmd=="refuse") WaitForRefusal();
                 else if(cmd=="down") WaitFor(false);
                 else if(cmd=="prepare") { Drain(); Call("PrepareAutoload"); Console.WriteLine("PREPARED"); }
                 else if(cmd=="close")

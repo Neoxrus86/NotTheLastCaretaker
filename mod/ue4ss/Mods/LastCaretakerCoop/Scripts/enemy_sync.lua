@@ -7,11 +7,14 @@
 -- N epoch seq id birthSeq: repeated for 8 updates after a verified native
 -- birth only. R epoch seq id birthSeq status: bounded guest readback.
 -- M = host has confirmed a sustained close encounter on a late join.
+-- An M ending in "r" is only for a continuously tracked pair after a
+-- transport reset. It can never authorize creation or a natural match.
 -- T = linked guest particle died in an independently observed contact.
 -- Optional Y/Z echo and four extra S fields on tracked Night paths.
 -- A fifth field is allowed only on proven, initially distant saved lives.
 local Motion = require("swarm_motion")
 local Recheck = require("night_recheck")
+local Claim = require("night_claim")
 local History = require("swarm_history")
 local Match = require("swarm_match")
 local E = {}
@@ -65,13 +68,35 @@ local function passesClear(p,t,x,len2,r)
 end
 local function steer(self,now,obs,a,p,r,gap)
   local peer,origin=self.mate,obs.origin
-  if not origin or not peer or not obs.clean or now-r.t>.36 or gap>=6400^2 then return false end
+  if not origin or not peer or peer.blockContact or not obs.clean or now<r.t or now-r.t>.36
+      or self.damage[a.slot] or self.spawnFault or gap>=6400^2 then return false end
   -- Large, sustained errors can happen on opposite sides of a quay. Only
   -- attempt a long approach when the nearby players share one spawn source.
   local long=gap>=1400^2
   if long and (not flag(self.a.shared) or now-a.drift<.45 or a.count<8 or (r.seen or 0)<6) then return false end
   local margin=long and 650 or 450
   return passesClear(p,r.p,peer,gap,margin) and passesClear(p,r.p,origin,gap,margin)
+      and (not peer.reported or passesClear(p,r.p,peer.reported,gap,margin))
+end
+-- A lagging replica may be pinned to a surface even with its velocity
+-- pointed toward the host. Require multiple clean, timed observations of
+-- the same clear path before adding one bounded displacement per sample.
+local function approach(self,now,obs,a,p,r,step,gap)
+  local mate,track=self.mate,a.approach
+  a.approach=nil
+  if not self.v.approach or self.spawnFault or self.damage[a.slot] or not mate or not mate.actor or not mate.owner
+      or not self.stats or self.stats.groups~=1 or self.stats.unknown~=0 or obs.groups~=1 or obs.unknown~=0
+      or not self.atB or now<self.atB or now-self.atB>3.15 or not flag(self.a.shared)
+      or a.count<8 or (r.seen or 0)<6 or step<.035 or step>.48 or r.seq-a.seq>5
+      or not Motion.age(self.motion,now,r) or not Motion.corridor(p,r.p,obs.origin,mate) then return false end
+  if not track or track.actor~=mate.actor or track.owner~=mate.owner
+      or dist(track.host,r.p)>math.min(390,40+1200*step)^2 or dist(a.prev,p)>math.min(430,90+1200*step)^2 then
+    track={actor=mate.actor,owner=mate.owner,count=0,start=now}
+  end
+  track.host,track.count=r.p,track.count+1
+  a.approach=track
+  if track.count<3 or now-track.start<(gap>=1400^2 and .45 or .17) then return false end
+  return self.v:approach(a.slot,a.stamp,p,r.p,step,mate)
 end
 -- The ordinary solver must not push a Night across either player when
 -- exact playback declined. For a verified close encounter on the guest's
@@ -100,8 +125,13 @@ function E:reset(host)
   self.calls=self.calls or {}
   self.contacts,self.mate,self.fastUntil,self.contactKills,self.origin={},nil,0,0,nil
   self.drops=nil
+  self.replacements={seen=0,exact=0,sent=0}
+  self.queuedNight={}
+  self.queuedCount={seen=0,held=0,active=0,returned=0,sent=0}
+  self.descents={}
   self.heldTouch={}
-  self.motion,self.driven,self.lastMotionScan={},0,nil
+  self.motion,self.driven,self.lastMotionScan,self.approaches={},0,nil,0
+  self.advanceFrames,self.slowUntil=0,nil
   self.play,self.playAt,self.frameMoves,self.frameCount,self.frameCost=nil,nil,0,0,0
   self.readyAt,self.atB,self.postKill,self.confirmed=nil,nil,{},0
   self.residual,self.closeError,self.farError=newError(),newError(),newError()
@@ -132,7 +162,18 @@ function E:trackingInitial(now)
   local o=self.a.initial
   return o and o.raw and (next(o.bySlot) or o.recheck or not o.arena and now-o.start<75) and now>=o.at and now-o.at<.6
 end
+-- A spawn without a readable result is normally ignored outside initial
+-- tracking. Veto only the new replacement proof for this observation.
+function E:uncertainSpawn()
+  if self.host then self.replacements.blind=self.seq end
+end
 function E:spawnEvent(slot)
+  if self.host then
+    if not slot then self:uncertainSpawn() end
+    if slot then self.queuedNight[slot]=nil end
+    local a=slot and self.localIds[slot]
+    if a and a.transition then a.transition.births=a.transition.births+1 end
+  end
   if self.v.spawnEvent then self.v:spawnEvent(slot) end
   if self.a.peer then
     local now=self.a.now()
@@ -144,12 +185,21 @@ end
 -- particles from the callback and never transmit a key supplied by the peer.
 function E:hit(slot)
   if not self.applying then
+    self.queuedNight[slot]=nil
     self.damage[slot]=self.a.now()
     if self.a.initial then self.a.initial:hit(slot) end
   end
 end
 function E:death(slot,evidence)
   if self.applying then return end
+  local q=self.host and self.queuedNight[slot]
+  if q then
+    -- A second physical return is allowed only with a single BP
+    -- strictly after the scan that observed the reserved key.
+    if (evidence=="event" or evidence=="player") and not q.after then
+      q.after=self.a.now()
+    else self.queuedNight[slot]=nil end
+  end
   if self.history then self.history:event(self.v,slot,self.a.now(),evidence) end
   local sound=true
   if evidence=="player" or evidence=="event" then
@@ -165,6 +215,20 @@ function E:death(slot,evidence)
   if self.host then
     local a=self.localIds[slot]
     if a and a.life and evidence~="counter" and self.v.sameLife and not self.v:sameLife(slot,a.life,self.dead[slot]~=nil) then sound=false end
+    if a and a.life and a.id<=Match.base and a.p.kind==NIGHT then
+      -- Record the original generation only at an actual BP event before
+      -- its first keyed replacement. A second event invalidates the pair.
+      local prior=a.transition
+      if evidence=="event" or evidence=="player" then
+        if prior then prior.bad=true
+        elseif sound and self.v.sameLife and self.v:sameLife(slot,a.life,true) and self.history
+            and now>=a.t and now-a.t<.50 then
+          a.transition={life=a.life,id=a.id,seq=self.seq,epoch=self.epoch,birth=a.birth,
+            at=now,births=0,arena=self.history.arena,record=self.history.ids[a.id],
+            notice=self.receipts[a.id],evidence=evidence}
+        end
+      elseif prior and prior.births>0 then prior.bad=true end
+    end
     if a and now-a.t<0.55 and a.seen>=2 then id=a.id end
   else
     for key,link in pairs(self.links) do
@@ -210,11 +274,13 @@ function E:death(slot,evidence)
       if last and last.kind==NIGHT then self.a.localLoot(last,now) end
     end
     self.dead[slot]={id=id,at=now,impact=impact,proof=trusted,evidence=evidence or "event",hit=self.damage[slot] and now-self.damage[slot]<0.6}
-    -- On the guest, scan the one-use native contact at the next game tick.
+    -- Scan verified contacts and attributed deaths at the next game tick.
     -- Movement is queued after W.tick. Waiting for the 10 Hz timer could put
     -- a subsequent large step in front of this death on the ordered stream.
     -- Coalesce a swarm into one scan. Never send or remove inside the hook.
-    if not self.host and evidence=="touch" and impact then self.nextScan=math.min(self.nextScan,now) end
+    if not self.host and (evidence=="touch" and impact or evidence=="player" and self.stamped[id]) then
+      self.nextScan=math.min(self.nextScan,now)
+    end
   end
 end
 function E:emit(op,a,v)
@@ -237,7 +303,7 @@ function E:emit(op,a,v)
       return
     end
   end
-  self.a.send("j",op,self.epoch,self.seq,a.id,p.kind,string.format("%.0f",p.x),
+  self.a.send("j",op,self.epoch,op=="K" and a.frame or self.seq,a.id,p.kind,string.format("%.0f",p.x),
     string.format("%.0f",p.y),string.format("%.0f",p.z))
 end
 -- Record two successive observations of the exact guest attractor.
@@ -326,6 +392,145 @@ local function fromFrame(self,a,seq,impact,now,p,home,applying)
       and dist(home,p)>265^2) then return false end
   return true
 end
+-- A previously bound Night can drift outside the 23 m late-join radius
+-- while the transport is down. Renew the old ID only within the normal
+-- 32 m tracking envelope. This offer cannot spend a guest spawn slot.
+local function resumeOffer(self,a,slot,obs,now)
+  local m=self.mate
+  local h=a.reused and self.history and self.history.ids[a.id]
+  return h and h.slot==slot and h.life==a.life and h.epoch==self.epoch and not h.event
+      and h.at==now and now>=h.live and now-h.live<=15 and obs.groups==1 and obs.unknown==0
+      and m and m.actor and m.owner and not m.blockContact and pos(m.reported)
+      and dist(m,a.p)<3200^2 and dist(m.reported,a.p)<3200^2 and self.v:sameLife(slot,a.life)
+end
+-- Recycled indices never prove a death on their own. The view sets
+-- replaces only on one clean BP -> keyed spawn -> new Night generation.
+-- Count that evidence even without a guest. Authorize only the original
+-- acknowledged binding and never the occupant now using the same index.
+local function replacementProof(self,now,obs,a,d,steps)
+  if not a or a.id>Match.base or a.p.kind~=NIGHT or a.id~=d.id then return end
+  local stats,proof=self.replacements,a.transition
+  if not proof or proof.bad or stats.blind==proof.seq or proof.births~=1 or not proof.life or proof.life~=a.life or proof.id~=a.id
+      or proof.epoch~=self.epoch or proof.seq+steps~=self.seq or now<proof.at or now-proof.at>=.50
+      or now<a.t or now-a.t>=.60 or now<d.at or now-d.at>=.56
+      or not obs.clean or obs.unknown~=0 or obs.groups~=1 then return end
+  return proof
+end
+local function previousBinding(self,k,a,proof)
+  local h,r,t=self.history,proof.record,proof.notice
+  -- The timer watch is guest-only. The host must be in an active H link.
+  if not h or not h.host or not h.arena or proof.arena~=h.arena or not enabled(self) or not flag(self.a.hostOnline)
+      or not r or not t or not a.birth or proof.birth~=a.birth or a.reply~="bound" or a.seen<6
+      or r.epoch~=self.epoch or r.life~=a.life or r.id~=a.id or r.slot~=k or r.birth~=a.birth
+      or not r.event or r.event>proof.at or proof.at-r.event>.05 or r.event<r.at or r.event-r.at>=.50
+      or self.receipts[a.id]~=t or t.done or t.birth~=a.birth or h.ids[a.id] or h.slots[k] or h.dead[a.id]
+      or self.claims[a.id] or a.claimed or a.missing or self.postKill[k] then return end
+  return proof.evidence
+end
+local function changedLife(self,k,p,current,proof)
+  return p and p.kind==NIGHT and p.replaces==proof.life and p.life and p.life~=proof.life
+      and self.v:sameLife(k,p.life) and (not current or current.life==p.life and current.id~=proof.id)
+end
+local function replacedNight(self,now,obs,k,a,d,p,current)
+  if not p or not a or a.id>Match.base or a.p.kind~=NIGHT or a.id~=d.id then return end
+  local stats=self.replacements
+  stats.seen=stats.seen+1
+  local proof=replacementProof(self,now,obs,a,d,1)
+  if not proof or obs.disputed and obs.disputed[k] or not p.born
+      or not changedLife(self,k,p,current,proof) then return end
+  stats.exact=stats.exact+1
+  return previousBinding(self,k,a,proof)
+end
+-- No message, receipt or change to the active list at the disputed read.
+-- Keep exactly one follow-up, including for evidence counts without a peer.
+local function holdQueued(self,now,obs,k,a,d)
+  local stats=self.queuedCount
+  stats.seen=stats.seen+1
+  local q=obs.queued and obs.queued[k]
+  local proof=q and replacementProof(self,now,obs,a,d,1)
+  if not proof or not q.reserved or q.life~=proof.life or not q.tid or not self.history
+      or proof.arena~=self.history.arena or not flag(self.a.hostOnline) or not enabled(self)
+      or self.v:sameLife(k,a.life,true) or dist(obs.origin,a.p)>=RADIUS^2 then return end
+  self.queuedNight[k]={a=a,d=d,proof=proof,seq=self.seq,at=now,bound=previousBinding(self,k,a,proof)}
+  stats.held=stats.held+1
+end
+local function verifyQueued(self,now,obs,k,q,current)
+  local a,d=q.a,q.d
+  local proof=replacementProof(self,now,obs,a,d,2)
+  if not proof or proof~=q.proof or q.seq+1~=self.seq or self.replacements.blind==q.seq
+      or now<=q.at or now-q.at>=.36 or self.dead[k] or self.localIds[k] or self.damage[k]
+      or obs.disputed and obs.disputed[k] or self.v:sameLife(k,proof.life,true)
+      or dist(obs.origin,a.p)>=RADIUS^2 or not self.history or proof.arena~=self.history.arena then return end
+  local p,kind=obs.members[k]
+  if p then
+    if q.after or p.born or not obs.activated or obs.activated[k]~=proof.life
+        or not changedLife(self,k,p,current,proof) then return end
+    kind="active"
+  else
+    if current or not q.after or q.after<=q.at or q.after>now or not obs.returned
+        or obs.returned[k]~=proof.life then return end
+    kind="returned"
+  end
+  local stats=self.queuedCount
+  stats[kind]=stats[kind]+1
+  if q.bound and previousBinding(self,k,a,proof)==q.bound then return kind end
+end
+-- Diagnostic only. liveLoss already requires a paired G event 0 and R lost
+-- on a bound life, renewed by the host's normal identity and continuity checks.
+-- Count actual observations, never infer damage, removal or a new target here.
+local function nightGap(self,a,now,slot,ending)
+  local loss,m,h=a.liveLoss,self.mate,self.history
+  if not loss or loss.finished then return end
+  local q=loss.watch
+  local r=h and h.ids[a.id]
+  if not ending and not (r and r==h.slots[slot] and r.slot==slot and r.life==loss.life
+      and r.epoch==loss.epoch and r.birth==loss.birth and not r.event and r.at==now and r.live==now
+      and loss.t==now and a.notice and a.notice==a.lostEvent and a.reply=="bound"
+      and a.p.kind==NIGHT and not self.damage[slot] and not self.dead[slot]
+      and m and m.actor and m.owner and pos(m.reported) and not m.blockContact
+      and (not q or q.actor==m.actor and q.owner==m.owner and now>q.last and now-q.last<=.4)) then
+    ending="unverified"
+  end
+  if ending then
+    loss.finished,loss.watch=true,nil
+    if q and q.warned then
+      self.a.log(("enemy7 Night gap end id=%d birth=%d observed=%.2f reason=%s"):format(
+        loss.id,loss.birth,q.last-q.start,ending))
+    end
+    return
+  end
+  if not q then
+    q={actor=m.actor,owner=m.owner,start=now}
+    loss.watch=q
+  end
+  q.last=now
+  if q.warned then return end
+  if dist(a.p,m)>320^2 or dist(a.p,m.reported)>320^2 then
+    q.start,q.frames,q.target=nil,nil,nil
+    return
+  end
+  q.start=q.start or now
+  q.frames=(q.frames or 0)+1
+  q.target=(q.target or 0)+(a.contact==now and 1 or 0)
+  if now-q.start>=5.2 and q.frames>=14 then
+    q.warned=true
+    self.a.log(("enemy7 confirmed Night gap id=%d birth=%d seconds=%.2f frames=%d target=%d"):format(
+      loss.id,loss.birth,now-q.start,q.frames,q.target))
+  end
+end
+
+local function emitDeath(self,now,a,d,prior,delay)
+  self:emit("D",a)
+  if a.liveLoss then pcall(nightGap,self,a,now,nil,"death") end
+  if prior then
+    self.history:receipt(a.id,now)
+    local stats=delay and self.queuedCount or self.replacements
+    stats.sent=stats.sent+1
+    self.a.log("enemy7 replaced Night old id="..a.id..(delay and " queued="..delay or ""))
+  end
+  self.declared=self.declared+1
+  self.a.log("enemy3 host native death id="..a.id.." type="..a.p.kind.." via="..(prior or d.evidence).." damageEvent="..tostring(not not d.hit))
+end
 function E:publish(now,obs,rows,types)
   self.seq=self.seq+1
   local alive,old={},self.localIds
@@ -351,7 +556,7 @@ function E:publish(now,obs,rows,types)
         if self.nextId>=Match.base then return end
         self.nextId=self.nextId+1
       end
-      a={id=prior or self.nextId,seen=0,life=r.p.life}
+      a={id=prior or self.nextId,seen=0,life=r.p.life,reused=prior and prior<=Match.base}
       if a.id<=Match.base and self.seq>=4 and enabled(self) and obs.clean and r.p.kind==NIGHT and r.p.born and r.p.life
           and (not self.a.peer or (self.mate and dist(self.mate,r.p)<3200^2)) then
         a.birth=self.seq
@@ -370,6 +575,9 @@ function E:publish(now,obs,rows,types)
           and r.p.life==a.life and enabled(self) and obs.clean and obs.unknown==0 and obs.groups==1
           and now>=ext.t and now-ext.t<=.4 and a.missing and now-a.missing<100
           and self.v.sameLife and self.v:sameLife(r.slot,a.life) and dist(self.mate,r.p)<2250^2) then
+        if ext.watch then
+          pcall(nightGap,self,a,now,nil,a.missing and now-a.missing>=100 and "limit" or "interrupted")
+        end
         a.liveLoss,ext=nil,nil
       else
         local clear=dist(self.mate,r.p)>320^2
@@ -383,6 +591,7 @@ function E:publish(now,obs,rows,types)
        and r.p.kind==NIGHT and dist(self.mate,r.p)>320^2 and dist(self.mate,r.p)<2250^2 then
       self.nextId=self.nextId+1
       self.a.log("enemy5 survivor reoffer prior="..a.id.." new="..self.nextId)
+      if ext then pcall(nightGap,self,a,now,nil,"offer") end
       a={id=self.nextId,seen=0,life=r.p.life,repaired=true}
     end
     a.t,a.p,a.seen=now,point(r.p),a.seen+1
@@ -401,29 +610,37 @@ function E:publish(now,obs,rows,types)
         if not ok then a.firstTouch,a.proof=nil,nil end
       end
       if seen or a.firstTouch or a.proof then witness(self,a,r.p,obs,now,seen) end
-      -- The TCP link may open several seconds before the guest processes B.
-      -- An A for this epoch proves that the guest has begun following the
-      -- stream. Let it collect a full history before offering an existing life.
-      if not a.birth and a.seen>=6 and self.seq>=7 and Match.ready(self,a.id,now)
-          and self.firstGuestFrame and self.seq-self.firstGuestFrame>=5 then
-        a.birth,a.late=self.seq,true
-        self.birthSent=self.birthSent+1
-      end
     else
       a.firstTouch,a.proof=nil,nil
+    end
+    if a.liveLoss then pcall(nightGap,self,a,now,r.slot) end
+    -- The TCP link may open several seconds before the guest processes B.
+    -- An A for this epoch proves that the guest has begun following the
+    -- stream. Let it collect a full history before offering an existing life.
+    if not a.birth and (near or a.reused) and r.p.kind==NIGHT and obs.clean and a.life
+        and a.seen>=6 and self.seq>=7 and self.firstGuestFrame and self.seq-self.firstGuestFrame>=5
+        and enabled(self) and Match.ready(self,a.id,now) and (near or resumeOffer(self,a,r.slot,obs,now)) then
+      a.birth,a.late,a.resumeOnly=self.seq,true,not near
+      self.birthSent=self.birthSent+1
     end
     -- Sub-second steps close to a player. Stagger the rest during combat.
     local announce=a.birth and self.seq-a.birth<8 and not a.reply
     if not self.a.peer or not a.wire or near or announce or now-a.wire>=.33
        or r.d<1400^2 or self.mate and dist(self.mate,r.p)<3200^2 then
-      self:emit("S",a,self.a.motion and near and obs.clean and a.life and r.p.velocity)
+      -- Keep the existing wire cadence at distance. A previously bound
+      -- Night still needs a host timestamp for guarded drift recovery.
+      local timed=near or a.reply=="bound" and self.mate and not self.mate.blockContact
+          and r.p.kind==NIGHT and dist(self.mate,r.p)<6400^2
+      self:emit("S",a,self.a.motion and timed and obs.clean and a.life and r.p.velocity)
       trackFrame(self,a,obs,now,r.slot)
+      if self.a.peer and a.p.kind==NIGHT then Claim.record(self,a,obs,r.slot,now) end
       a.wire=now
     else
       a.frames=nil
     end
     if a.birth and self.seq-a.birth<8 and not a.reply and enabled(self) and Match.ready(self,a.id,now) then
-      self.a.send("j",a.late and "M" or "N",self.epoch,self.seq,a.id,a.birth)
+      if a.resumeOnly then self.a.send("j","M",self.epoch,self.seq,a.id,a.birth,"r")
+      else self.a.send("j",a.late and "M" or "N",self.epoch,self.seq,a.id,a.birth) end
     end
   end
   -- Keep identity of a still observed slot when a denser group takes
@@ -436,14 +653,25 @@ function E:publish(now,obs,rows,types)
       alive[k]=a
     end
   end
+  local queued=self.queuedNight
+  if next(queued) then
+    self.queuedNight={}
+    for k,q in pairs(queued) do
+      local kind=verifyQueued(self,now,obs,k,q,alive[k])
+      if kind then emitDeath(self,now,q.a,q.d,q.bound,kind) end
+    end
+  end
   for k,d in pairs(self.dead) do
     local a=old[k]
-    -- If the same slot is already occupied again, don't issue a kill.
-    if a and a.id==d.id and now-d.at<0.65 and now-a.t<0.65 and not obs.members[k] and obs.unknown==0
+    local p=obs.members[k]
+    local prior=replacedNight(self,now,obs,k,a,d,p,alive[k])
+    -- A queued spawn may have a key before it has an active particle.
+    -- Match the history guard on this exact ordinary Night slot.
+    local disputed=a and a.id<=Match.base and a.p.kind==NIGHT and obs.disputed and obs.disputed[k]
+    if disputed and not p then holdQueued(self,now,obs,k,a,d)
+    elseif a and a.id==d.id and now-d.at<0.65 and now-a.t<0.65 and (prior or not p) and obs.unknown==0
         and dist(obs.origin,a.p)<RADIUS^2 and Match.dead(self,a.id,now,k,a.life,.65) then
-      self:emit("D",a)
-      self.declared=self.declared+1
-      self.a.log("enemy3 host native death id="..a.id.." type="..a.p.kind.." via="..d.evidence.." damageEvent="..tostring(not not d.hit))
+      emitDeath(self,now,a,d,prior)
     end
   end
   self.dead,self.localIds={},alive
@@ -477,12 +705,13 @@ function E:receive(f)
       if #f~=7 or epoch~=self.epoch or seq>self.seq or self.seq-seq>24 or not id or not birth or not Match.ready(self,id,now) or
         not ({bound=true,blocked=true,fault=true,removed=true,lost=true,reported=true})[status] then return false end
       local notice=self.receipts[id]
-      -- A T and the matching R are adjacent, but can span two TCP reads.
+      -- A K or T and the matching R are adjacent, but can span two reads.
       -- Replaying a held T also needs its own fresh R. The single-use birth
       -- notice below still controls whether a missing copy can be reoffered.
       local q=self.claims[id]
-      if q and q.touch and q.requireReceipt and status=="reported" and q.seq==seq
-          and q.birth==birth and now>=q.t and now-q.t<=.30 and not q.received then
+      if q and q.requireReceipt and status=="reported" and q.seq==seq
+          and q.birth==birth and now>=q.t and now-q.t<=.30 and not q.received
+          and (q.touch or notice and not notice.done and notice==q.notice) then
         q.received=true
         -- Scan after this receive batch and before the avatar interpolates.
         -- Multiple contact reports still share a single game-thread scan.
@@ -539,14 +768,31 @@ function E:receive(f)
         if a.id==id and not a.claimed and a.seen>=4 and now-a.t<0.55 and a.p.kind==p.kind then
           if id>Match.base and (a.reply~="bound" or not a.life or not self.v:sameLife(slot,a.life)
               or self.a.initial.bySlot[slot]~=id-Match.base) then return false end
+          local peer,pass
+          if op=="K" and (a.reply=="bound" or self.a.peer or enabled(self)) then
+            -- A guessed ID, a natural neighbour or a bare K must never
+            -- authorize a death in a session with verified Night lives.
+            if a.reply~="bound" or not a.life or not a.birth or a.missing or not enabled(self)
+                or not receipt or receipt.done or receipt.birth~=a.birth or not self.v:sameLife(slot,a.life) then return false end
+            if self.a.peer then
+              local ok,m=pcall(self.a.peer,now)
+              if not ok or not Claim.current(a,seq,p,now,m) then return false end
+              peer=m
+              pass=dist(a.p,p)<290^2 and Claim.pass(self,a,seq,p,now,m,a.p,self.origin)
+            end
+          end
           local normal=dist(a.p,p)<200^2
           local prior=op=="K" and receipt and not receipt.done and receipt.birth==a.birth
             and fromFrame(self,a,seq,p,now,a.p,self.origin,false)
-          if not (normal or prior or op=="T" and rebound(self,now,a,p,a.p,self.origin)) then return false end
+          if not (normal or prior or pass or op=="T" and rebound(self,now,a,p,a.p,self.origin)) then return false end
           if op=="T" and (not self.a.contact or not self.a.target or a.reply~="bound" or not a.life
               or not self.mate or dist(self.mate,p)>220^2) then return false end
           local before=op=="T" and normal and id<=Match.base and Recheck.before(self.a,a,seq,p,now,self.seq)
           local q={t=now,p=p,touch=op=="T",life=a.life,frame=prior and seq,needFrame=not normal and op=="K",before=before}
+          if op=="K" and a.reply=="bound" then
+            q.requireReceipt,q.birth,q.seq,q.notice=true,a.birth,seq,receipt
+            if peer then q.actor,q.owner,q.pass=peer.actor,peer.owner,pass end
+          end
           if q.touch and self.a.assignment then
             local ok,m=pcall(self.a.peer,now)
             if not ok or not m or not m.actor or not m.owner or not a.birth then return false end
@@ -610,18 +856,23 @@ function E:receive(f)
   if op=="N" or op=="M" then
     local id,birth=uint(f[5],2147483647),uint(f[6],2147483647)
     local r=id and self.remote[id]
-    if epoch~=self.epoch or #f~=6 or not r or r.ended or r.p.kind~=NIGHT or seq~=r.seq
+    local only=#f==7 and op=="M" and f[7]=="r"
+    if epoch~=self.epoch or (#f~=6 and not only) or not r or r.ended or r.p.kind~=NIGHT or seq~=r.seq
       or seq~=self.seq or not birth or birth<=self.firstSeq or birth>seq or seq-birth>=8
       or not id or id==0 or birth<1 or now-r.t>.45 then return false end
     if id>Match.base and (op~="M" or not Match.ready(self,id,now)) then return false end
     if op=="M" then
       if not self.a.peer or not self.mate or r.seen<4 or r.first+3>birth or r.notified then return false end
     elseif r.first<birth or r.first-birth>2 then return false end
-    if self.births[id] then return self.births[id].seq==birth and self.births[id].late==(op=="M") end
+    local b=self.births[id]
+    if b then return b.seq==birth and b.late==(op=="M") and (not not b.resumeOnly)==only end
+    local prior=self.history and self.history.ids[id]
+    local resume=op=="M" and id<=Match.base and prior and prior.epoch~=epoch
+    if only and not (resume and prior.firm==prior.epoch and self.reserved[prior.slot]==prior.life) then return false end
     local key=epoch.."/"..id
     if self.spent[key] or self.closed[id] or not enabled(self) or self.spawnFault then return true end
     if size(self.births)>=256 then return false end
-    local b={seq=birth,at=now,key=key,late=op=="M"}
+    b={seq=birth,at=now,key=key,late=op=="M",resume=resume,resumeOnly=only}
     self.births[id]=b
     if self.mate and self.origin and dist(r.p,self.origin)>=160^2 and dist(r.p,self.origin)<3200^2 then
       b.approach,b.safeAt=point(r.p),now
@@ -659,7 +910,8 @@ function E:receive(f)
   if not before and size(self.remote)>=2*LIMIT then self:prune(now);if size(self.remote)>=2*LIMIT then return false end end
   if self.spent[epoch.."/"..id] then self.closed[id]=true end
   self.seq=seq
-  if motion and self.stamped[id] and self.links[id] and self.lastMotionScan then
+  if motion and self.stamped[id] and self.links[id] and self.lastMotionScan
+      and (not self.origin or dist(self.origin,p)<2400^2) then
     local period=self.stats and self.stats.active>115 and .115 or .078
     self.nextScan=math.min(self.nextScan,math.max(now,self.lastMotionScan+period))
   end
@@ -684,11 +936,11 @@ function E:prune(now)
     end
   end
 end
-local function status(self,id,code,detail)
+local function status(self,id,code,detail,frame)
   local b=self.births[id]
   if not b or b.status==code then return end
   b.status=code
-  self.a.send("j","R",self.epoch,self.seq,id,b.seq,code)
+  self.a.send("j","R",self.epoch,frame or self.seq,id,b.seq,code)
   self.a.log("enemy4 guest epoch="..self.epoch.." id="..id.." birth="..b.seq.." status="..code
     .." "..(detail or ""))
 end
@@ -728,8 +980,15 @@ function E:checkBirth(now,obs)
   self.newCount=self.newCount+1
   if self.history then
     local b=self.births[id]
-    if b then self.history:bind(c.slot,p.life,id,self.epoch,now,b.seq,b.late) end
+    if b then
+      self.history:bind(c.slot,p.life,id,self.epoch,now,b.seq,b.late)
+      if not b.late and self.mate and self.history.peer then
+        self.links[id].young={source=b,birth=b.seq,host=r.p,epoch=self.epoch,room=self.history.peer,
+          actor=self.mate.actor,owner=self.mate.owner}
+      end
+    end
   end
+  if c.first then self.a.log(("enemy7 first Night registered id=%d dt=%.3f"):format(id,now-wait.at)) end
   status(self,id,"bound","immediate="..tostring(c.initial).." verified=next-scan")
 end
 -- Always give the existing local population first refusal. If the guest
@@ -766,7 +1025,7 @@ function E:tryBirth(now,obs)
   end
   local chosen,score,pointToUse
   for id,b in pairs(self.births) do
-    if id<=Match.base and not b.status and not self.spent[b.key] and not (self.history and self.history.ids[id]) then
+    if id<=Match.base and not b.status and not b.resume and not self.spent[b.key] and not (self.history and self.history.ids[id]) then
       local r=self.remote[id]
       if self.closed[id] or not r or r.ended or now-b.at>(b.late and (shared and 7 or 5) or shared and 3.6 or 1.75) or self.links[id] or r.notified then
         self.skipped=self.skipped+1
@@ -801,7 +1060,8 @@ function E:tryBirth(now,obs)
   for other,link in pairs(self.links) do
     if other~=id and verified(self,link.slot,link.stamp) then linked[link.slot]=link.stamp end
   end
-  local permit=self.mate and {bound=linked} or nil
+  local permit=self.mate and {bound=linked,first=not self.host and shared and not self.mate.blockContact
+      and self.mate.actor and self.mate.owner and self.mate.reported~=nil} or nil
   -- A verified, paused guest spawner leaves only pre-existing or
   -- already matched neighbours. Keep the native 190 cm exclusion zone
   -- and avoid treating a different storey as the same encounter.
@@ -849,6 +1109,7 @@ function E:tryBirth(now,obs)
   end
   self.reserved[c.slot]=true
   self.waiting={id=id,c=c,target=point(p),at=now}
+  if c.first then self.a.log("enemy7 first Night awaiting registration id="..id) end
   self.a.log("enemy5 guest created id="..id.." initial="..tostring(c.initial).." checking next scan")
 end
 local function closeTwo(prev,d,key)
@@ -898,6 +1159,9 @@ function E:frame(now,world,pawn)
   local play=self.play
   local dt=now-(self.playAt or now-.016)
   self.playAt=now
+  -- When rendering misses the playback window, let the ordinary scan
+  -- correct motion for a short period. Do not skip both paths.
+  if play and dt>.085 then self.slowUntil=now+.65 end
   if not play or self.host or dt<.001 or dt>.085 or self.spawnFault or not enabled(self)
       or not flag(self.a.shared) or not self.readyAt or now-self.readyAt>.19 or now<self.readyAt
       or not self.atB or now-self.atB>3.15 or not self.stats or self.stats.unknown~=0 then return end
@@ -905,14 +1169,31 @@ function E:frame(now,world,pawn)
   if not pos(origin) or not self.origin or dist(origin,self.origin)>145^2 then return end
   local mate=self.mate
   if not mate then return end
+  local fresh
   for id,a in pairs(play) do
     local r=self.remote[id]
     if self.links[id]==a and r and not r.ended and r.seq==a.seq and r.motion and a.frameStep
         and self.stamped[id]==a.stamp and self.reserved[a.slot]==a.stamp
         and not self.dead[a.slot] and not self.damage[a.slot] and verified(self,a.slot,a.stamp) then
-      local dest,velocity=Motion.target(self.motion,now,a.frameStep,a.prev,r,origin,mate)
-      if dest and self.v:drive(a.slot,a.stamp,dest,dt,velocity,mate,origin) then
-        self.frameMoves=self.frameMoves+1
+      local track=a.frameReach
+      if track then
+        if fresh==nil then
+          local ok,m=pcall(self.a.peer,now)
+          fresh=ok and type(m)=="table" and pos(m) and not m.blockContact
+              and type(m.reported)=="table" and pos(m.reported)
+              and m.actor==mate.actor and m.owner==mate.owner and m or false
+        end
+        local slice=math.min(dt,now-(track.last or a.at))
+        if fresh and a.approach==track and fresh.actor==track.actor and fresh.owner==track.owner
+            and self.stats.groups==1 and now>=a.at and now-a.at<.17 and slice>=.001 and Motion.age(self.motion,now,r)
+            and self.v:shortfall(a.slot,a.stamp,a.prev,r.p,a.frameStep,now-a.at,slice,fresh,origin) then
+          track.last,self.advanceFrames=now,self.advanceFrames+1
+        end
+      else
+        local dest,velocity=Motion.target(self.motion,now,a.frameStep,a.prev,r,origin,mate)
+        if dest and self.v:drive(a.slot,a.stamp,dest,dt,velocity,mate,origin) then
+          self.frameMoves=self.frameMoves+1
+        end
       end
     end
   end
@@ -920,23 +1201,82 @@ function E:frame(now,world,pawn)
   self.frameCost=self.frameCost+math.max(0,self.a.now()-now)
 end
 
+-- Rebuild four fresh observations before a previously mature pair is
+-- exposed to movement or contact again. During the wait neither player
+-- can use the old binding to report a kill. A break restarts the count.
+local function resumed(self,now,obs,b,p,wire)
+  local m,q=self.mate,b.check
+  if not m or not m.actor or not m.owner or m.blockContact or not pos(m.reported)
+      or obs.groups~=1 or obs.unknown~=0 or not obs.origin or now<b.at or now-b.at>4
+      or now<wire.t or now-wire.t>.28 or self.seq-wire.seq>1 or wire.seen<4
+      or dist(wire.previous,wire.p)>260^2 or dist(p,wire.p)>=3200^2
+      or dist(wire.p,obs.origin)>=3200^2 or dist(p,obs.origin)>=3200^2 then
+    b.check=nil
+    return false
+  end
+  if q and q.actor==m.actor and q.owner==m.owner and q.seq==wire.seq then return false end
+  local count=1
+  if q and q.actor==m.actor and q.owner==m.owner and wire.seq>q.seq and wire.seq-q.seq<=2
+      and now-q.at>=.035 and now-q.at<=.40 then
+    local bound=math.min(380,70+1200*(now-q.at))^2
+    if dist(q.guest,p)<bound and dist(q.host,wire.p)<bound then count=q.count+1 end
+  end
+  b.check={actor=m.actor,owner=m.owner,at=now,seq=wire.seq,guest=point(p),host=wire.p,count=count}
+  return count>=4
+end
+-- A distant S can be deliberately staggered every 2--4 host ticks. It
+-- cannot set wire.previous. Re-establish only a suspended link to the
+-- original generation. Never synthesize an adjacent trajectory sample.
+local function sparseResume(self,now,obs,r,p,wire,b)
+  local m,q,id=self.mate,r.sparse,r.id
+  r.sparse=nil
+  if id>Match.base or not b or b.seq~=r.birth or b.status~="bound"
+      or b.key~=self.epoch.."/"..id or not self.spent[b.key] or not self.closed[id]
+      or not r.life or self.stamped[id]~=r.life or self.history.slots[r.slot]~=r
+      or self.damage[r.slot] or not flag(self.a.shared) or not m.actor or not m.owner
+      or m.blockContact or type(m.reported)~="table" or not pos(m.reported) or not obs.origin or obs.groups~=1 or obs.unknown~=0
+      or now<r.live or now-r.live>15 or dist(p,wire.p)>=360^2
+      or math.min(dist(p,obs.origin),dist(p,m),dist(p,m.reported),
+          dist(wire.p,obs.origin),dist(wire.p,m),dist(wire.p,m.reported))<1500^2 then return false end
+  if q and q.seq==wire.seq then
+    if q.actor==m.actor and q.owner==m.owner then r.sparse=q end
+    return false
+  end
+  if self.seq<wire.seq or self.seq-wire.seq>2 or now-wire.t>.28 or not Motion.age(self.motion,wire.t,wire) then return false end
+  local count=1
+  if q and q.actor==m.actor and q.owner==m.owner and wire.seq-q.seq>=2 and wire.seq-q.seq<=4
+      and now-q.at>=.08 and now-q.at<=.72 then
+    local max=math.min(390,50+1200*(now-q.at))^2
+    if dist(q.guest,p)<max and dist(q.host,wire.p)<max then count=q.count+1 end
+  end
+  r.sparse={actor=m.actor,owner=m.owner,seq=wire.seq,at=now,guest=point(p),host=wire.p,count=count}
+  return count>=4
+end
 function E:resolve(now,obs)
-  self.history:resolve(self,obs,now,function(id,r,p,wire,same)
+  self.history:resolve(self,obs,now,function(id,r,p,wire,same,continuing,close)
     local b=self.births[id]
     if id>Match.base then
       local row=self.a.initial.rows[id-Match.base]
       if row.attempted==self.epoch and wire.seq<=row.frame then return false end
     end
     if not same and (not b or b.status or self.spent[b.key]) then return false end
-    if same and b and b.status~="bound" then return false end
+    if same and b and (b.status~="bound" or b.seq~=r.birth or b.key~=self.epoch.."/"..id
+        or self.stamped[id] and self.stamped[id]~=r.life) then return false end
+    local count=1
+    if continuing and flag(self.a.shared) then
+      if self.damage[r.slot] or not resumed(self,now,obs,b,p,wire) then return false end
+      b.check,count=nil,4
+    elseif not close or not same and b.resumeOnly then return false end
     if not b then
       b={seq=r.birth,late=r.late,at=now,key=self.epoch.."/"..id,status="bound"}
       self.births[id]=b
     end
     self.spent[b.key],self.stamped[id],self.closed[id]=true,r.life,true
-    self.links[id]={slot=r.slot,prev=point(p),at=now,boundAt=now,count=1,seq=wire.seq,stamp=r.life,life=r.life}
+    self.links[id]={slot=r.slot,prev=point(p),at=now,boundAt=now,count=count,seq=wire.seq,stamp=r.life,life=r.life,
+      sparse=not wire.previous}
     self.pending[id]=nil
-    if not same then status(self,id,"bound","restored from continuous observations") end
+    if not same then status(self,id,"bound",count==4 and "restored after four fresh pairs" or "restored from continuous observations") end
+    if not wire.previous then self.a.log("enemy7 resumed sparse Night id="..id) end
     self.a.log("enemy6 resumed verified Night id="..id)
     return true
   end,function(id,r,p)
@@ -949,7 +1289,7 @@ function E:resolve(now,obs)
       self.removed=self.removed+1
       if self.a.loot then self.a.loot(p) end
     end
-  end)
+  end,sparseResume)
 end
 -- A verified contact can occur while the TCP stream pauses or in the
 -- first three scans after it returns. Hold only the consumed native ticket.
@@ -994,24 +1334,129 @@ local function deliver(self,now,obs)
     end
   end
 end
-function E:follow(now,obs,rows)
-  local budget
-  if self.a.playback and obs.clean and self.v.frameOrigin and self.mate and flag(self.a.shared) then
-    budget={}
-    for i=1,math.min(#rows,16) do
-      if rows[i].d>1350^2 then break end
-      budget[rows[i].slot]=true
+-- Preserve the nearest players' tracks first. Among the remaining slots
+-- allow up to four sustained, unobstructed returns. Never exceed 16.
+local function frameSlots(self,now,obs,rows)
+  if not self.a.playback or not obs.clean or not self.v.frameOrigin or not self.mate or not flag(self.a.shared)
+      or self.slowUntil and now<self.slowUntil then return end
+  local budget,eligible={},{}
+  for id,a in pairs(self.links) do
+    local r=self.remote[id]
+    if a.stamp and r and r.motion and not r.ended and not self.damage[a.slot] and Motion.age(self.motion,now,r) then
+      eligible[a.slot]={link=a,r=r}
     end
   end
+  local free,returns=16,0
+  for priority=1,3 do
+    local radius=priority==1 and 650 or priority==2 and 3200 or 1350
+    for _,row in ipairs(rows) do
+      if free==0 or row.d>radius^2 or priority==2 and returns==4 then break end
+      local k=row.slot
+      local e=eligible[k]
+      local a=e and e.link
+      if a and not budget[k] and (priority~=2 or self.v.shortfall and self.a.peer
+          and a.approach and a.approach.count>=2 and dist(row.p,e.r.p)>600^2) then
+        budget[k]=priority==2 and "return" or true
+        free=free-1
+        if priority==2 then returns=returns+1 end
+      end
+    end
+  end
+  return budget
+end
+-- A newly verified replica can start falling a fraction of a second after
+-- its host. At 32 m the next host sample may cover three falling frames.
+-- Keep only a read-only watch on that exact birth, outside both the active
+-- links and the death / contact history. Never find a substitute by range.
+local function descentSafe(self,now,obs,id,q,p,r)
+  local b,m,h=self.births[id],self.mate,self.history
+  return q and b and q.source==b and b.seq==q.birth and b.status=="bound" and not b.late
+      and self.epoch==q.epoch and b.key==self.epoch.."/"..id and self.spent[b.key] and self.closed[id]
+      and h and h.peer==q.room and enabled(self) and flag(self.a.shared) and not self.spawnFault
+      and m and m.actor and m.owner and m.actor==q.actor and m.owner==q.owner and not m.blockContact
+      and pos(m.reported) and obs.origin and obs.clean and obs.groups==1 and obs.unknown==0
+      and self.stats and self.stats.groups==1 and self.stats.unknown==0
+      and self.atB and now>=self.atB and now-self.atB<=3.15
+      and p and not p.born and p.kind==NIGHT and p.life==q.life and self.stamped[id]==q.life
+      and self.reserved[q.slot]==q.life and not self.damage[q.slot] and not self.dead[q.slot]
+      and not self.removing[id] and not self.retired[id] and verified(self,q.slot,q.life)
+      and r and not r.ended and not r.notified and r.p.kind==NIGHT and r.first==q.birth
+      and now>=r.t and now-r.t<=.58 and r.seq<=self.seq
+      and math.max(p.z,r.p.z)<math.min(obs.origin.z,m.z,m.reported.z)-1500
+end
+local function watchDescent(self,now,obs,id,a,p,r,record)
+  local q=a.young
+  if not q or not record or id>Match.base or a.count<2 or a.count>=4 or a.life~=a.stamp
+      or record.epoch~=self.epoch or record.birth~=q.birth or record.firm or record.slot~=a.slot
+      or record.life~=a.stamp or self.history.slots[a.slot]~=record or now~=record.at
+      or now<a.boundAt or now-a.boundAt>.90 or now<a.at or now-a.at>.58 or size(self.descents)>=4
+      or not r or r.seq-a.seq<2 or r.seq-a.seq>4 or self.seq-r.seq>2
+      or not p or p.z>a.prev.z+60 or dist(p,a.prev)>=620^2
+      or q.host.z-r.p.z<600 or dist(q.host,r.p)>1200^2
+      or p.z-r.p.z<=720 or p.z-r.p.z>1350 or (p.x-r.p.x)^2+(p.y-r.p.y)^2>=130^2
+      or not Motion.age(self.motion,now,r) then return false end
+  q.life,q.slot=a.life,a.slot
+  if not descentSafe(self,now,obs,id,q,p,r) then return false end
+  self.history:forget(record)
+  q.start,q.at,q.check,q.seq,q.count=now,now,now,r.seq,0
+  q.host,q.guest,q.prev=r.p,point(p),point(p)
+  self.descents[id]=q
+  self.a.log("enemy7 observing Night descent id="..id)
+  return true
+end
+local function observeDescent(self,now,obs,id,q)
+  local p,r=obs.members[q.slot],self.remote[id]
+  local dt=now-q.check
+  if now-q.start>5.2 or dt<0 or dt>.45 or not descentSafe(self,now,obs,id,q,p,r)
+      or self.links[id] or self.history.ids[id] or self.history.slots[q.slot]
+      or dist(p,q.prev)>math.min(620,75+3600*dt)^2
+      or dist(p,r.p)>2500^2 or (p.x-r.p.x)^2+(p.y-r.p.y)^2>=800^2 then return false end
+  q.check,q.prev=now,point(p)
+  if r.seq==q.seq then return true end
+  local step=now-q.at
+  if r.seq<q.seq or r.seq-q.seq>4 or self.seq-r.seq>2 or step<.035 or step>.65
+      or dist(q.host,r.p)>1000^2 or not Motion.age(self.motion,now,r) then return false end
+  local cap=math.min(390,50+1200*step)^2
+  if dist(p,r.p)<360^2 and dist(q.host,r.p)<cap and dist(q.guest,p)<cap then
+    q.count=q.count+1
+  else q.count=0 end
+  q.host,q.guest,q.at,q.seq=r.p,point(p),now,r.seq
+  if q.count<4 then return true end
+  -- Restart maturity at one. Three more live observations are required
+  -- before a guest report or an identity-based removal can use the link.
+  self.history:bind(q.slot,q.life,id,q.epoch,now,q.birth,false)
+  self.links[id]={slot=q.slot,prev=point(p),at=now,count=1,seq=r.seq,stamp=q.life,life=q.life,
+      sparse=not r.previous}
+  self.pending[id],self.descents[id]=nil,nil
+  self.a.log("enemy7 resumed Night descent id="..id)
+  return true
+end
+function E:follow(now,obs,rows)
+  local budget=frameSlots(self,now,obs,rows)
   self.play=nil
   self:prune(now)
   self:checkBirth(now,obs)
-  if self.history and enabled(self) then self:resolve(now,obs) end
   -- KillParticle can return void. Only confirm after a fresh, clean scan
   -- observes the exact key absent. A changed occupant is never retried.
   for id,d in pairs(self.removing) do
     local p=obs.members[d.slot]
-    if obs.clean and now-d.at<.65 and not p then
+    if d.verify then
+      -- The original D was too late for direct removal. Keep the receipt
+      -- open for a fresh host x, without treating a disappearance as proof.
+      local r,b=d.verify,self.births[id]
+      local same=b and b==d.source and b.status=="bound" and b.seq==d.birth and r.birth==d.birth
+          and r.epoch==self.epoch and self.history.peer==d.peer
+      if now<d.at or now-d.at>1.8 or self.spawnFault or not enabled(self) or not flag(self.a.shared)
+          or not same or self.history.ids[id]~=r or self.history.slots[d.slot]~=r
+          or not self.mate or self.mate.actor~=d.actor or self.mate.owner~=d.owner
+          or self.stamped[id]~=r.life or r.life~=d.life
+          or not obs.clean or not p or p.life~=r.life or self.reserved[d.slot]~=r.life
+          or self.damage[d.slot] or self.dead[d.slot] or not verified(self,d.slot,r.life) then
+        self.history:forget(r)
+        r.ask,r.confirm,self.removing[id]=nil,nil,nil
+        if same then status(self,id,"lost","sparse death unconfirmed") end
+      end
+    elseif obs.clean and now-d.at<.65 and not p then
       self.taggedKills=self.taggedKills+1
       if d.recovered then self.a.log("enemy6 recovered host death verified absent id="..id) end
       status(self,id,"removed","confirmed absent")
@@ -1021,6 +1466,17 @@ function E:follow(now,obs,rows)
       self.removing[id]=nil
     end
   end
+  for id,q in pairs(self.descents) do
+    if not observeDescent(self,now,obs,id,q) then
+      self.descents[id]=nil
+      if q.epoch==self.epoch and self.births[id]==q.source and q.source.seq==q.birth
+          and q.source.status=="bound" and not self.links[id] and not self.history.ids[id]
+          and not self.history.slots[q.slot] then
+        status(self,id,"lost","descent unconfirmed")
+      end
+    end
+  end
+  if self.history and enabled(self) then self:resolve(now,obs) end
   for slot,entry in pairs(self.recent) do if now-entry.at>=2.5 then self.recent[slot]=nil end end
   for slot,p in pairs(obs.members) do
     if p.kind==NIGHT and p.born and not self.reserved[slot] then
@@ -1036,7 +1492,7 @@ function E:follow(now,obs,rows)
   for k,d in pairs(self.dead) do
     local r=self.remote[d.id]
     local link=self.links[d.id]
-    local reported=false
+    local reported,frame=false,nil
     if link and link.slot==k and link.count>=4 and now-link.at<0.6 and r and not r.ended and now-r.t<0.65 and now-d.at<0.65
         and not obs.members[k] and obs.unknown==0 and not r.notified then
       -- For a delayed jump use the hit location recorded in the same
@@ -1050,11 +1506,16 @@ function E:follow(now,obs,rows)
         reported=true
         self:emit("T",{id=d.id,p=precise and impact or link.prev})
         self.a.log("enemy5 guest contact death id="..d.id)
-      elseif d.evidence=="player" and r.p.kind=="DA_SwarmTemplate_Night" and dist(link.prev,r.p)<200^2
-          and now-link.at<0.45 and ((link.stamp and link.stamp==self.stamped[d.id] and enabled(self))
-            or (not link.stamp and isolated(obs.members,k,link.prev,r.p,self.remote,d.id,now))) then
+      elseif d.evidence=="player" and r.p.kind==NIGHT and r.seq and r.seq<=self.seq and self.seq-r.seq<=4
+          and dist(link.prev,r.p)<200^2
+          and now-link.at<0.45 and ((obs.clean and link.stamp and link.life==link.stamp and link.stamp==self.stamped[d.id]
+              and enabled(self) and self.births[d.id] and self.births[d.id].status=="bound")
+            or (not self.a.peer and not enabled(self) and not link.stamp and isolated(obs.members,k,link.prev,r.p,self.remote,d.id,now))) then
         reported=true
-        self:emit("K",{id=d.id,p=link.prev})
+        -- A large swarm is staggered. The latest global counter can refer
+        -- to a different particle or a later, partially received batch.
+        frame=r.seq
+        self:emit("K",{id=d.id,p=link.prev,frame=frame})
         self.a.log("enemy3 attributed Night claim id="..d.id)
       else
         self.a.send("j","G",self.epoch,self.seq,d.id,r.p.kind,(d.evidence=="player" or d.evidence=="touch") and "event" or d.evidence,d.hit and "1" or "0")
@@ -1066,7 +1527,7 @@ function E:follow(now,obs,rows)
     -- never forward an old host removal to the new occupant.
     if link and link.slot==k then
       self.links[d.id],self.pending[d.id]=nil,nil
-      if link.stamp and (reported or not held) then status(self,d.id,reported and "reported" or "lost","local death via="..d.evidence) end
+      if link.stamp and (reported or not held) then status(self,d.id,reported and "reported" or "lost","local death via="..d.evidence,frame) end
       if r then r.notified=true end
     end
   end
@@ -1096,7 +1557,9 @@ function E:follow(now,obs,rows)
           self.a.log(("enemy5 separation id=%d delta=%.0f,%.0f,%.0f cm"):format(id,p.x-r.p.x,p.y-r.p.y,p.z-r.p.z))
         end
         local remembered=self.history and self.history.ids[id]
-        if remembered and remembered.life==a.stamp and (why=="expired" or why=="late host" or why=="late scan") then
+        if why=="separation" and watchDescent(self,now,obs,id,a,p,r,remembered) then
+          taken[a.slot]=true
+        elseif remembered and remembered.life==a.stamp and (why=="expired" or why=="late host" or why=="late scan") then
           self.a.log("enemy6 suspended Night id="..id)
         else
           status(self,id,"lost",why)
@@ -1123,6 +1586,17 @@ function E:follow(now,obs,rows)
             if self.a.loot then self.a.loot(p) end
           end
         end
+        if exact and a.sparse and self.mate and self.history.peer and now-a.at>=.4 and now-r.ended>=0 and now-r.ended<.25
+            and r.seq>a.seq and r.seq-a.seq<=4 and not self.damage[a.slot] and dist(p,a.prev)<250^2 then
+          local record=self.history.ids[id]
+          if record and record.life==a.stamp and record.firm==self.epoch and record.slot==a.slot
+              and record.epoch==self.epoch and record.birth==self.births[id].seq then
+            record.ask,record.confirm=nil,nil
+            self.removing[id]={slot=a.slot,life=a.stamp,at=now,verify=record,peer=self.history.peer,
+              actor=self.mate.actor,owner=self.mate.owner,birth=record.birth,source=self.births[id]}
+            self.a.log("enemy7 seeking sparse death receipt id="..id)
+          end
+        end
         if a.stamp and not self.removing[id] then status(self,id,"lost","death guard") end
         self.links[id],self.remote[id],self.retired[id]=nil,nil,now+4
       elseif not r.ended and r.seq>a.seq then
@@ -1139,39 +1613,51 @@ function E:follow(now,obs,rows)
             and self.stats and self.stats.groups==1 and self.stats.unknown==0 and flag(self.a.shared) then
           dest,velocity=Motion.target(self.motion,now,step,p,r,obs.origin,self.mate)
         end
+        local gap=dist(p,r.p)
+        if exact and gap>720^2 and not a.drift then
+          a.drift=now
+          self.a.log(("enemy5 large drift id=%d gap=%.0fcm height=%.0fcm"):format(id,math.sqrt(gap),math.abs(p.z-r.p.z)))
+        elseif a.drift and gap<180^2 then
+          -- Count recovery even when close playback takes over immediately.
+          self.a.log(("enemy5 drift recovered id=%d delay=%.2f"):format(id,now-a.drift))
+          a.drift=nil
+        end
+        local catching
+        if exact and gap>600^2 then catching=approach(self,now,obs,a,p,r,step,gap)
+        else a.approach=nil end
         a.at,a.prev,a.count,a.seq=now,point(p),a.count+1,r.seq
+        if a.young then
+          if a.count>=4 then a.young=nil else a.young.host=r.p end
+        end
         local x,y,z=r.p.x,r.p.y,r.p.z
         if a.stamp and r.previous and step<.4 and dist(r.previous,r.p)<145^2 then
           -- Predict less than one update. Discard speed on gaps or jumps.
           x,y,z=x+.65*(x-r.previous.x),y+.65*(y-r.previous.y),z+.65*(z-r.previous.z)
         end
-        local gap=dist(p,r.p)
-        a.frameStep=nil
+        a.frameStep,a.frameReach=nil,nil
         -- A verified Night can stall just beyond the playback boundary
         -- after the player moves away. During that short return approach
         -- use the usual velocity update instead of a sleeping frame.
         if exact and obs.origin and dist(p,obs.origin)<195^2 then a.recentClose=now end
         local returning=dest and a.recentClose and now>=a.recentClose and now-a.recentClose<2.4
             and dist(p,obs.origin)<430^2 and dist(dest,obs.origin)<430^2
-        if dest and budget and budget[a.slot] and not self.damage[a.slot] and not returning then
+        if dest and budget and budget[a.slot]==true and not self.damage[a.slot] and not returning then
           a.frameStep=step
         elseif dest then
           if self.v:drive(a.slot,a.stamp,dest,step,velocity,self.mate) then
             self.moved,self.driven=self.moved+1,self.driven+1
           end
-        elseif exact and gap>720^2 then
-          if not a.drift then
-            a.drift=now
-            self.a.log("enemy5 large drift id="..id)
+        elseif catching then
+          self.moved,self.approaches=self.moved+1,self.approaches+1
+          if budget and budget[a.slot]=="return" then
+            a.approach.last=now
+            a.frameStep,a.frameReach=step,a.approach
           end
-          -- Bounded velocity only for a distant pair, no direct relocation.
+        elseif exact and gap>720^2 then
+          -- Existing velocity-only fallback for incomplete approach tracks.
           if steer(self,now,obs,a,p,r,gap)
               and self.v:move(a.slot,p.kind,r.p.x,r.p.y,r.p.z,a.stamp,nil) then self.moved=self.moved+1 end
         else
-          if a.drift and gap<180^2 then
-            self.a.log(("enemy5 drift recovered id=%d delay=%.2f"):format(id,now-a.drift))
-            a.drift=nil
-          end
           if gap>(a.stamp and 14^2 or 35^2) and fallbackClear(p,x,y,z,obs.origin,self.mate,a.stamp and obs.clean and now-r.t<.22)
               and self.v:move(a.slot,p.kind,x,y,z,a.stamp,step) then self.moved=self.moved+1 end
         end
@@ -1180,17 +1666,19 @@ function E:follow(now,obs,rows)
   end
   if budget then
     for id,a in pairs(self.links) do
-      if budget[a.slot] and a.frameStep and a.stamp and now-a.at<.18 then
+      if budget[a.slot] and a.frameStep and a.stamp and now-a.at<.18
+          and (a.frameReach and budget[a.slot]=="return" or not a.frameReach and budget[a.slot]==true) then
         self.play=self.play or {}
         self.play[id]=a
       end
     end
-    if not self.play then self.playAt=nil end
   end
+  if not self.play then self.playAt=nil end
   -- Require a mutual nearest neighbour of the same template, unambiguous on
   -- both sides and stable over two distinct host frames. No slot sharing.
   for id,r in pairs(self.remote) do
-    if id<=Match.base and not self.closed[id] and not self.links[id] and not (self.history and self.history.ids[id]) and not r.ended and not r.notified and now-r.t<0.5
+    if id<=Match.base and not self.closed[id] and not self.links[id] and not (self.history and self.history.ids[id])
+       and not (self.births[id] and self.births[id].resume) and not r.ended and not r.notified and now-r.t<0.5
        and not (self.spawnFault and r.p.kind==NIGHT) then
       for k,p in pairs(localMap) do
         if not self.reserved[k] and not taken[k] and r.p.kind==p.kind then
@@ -1261,6 +1749,20 @@ local function recheck(self,now,obs,slot,a,q,p)
   return on
 end
 local function checkClaim(self,now,obs,slot,a,q,p)
+  if not q.touch and q.requireReceipt then
+    if not obs.clean or not enabled(self) or a.reply~="bound" or a.birth~=q.birth or not verified(self,slot,a.life)
+        or q.actor and (not Claim.current(a,q.seq,q.p,now,self.mate)
+          or self.mate.actor~=q.actor or self.mate.owner~=q.owner) then return false end
+    if not q.received then
+      if now-q.t<.30 and not q.notice.done then self.claims[a.id]=q end
+      return false
+    end
+    if (q.needFrame or dist(q.p,p)>=220^2) and q.pass and now-q.t<.27
+        and Claim.pass(self,a,q.seq,q.p,now,self.mate,p,obs.origin) then
+      q.frame,q.passed=q.seq,true
+      return true
+    end
+  end
   -- A late P cannot reuse a pre-movement hit, even through a cached
   -- contact or a rebound. A deferred request cannot switch paths.
   if q.touch then
@@ -1324,7 +1826,9 @@ function E:applyClaims(now,obs)
           self.contactKills=self.contactKills+1
           self.a.log("enemy5 accepted contact death id="..a.id)
         else
-          if q.needFrame or dist(q.p,p)>=220^2 then
+          if q.passed then
+            self.a.log("enemy7 verified earlier Night pass id="..a.id.." seq="..q.frame)
+          elseif q.needFrame or dist(q.p,p)>=220^2 then
             self.a.log("enemy5 guest frame matched id="..a.id.." seq="..q.frame)
           end
           self.a.log("enemy3 accepted guest Night kill id="..a.id)
@@ -1345,6 +1849,14 @@ function E:applyClaims(now,obs)
 end
 function E:tick(now,world,pawn,primary,mobs)
   if now<self.nextScan then return end
+  -- A first native spawn can return its key while the registration and
+  -- active list are still queued. Preserve the single-use birth callback
+  -- through that frame, even if a burst of N packets requests a scan.
+  local pending=self.waiting
+  if pending and pending.c.first and now>=pending.at and now-pending.at<.075 then
+    self.nextScan=pending.at+.075
+    return
+  end
   self.nextScan=now+0.2
   self.lastMotionScan=now
   local obs,err=self.v:scan(world,pawn,primary,now,self.host and self.a.motion)
@@ -1352,7 +1864,7 @@ function E:tick(now,world,pawn,primary,mobs)
   if not obs or not pos(obs.origin) then
     self.play,self.playAt,self.heldTouch=nil,nil,{}
     if self.history then self.history:observe(nil,now,true) end
-    self.links,self.pending,self.localIds,self.dead,self.claims={},{},{},{},{}
+    self.links,self.pending,self.localIds,self.dead,self.claims,self.descents,self.queuedNight={},{},{},{},{},{},{}
     if self.waiting then
       self.spawnFault=true
       status(self,self.waiting.id,"fault","scan failed after spawn")
@@ -1369,7 +1881,16 @@ function E:tick(now,world,pawn,primary,mobs)
     local ok,p=pcall(self.a.peer,now)
     if ok and pos(p) then self.mate=p end
   end
-  if self.history then self.history:observe(obs,now,true) end
+  if self.history then
+    -- Detect an intervening binding before observe drops a mismatched
+    -- record. A later empty history cannot retroactively prove continuity.
+    if self.host then
+      for k,q in pairs(self.queuedNight) do
+        if self.history.ids[q.a.id] or self.history.slots[k] then self.queuedNight[k]=nil end
+      end
+    end
+    self.history:observe(obs,now,true)
+  end
   if self.match then self.match:tick(self,obs,now) end
   for slot in pairs(obs.confirmed or {}) do self:death(slot,"counter") end
   for slot,t in pairs(self.damage) do if now-t>0.65 or not obs.members[slot] then self.damage[slot]=nil end end
@@ -1406,11 +1927,25 @@ function E:tick(now,world,pawn,primary,mobs)
   if self.host then self:publish(now,obs,rows,types) else self:follow(now,obs,rows) end
   if now>=self.nextLog then
     self.nextLog=now+10
+    if self.host then
+      local r=self.replacements
+      self.a.log(("enemy7 Night replacements seen=%d exact=%d sent=%d"):format(r.seen,r.exact,r.sent))
+      local q=self.queuedCount
+      self.a.log(("enemy7 Night queued seen=%d held=%d active=%d returned=%d sent=%d"):format(q.seen,q.held,q.active,q.returned,q.sent))
+    end
     for id,r in pairs(self.receipts) do if now-r.at>600 or r.done then self.receipts[id]=nil end end
     if not self.host and self.a.motion and self.motion.ready then
       self.a.log(("enemy6 host trajectory drives=%d lead=%.0fms frameMoves=%d frames=%d avg=%.3fms"):format(
           self.driven,1000*self.motion.lead,self.frameMoves,self.frameCount,1000*self.frameCost/math.max(1,self.frameCount)))
       self.driven,self.frameMoves,self.frameCount,self.frameCost=0,0,0,0
+    end
+    if self.approaches>0 then
+      self.a.log("enemy7 Night distant approach steps="..self.approaches)
+      self.approaches=0
+    end
+    if self.advanceFrames>0 then
+      self.a.log("enemy7 Night return frames="..self.advanceFrames)
+      self.advanceFrames=0
     end
     local b=self.residual
     if not self.host and b.n>0 then
