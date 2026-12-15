@@ -7,6 +7,7 @@ _SLOT, _STACK = range(4), range(-1, 1_000_001)
 _AGE, _NEED = range(50_001), range(1250, 51_251)
 _SAVE = {
     "h_base": ("H", _SLOT),
+    "h_slot": ("H", _POS, range(11)),
     "h_check": ("H", _POS, _SLOT, range(1, 9), _MS, _BIT, _MS),
     "h_send": ("H", _POS, _POS, _ANSWER, _AGE),
     "h_reply": ("H", _POS, _POS, _ANSWER, _ANSWER, range(1, 35), _MS),
@@ -47,7 +48,176 @@ def _order(rows):
     return " ".join(e.op for e in rows)
 
 
-def _profile(h, c, checks):
+_LOAD = {
+    ("session", "claim"): ("HC", _BIT),
+    ("save", "selected"): ("HC", range(11)),
+    ("save", "import_begin"): ("C", _BIT),
+    ("save", "import_end"): ("C", _BIT, range(16), range(6), range(4), range(3), _BIT),
+    ("save", "armed"): ("HC", _BIT),
+    ("save", "restore"): ("HC", range(1, 10)),
+    ("save", "slot_missing"): ("C", (3,)),
+}
+_IMPORT_STEP = (
+    "начало импорта", "поля запроса", "выбор папки", "проверка временных файлов",
+    "сверка передачи", "чтение входящего файла", "назначение слота",
+    "временная запись", "проверка образа", "проверка прежней копии",
+    "сохранение старого слота", "перенос в целевой слот", "повторное чтение",
+    "сверка нового файла и резервной копии", "подготовка профиля", "завершение импорта",
+)
+_RESTORE = (
+    "", "восстановлен и перечитан", "истекло время восстановления", "изменилась роль",
+    "слот отличается от ожидаемого", "подходящего профиля нет, оставлено содержимое из загруженного мира",
+    "профиль не прошёл проверку", "инвентарь изменился при загрузке",
+    "содержимое после импорта не совпало, замена отменена", "результат замены не подтверждён",
+)
+
+
+def slot_label(code):
+    return "AutoSave_0" if code == 10 else f"№ {code}"
+
+
+def valid_stage(e):
+    schema = _SAVE.get(e.op) or _LOAD.get((e.domain, e.op))
+    return bool(schema and _valid(e, schema)
+                and not (e.op == "selected" and e.role == "C" and e.args[0] == 10))
+
+
+def _terminal(e):
+    return e.domain == "session" and (e.op == "ended" or (
+        e.op == "transition" and type(e.args) is tuple and len(e.args) == 2
+        and type(e.args[1]) is int and 5 <= e.args[1] <= 9))
+
+
+def _matches(slot, check):
+    return (slot and slot.link == check.link and slot.n < check.n
+            and check.args[1] == (2 if slot.args[1] == 10 else 1))
+
+
+def write_summary(session) -> list[str]:
+    """New host observations, not proof of a completed write or successful receipt."""
+    values = Counter()
+    observed = {}
+    previous = checked = 0
+    conflict = ["Сведения об изменениях слотов противоречивы. Проверьте полный журнал."]
+    manual = None
+    for e in session.events:
+        if e.domain != "save":
+            continue
+        if e.op == "h_check" and valid_stage(e):
+            checked = max(checked, e.args[0])
+            if e.args[0] in observed and not _matches(observed[e.args[0]], e):
+                return conflict
+        if e.op != "h_slot":
+            continue
+        if (e.run != session.run or session.role != "H" or not valid_stage(e)
+                or e.args[0] <= max(previous, checked) or e.n in session.suspect):
+            return conflict
+        attempt, code = e.args
+        previous = attempt
+        observed[attempt] = e
+        values[code] += 1
+        if code != 10:
+            manual = e
+    if not values:
+        return []
+    counts = ", ".join(f"{slot_label(i)} × {values[i]}" for i in sorted(values))
+    out = [f"H заметил изменения записей — {counts}. Подтверждения профиля учитываются отдельно."]
+    if manual:
+        out.append(f"H#{manual.n} — последнее замеченное изменение ручного слота {slot_label(manual.args[1])}.")
+    return out
+
+
+def load_summary(session) -> list[str]:
+    """Describe local startup observations independently of later checkpoint offers."""
+    role = session.role
+    chosen = {}
+    invalid = False
+    missing = None
+    version = ended = None
+    for e in session.events:
+        if (e.domain, e.op) == ("session", "version"):
+            version = e
+        if ended is None and _terminal(e):
+            ended = e
+        spec = _LOAD.get((e.domain, e.op))
+        if spec is None:
+            continue
+        if (e.role != role or e.run != session.run or not _valid(e, spec)
+                or e.op in chosen or (role == "C" and e.op == "claim" and e.args[0])):
+            invalid = True
+            continue
+        if e.op == "slot_missing":
+            missing = e
+        chosen[e.op] = e
+    claim, selected = chosen.get("claim"), chosen.get("selected")
+
+    def intact(first, last):
+        return (not (ended and ended.n <= last.n)
+                and (not version or version.n < first.n)
+                and not any(first.n <= n <= last.n for n in session.suspect))
+
+    if claim and not intact(claim, claim):
+        invalid = True
+    if selected and (not claim or _order([claim, selected]) != "claim selected"
+                     or not intact(claim, selected)
+                     or (selected.args[0] == 10) != bool(claim.args[0])):
+        invalid = True
+    if not chosen and not invalid:
+        return []
+    out = []
+    if missing:
+        out.append(f"C#{missing.n} — игра трижды не нашла исходный слот импорта. "
+                   "Причина неизвестна. Сохраните копии до следующего входа.")
+    if invalid:
+        return out + [f"{role} — противоречивые сведения о загрузке. Проверьте исходный журнал."]
+    if selected:
+        if role == "H":
+            out.append(f"H#{selected.n} — проверен выбор записи хоста {slot_label(selected.args[0])}.")
+        else:
+            out.append(f"C#{selected.n} — выбран местный слот импорта {slot_label(selected.args[0])}. "
+                       "Его номер может отличаться от номера у хоста.")
+    if role == "H":
+        if claim and not selected:
+            slot = ("автосохранение AutoSave_0." if chosen["claim"].args[0] else
+                    "ручной слот. Его номер в журнале не указан.")
+            out.append(f"H при входе запросил {slot}")
+        return out
+
+    begin, end, armed, restore = (chosen.get(op) for op in ("import_begin", "import_end", "armed", "restore"))
+    if not (begin or end or armed or restore):
+        return out
+    chain = [e for e in (claim, selected, begin, end, armed) if e]
+    # A pause before import may change the link. Order still matters,
+    # but only the stages proving a given result must share a link.
+    if any(a.n >= b.n for a, b in zip(chain, chain[1:])):
+        return out + ["C — противоречивый порядок этапов импорта. Сверьте полный журнал."]
+    if end and not end.args[0]:
+        out.append(f"C#{end.n} — отказ импорта на этапе «{_IMPORT_STEP[end.args[1]]}». "
+                   "Проверьте резервную копию перед повторной попыткой.")
+        return out
+    # No positive join from an isolated success marker or through a new link.
+    good = (begin and end and begin.args == (1,) and end.args[:3] == (1, 15, 1)
+            and end.args[3] in (1, 2, 3) and intact(begin, end)
+            and end.args[4:] == (1, 1) and _order([begin, end]) == "import_begin import_end")
+    if good:
+        suffix = (" Квитанция файла не подтверждена." if end.args[3] in (2, 3) else "")
+        out.append(f"C#{end.n} — гость завершил проверенный импорт мира.{suffix}")
+    else:
+        out.append("C — полная проверка импорта мира в журнале не подтверждена.")
+    if restore:
+        code = restore.args[0]
+        if code == 1 and not (good and armed and armed.args == (1,) and intact(begin, restore)
+                              and _order([end, armed, restore]) == "import_end armed restore"):
+            out.append(f"C#{restore.n} — есть отметка восстановления рюкзака, полная цепочка не подтверждена.")
+        else:
+            subject = "рюкзак гостя" if code == 1 else "при проверке рюкзака"
+            out.append(f"C#{restore.n} — {subject} {_RESTORE[code]}.")
+    elif armed and armed.args[0]:
+        out.append(f"C#{armed.n} — запрошена проверка рюкзака, её исход в журнале не найден.")
+    return out
+
+
+def _profile(h, c, checks, slots):
     if _order(h) not in ("h_send h_reply", "h_send h_send h_reply"):
         return
     if _order(c) not in ("c_wait c_store c_reply", "c_wait c_store c_reply c_repeat"):
@@ -56,13 +226,23 @@ def _profile(h, c, checks):
     if len(checks[attempt]) != 1 or min(sends, 2) != len(h)-1:
         return
     start = checks[attempt][0]
+    if attempt in slots and not _matches(slots[attempt], start):
+        return
     if (start.args[1:3] != (kind, 1) or start.link != h[0].link or start.n >= h[0].n
             or not 0 <= start.args[3] <= 2000 or not start.args[4] or start.args[5] < start.args[3]+1249
             or any(e.args[0] != attempt or e.args[2] != i for i, e in enumerate(h[:-1], 1))):
         return
     wait, store, reply = (e.args for e in c[:3])
+    ages = [e.args[3] for e in h[:-1]]
+    # The guest echoes the exact transmitted age. Only the first two
+    # sends are individual records. A later repeat may be the first seen.
+    received = [e.args[1] for e in c if e.op in ("c_wait", "c_repeat")]
+    if (ages != sorted(set(ages)) or received != sorted(set(received))
+            or any(age not in ages and (sends <= 2 or age <= ages[-1]) for age in received)
+            or (duration >= 0 and duration < max(ages[-1], received[-1])-1)):
+        return
     if (wait[2] != wait[1]+1250 or store[4] != wait[2] or store[2] < 550
-            or (len(c) == 4 and sends == 1) or (duration >= 0 and duration < h[-2].args[3]-1)
+            or (len(c) == 4 and sends == 1)
             or reply[1] != answer or (store[1] in (1, 2)) != (answer == 1)):
         return
     if answer == 1 and (not wait[3] or wait[4] < wait[2] or store[3] < store[4] or store[2] > 2000):
@@ -102,6 +282,7 @@ def _chest(h, c):
 def summarize(events) -> list[str]:
     """No shared timeline. Within each role require one uninterrupted, unambiguous chain."""
     rows, checks = defaultdict(list), defaultdict(list)
+    slots, last_slot = {}, 0
     counts, peaks, examples = Counter(), {}, {}
     blocked, sent, runs, latest = set(), defaultdict(set), set(), {}
 
@@ -113,6 +294,11 @@ def summarize(events) -> list[str]:
         domain, op = getattr(e, "domain", None), getattr(e, "op", None)
         if type(domain) is not str or type(op) is not str:
             continue
+        if domain == "session" and getattr(e, "role", None) in ("H", "C") and hasattr(e, "args"):
+            if _terminal(e) or (op == "transition" and type(e.args) is tuple
+                                and len(e.args) == 2 and e.args[1] == 4):
+                latest.pop(e.role, None)
+            continue
         spec = {"save": _SAVE, "chest": _CHEST}.get(domain, {}).get(op)
         if not spec:
             continue
@@ -122,6 +308,12 @@ def summarize(events) -> list[str]:
             continue
         if not _valid(e, spec):
             counts["invalid"] += 1
+            if op == "h_slot":
+                if type(e.args) is tuple and e.args and type(e.args[0]) is int:
+                    slots[e.args[0]] = None
+                latest.pop("H", None)
+                example(e)
+                continue
             # Quarantine a recoverable reference. Without one, do not
             # certify a chain through an unknown boundary in this domain.
             i = int(op.startswith("h_") or op == "blocked")
@@ -143,6 +335,10 @@ def summarize(events) -> list[str]:
             else:
                 counts["invalid"] += 1
                 example(e)
+        elif op == "h_slot":
+            latest.pop("H", None)
+            slots[v[0]] = e if v[0] > last_slot else None
+            last_slot = max(last_slot, v[0])
         elif op == "h_check":
             latest["H"] = v[0]
             checks[v[0]].append(e)
@@ -191,7 +387,7 @@ def summarize(events) -> list[str]:
         c = [e for e in group if e.role == "C"]
         result = None
         if len(runs) == 1 and (domain, k) not in blocked and (domain, 0) not in blocked:
-            result = _profile(h, c, checks) if domain == "save" else _chest(h, c)
+            result = _profile(h, c, checks, slots) if domain == "save" else _chest(h, c)
         if not result:
             counts[domain+"_gap"] += 1
             example(group[0])

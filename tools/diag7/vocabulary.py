@@ -57,12 +57,12 @@ OPERATIONS = {
     """.split()),
     "save": frozenset("""
         armed c_auto c_repeat c_reply c_store c_wait cut h_base h_check h_expired h_reply
-        h_send import_begin import_end restore slot_missing
+        h_send h_slot import_begin import_end restore selected slot_missing
     """.split()),
     "session": frozenset("claim ended transition version".split()),
     "water": frozenset("deny gap loss step wx_ack wx_native wx_target".split()),
     "xp": frozenset("""
-        ambiguous applied attempt boundary covered defer delta halt incoming interrupted level
+        ambiguous applied attempt boundary covered defer delta halt hand_fx incoming interrupted level
         no_receipt not_offered offer paired receipt skip uncertain
     """.split()),
 }

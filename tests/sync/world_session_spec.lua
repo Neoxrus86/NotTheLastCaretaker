@@ -69,6 +69,8 @@ local function game(b)
     assert(path=="/Script/Voyage.Default__VoyageMiscBlueprintFunctionLibrary")
     return {IsValid=valid,GetWorldTimeSeconds=function()return a.now end}
   end
+  local diag=assert(loadfile(dir.."/coop_diag.lua","t",env))()
+  env.require=function(k)if k=="coop_diag" then return diag end;return require(k)end
   local n=assert(loadfile(dir.."/network.lua","t",env))()
   local c=Core.new({now=function()return a.now end,send=n.send,log=log},b.role)
   local w={GetAddress=function()return a.wid end}
@@ -76,6 +78,15 @@ local function game(b)
   a.chests=Chests.new({now=function()return a.now end,log=log})
   function a:start()
     local token=assert(n.prepare(b.slot))
+    local hit=0
+    for _,line in ipairs(self.logs)do
+      if line:find(" event save selected ",1,true) then
+        assert(line:match(" event save selected (%d+)\n$")== (b.digit=="A" and "10" or b.digit))
+        assert(not line:find(b.slot,1,true) and not line:find(b.transfer,1,true))
+        hit=hit+1
+      end
+    end
+    assert(hit==1)
     assert(token.transfer==b.transfer and token.image==b.image and not n.connected and not n.worldId)
     assert(get(b.report)==b.sid.." "..b.role.." LOADING\n")
     self.token=token

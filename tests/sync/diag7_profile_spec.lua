@@ -143,6 +143,9 @@ for _,invalid in ipairs({bad,other.."/"..other.."_AutoSave_0",base.."Foo_1"})do
   assert(not c.p.user and #c:rows("c_auto")==4)
 end
 assert(#c.sent==2 and #c:rows("c_reply")==2 and #c:rows("h_reply")==0 and #h:rows("c_auto")==0)
+local slots=h:rows("h_slot")
+assert(#slots==2 and slots[1][1]==1 and slots[1][2]==10 and slots[2][1]==2 and slots[2][2]==8)
+assert(#c:rows("h_slot")==0)
 h:finish();c:finish()
 local unknown=side("C",base.."AutoSave_0")
 advance(5,unknown)

@@ -14,8 +14,8 @@ The guest imports a copy of the host world. The two local slot numbers may diffe
 
 | Archive | SHA-256 |
 |---|---|
-| `NTLC-Sync-Test-7-CC24A6E2.zip` for both players | `0433af56c5503fc3c9419a0d2b5ccea0ac2f721eeef870c7bf988ce5a5720b7c` |
-| `NTLC-Sync-Test-7-Launcher-CC24A6E2-E020A9EA.zip` with optional launcher 1.1.0-sync7 | `2c53798fc039b8ba474fae902316893abe09b4fbf241018294be603cc43f5859` |
+| `NTLC-Sync-Test-7-BBA09860.zip` for both players | `37c3b9233e2d0c0029bb0feb9d6f891c7737253e4895365fc735b5cec5d7d2ed` |
+| `NTLC-Sync-Test-7-Launcher-BBA09860-E020A9EA.zip` with optional launcher 1.1.0-sync7 | `79e278d9144d4de2f4adf10d0fa813d8794784fd8cdc39ec3c369f205bee53d2` |
 
 These checksums refer to the tested packages. The [packager](tools/package.py) builds from the Git index. Reproducing the [launcher archive](tools/package_launcher.py) requires the same executable. Recompiling the Windows application can change its checksum.
 

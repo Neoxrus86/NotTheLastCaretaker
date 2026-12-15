@@ -50,6 +50,109 @@ def only(log):
 
 
 class ChannelTests(unittest.TestCase):
+    def test_import_and_bag_are_different_observations(self):
+        def entry(items, role="C", version=701):
+            lines = ["event session version " + str(version), "event session claim 0"]
+            lines += ["event save " + line for line in items]
+            payload = data("open start", *lines, window(len(lines), "stop"), role=role)
+            return report.render([scan(payload)])[0]
+
+        seq = ["import_begin 1", "import_end 1 15 1 1 1 1", "armed 1", "restore 1"]
+        good = entry(seq)
+        self.assertIn("C#5 — гость завершил проверенный импорт", good)
+        self.assertIn("C#7 — рюкзак гостя восстановлен и перечитан", good)
+        self.assertIn("при входе запросил ручной слот", entry(["armed 0"], "H"))
+        for step in range(4):
+            value = entry(seq[:step] + seq[step + 1:])
+            self.assertNotIn("восстановлен и перечитан", value)
+        for bad in ([*seq, "restore 1"], seq[:2] + ["armed 0", "restore 1"], seq[::-1],
+                    ["import_begin 0", *seq[1:]], [seq[0], "import_end 1 15 1 1 2 1", *seq[2:]],
+                    ["import_begin 1", "import_end 1 12 1 1 1 1", "armed 1", "restore 1"]):
+            self.assertNotIn("восстановлен и перечитан", entry(bad))
+        self.assertNotIn("восстановлен и перечитан", entry(seq, version=999))
+        self.assertNotIn("восстановлен и перечитан", entry(seq, role="H"))
+        self.assertIn("исход в журнале не найден", entry(seq[:-1]))
+        self.assertIn("Квитанция файла не подтверждена", entry([seq[0], "import_end 1 15 1 2 1 1", *seq[2:]]))
+
+    def test_load_warnings_stay_visible_after_an_import(self):
+        initial = ["event session version 701", "event save import_begin 1",
+                   "event save import_end 1 15 1 1 1 1", "event save armed 1"]
+        for code, desc in enumerate(("истекло", "роль", "слот отличается", "профиля нет",
+                                    "не прошёл проверку", "инвентарь", "не совпало", "не подтверждён"), 2):
+            events = initial + ["event save restore " + str(code), "event save slot_missing 3"]
+            full = data("open start", *events, window(len(events), "stop"), role="C")
+            text, _ = report.render([scan(full)])
+            self.assertIn(desc, text)
+            self.assertIn("трижды не нашла", text)
+            self.assertNotIn("удалён", text)
+            self.assertNotIn("восстановлен и перечитан", text)
+
+    def test_import_refused_before_file_readback(self):
+        for phase in range(16):
+            begin = "event save import_begin 1"
+            end = f"event save import_end 0 {phase} 0 0 1 1"
+            text, _ = report.render([scan(data("open start", "event session version 701", begin, end,
+                                                 window(3, "stop"), role="C"))])
+            self.assertIn("отказ импорта", text)
+            self.assertNotIn("завершил проверенный импорт", text)
+
+    def test_restore_blocked_on_ambiguous_links_and_bad_codes(self):
+        messages = ["open start", "event session version 701", "event save import_begin 1",
+                    "event save import_end 1 15 1 1 1 1", "event save armed 1", "event save restore 1"]
+        info = b"".join(row(i, m, role="C", link=1 if i < 6 else 2) for i, m in enumerate(messages, 1))
+        self.assertNotIn("восстановлен и перечитан", report.render([scan(info)])[0])
+        for line in ("event save slot_missing 2", "event save restore 101", "event save restore 1 2",
+                     "event save import_end 1 44571663 1 1 1 1"):
+            text = report.render([scan(data(*messages, line, role="C"))])[0]
+            self.assertIn("противоречивые сведения", text)
+            self.assertNotIn("44571663", text)
+            self.assertNotIn("восстановлен и перечитан", text)
+
+    def test_numeric_slot_changes_and_import_target_are_separate(self):
+        def text(role, *items):
+            events = ["event session version 701", *items]
+            return report.render([scan(data("open start", *events, window(len(events), "stop"), role=role))])[0]
+        for code in range(11):
+            slot = "AutoSave_0" if code == 10 else f"№ {code}"
+            claim = f"event session claim {int(code == 10)}"
+            chosen = f"event save selected {code}"
+            host = text("H", claim, chosen, "event save h_slot 1 8",
+                        "event save h_slot 2 8", "event save h_slot 3 10")
+            self.assertIn(f"проверен выбор записи хоста {slot}.", host)
+            self.assertIn("№ 8 × 2, AutoSave_0 × 1", host)
+            self.assertIn("H#6 — последнее замеченное изменение ручного слота № 8", host)
+            guest = text("C", claim, chosen)
+            if code < 10:
+                self.assertIn(f"местный слот импорта {slot}", guest)
+            else:
+                self.assertIn("противоречивые сведения", guest)
+            self.assertNotIn("восстановлен и перечитан", guest)
+
+    def test_slot_contradictions_cannot_make_success_or_leak_values(self):
+        for items in (["save selected 8"], ["session claim 1", "save selected 7"],
+                      ["session claim 0", "save selected 8", "save selected 8"],
+                      ["session claim 0", "save selected 5124567"]):
+            events = ["event session version 701", *["event " + i for i in items]]
+            result = report.render([scan(data("open start", *events, window(len(events), "stop")))])[0]
+            self.assertIn("противоречивые сведения", result)
+            self.assertNotIn("проверен выбор записи", result)
+            self.assertNotIn("5124567", result)
+        for bad in ("1 0", "0 2", "3 11", "2 3 4", "1 5124567"):
+            events = ["event session version 701", "event save h_slot 1 0", "event save h_slot " + bad]
+            result = report.render([scan(data("open start", *events, window(3, "stop")))])[0]
+            self.assertIn("изменениях слотов противоречивы", result)
+            self.assertNotIn("5124567", result)
+
+    def test_bag_arm_before_import_end_does_not_confirm_load(self):
+        messages = ("event session version 701", "event session claim 0", "event save selected 0",
+                    "event save import_begin 1", "event save armed 1", "event save import_end 1 15 1 1 1 1",
+                    "event save restore 1")
+        source = data("open start", *messages, window(len(messages), "stop"), role="C")
+        value = report.render([scan(source)])[0]
+        self.assertNotIn("завершил проверенный импорт", value)
+        self.assertNotIn("восстановлен и перечитан", value)
+        self.assertIn("порядок этапов", value)
+
     def test_numeric_boundaries(self):
         self.assertEqual(rec.metric_field("v=2/-10/-15/5")[1].total, -10)
         self.assertEqual(rec.metric_field("k=0")[1].total, 0)

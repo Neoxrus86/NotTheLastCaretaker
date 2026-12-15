@@ -276,3 +276,203 @@ do
   assert(not host.c.modTomb[key],"unknown guest deletion reserved host identity")
 end
 print(("ST7 build discovery: ST6 7/7, H+C 5-30 m 18/18, %d refused, retry and early delete OK"):format(denied))
+
+-- Use the shipping BeginPlay hook and queue, with synthetic actor handles.
+local function admission(s)
+  local env=setmetatable({
+    core=s.c,byAddr=s.reg,allCables={},register=s.register,queue={},RF_WAS_LOADED=1,
+    os={clock=function()return s.now end},
+    ok=function(a)return a and a:IsValid()end,
+    try=function(f,...)return f(...)end,
+    RegisterEndPlayPreHook=function(f)s.finish=f end,
+    RegisterBeginPlayPostHook=function(f)s.post=f end,
+  },{__index=_G})
+  local begin=block("  RegisterBeginPlayPostHook(function(ctx)",'  for _, fn in ipairs({ "OnFabricationStarted",')
+  local tick=block("  local batch, keep = queue, {}","  if Net.connected then Net.receive(function(l)")
+  local pump=assert(load(begin.."\nreturn function(now)\n"..tick.."\nend","@world_sync/begin","t",env))()
+  function s:queue(a)
+    function a:HasAnyFlags(flag)assert(flag==1);return self.loaded end
+    self.post({get=function()return a end})
+  end
+  function s:pump()
+    active=self
+    pump(self.now)
+    return #env.queue
+  end
+end
+
+-- Each side builds two same-class generators 180 ms apart. Delay the
+-- first result until after the second, or make the first mount appear
+-- after the initial 500 ms publication sample. Drop each first ACK.
+local function rapid(cls,mode,same,relative)
+  local h,c=scene("H",cls),scene("C",cls)
+  local both={h,c}
+  for _,s in ipairs(both) do
+    admission(s)
+    s[cls],s.results,s.acks={},{},{}
+    if relative then
+      s.deck.p,s.deck.r=0,0
+      s.boat.root.K2_GetComponentToWorld=function()return s.deck end
+    end
+  end
+  local function start(s,i)
+    local role=s.c.tag
+    local id=-(same and 100 or role=="H" and 100 or 220)-i
+    local a=s:place(mode=="far" and 14 or 5,(role=="H" and -480 or 50)+165*i,0,112.35,id)
+    s[cls][i]=a
+    s.results[i]={key=s.key,a=a}
+    if mode=="mount" and i==1 then a.parent,a.root.link=nil,nil end
+    if i~=1 or mode~="early" and mode~="far" then s:observe() end
+    s:queue(a)
+  end
+  local function drain(src,dst)
+    local out=src.out
+    src.out={}
+    active=dst
+    for i=#out,1,-1 do
+      local msg=out[i]
+      local key=msg:match("^g\tA\t(.+)$")
+      if key and not src.acks[key] then
+        src.acks[key]=true
+      else
+        if not key then
+          local k,r=Build.parse(msg,dst.c.tag)
+          assert(k and r.f==BARGE and r.mount=="V" and (r.deckAngles~=nil)==relative,mode)
+        end
+        assert(dst.b:receive(msg))
+      end
+    end
+  end
+  for step=0,90 do
+    local now=step*.06
+    for _,s in ipairs(both) do
+      s.now=now
+      if step==0 then start(s,1) end
+      if step==3 then start(s,2) end
+      if step==4 and (mode=="early" or mode=="far") then
+        active=s
+        s.a=s.results[1].a
+        s:observe()
+      end
+      if step==12 and mode=="mount" then
+        local a=s.results[1].a
+        a.parent,a.root.link=s.boat,s.boat.root
+      end
+      s:pump();s:tick(now)
+    end
+    if step%6==0 then drain(h,c);drain(c,h) end
+  end
+  for _,s in ipairs(both) do
+    local t=s==h and c or h
+    assert(s.spawns==2 and s.welds==2 and s:pump()==0,mode)
+    for _,v in ipairs(s.results) do
+      local k=v.key
+      assert(s.c.movers[k]==v.a and v.a.parent==s.boat and v.a.root.link==s.boat.root)
+      local copy=assert(t.c.movers[k],mode)
+      assert(copy.parent==t.boat and copy.root.link==t.boat.root,mode)
+      local x,y,z=Boats.toDeck(s.deck,v.a.loc.X,v.a.loc.Y,v.a.loc.Z,0)
+      local xx,yy,zz=Boats.toDeck(t.deck,copy.loc.X,copy.loc.Y,copy.loc.Z,0)
+      assert(math.abs(xx-x)<.02 and math.abs(yy-y)<.02 and math.abs(zz-z)<.02)
+      assert(s.b.confirmed[k] and not s.b.sent[k] and not s.c.modNewQ[k])
+    end
+  end
+end
+function kismet:InverseTransformRotation(d,r)return Rot.make(0,Rot.w(r)-d.w,0)end
+function kismet:TransformRotation(d,r)return Rot.make(0,Rot.w(r)+d.w,0)end
+for _,cls in ipairs({PANEL,WIND}) do
+  for _,mode in ipairs({"normal","mount","early","far"}) do
+    for _,same in ipairs({false,true}) do
+      for _,relative in ipairs({false,true}) do rapid(cls,mode,same,relative) end
+    end
+  end
+end
+
+-- A late result must never inherit a different machine, boat or identity.
+local function earlyNegative(cls,role,mode)
+  local s=scene(role,cls)
+  admission(s)
+  local a=s:place(5,100,0,112.35,-817)
+  local key=s.key
+  if mode=="loaded" then a.loaded=true end
+  if mode=="noMount" then a.parent,a.root.link=nil,nil end
+  if mode=="old" then s.c:note("-817") end
+  s:queue(a);s:pump()
+  s.now=.06
+  if mode=="endPlay" then
+    -- A stale handle must not resume merely because a native address and
+    -- all scalar observations happen to be reused after EndPlay.
+    s.finish({get=function()return a end},{get=function()return 2 end})
+  elseif mode=="role" then s.c.tag=role=="H" and "C" or "H"
+  elseif mode=="id" then a.pc.PersistentUniqueIdRuntime=-818
+  elseif mode=="component" then
+    local p=obj("other")
+    p.RuntimeActorClass,p.PersistentUniqueIdRuntime,p.owner=s.cls,-817,a
+    a.pc=p
+  elseif mode=="root" then a.root=obj("new");a.root.link=s.boat.root;a.root.owner=a
+  elseif mode=="instance" then a.name=a.name.."_other"
+  elseif mode=="disconnect" then s.b:reset()
+  elseif mode=="saved" then s.c:note("-817")
+  elseif mode=="world" then s.world=obj("newWorld")
+  elseif mode=="room" then s.room="11-22-33"
+  elseif mode=="destroyed" then a.dying=true
+  elseif mode=="expired" then s.now=2.01
+  elseif mode=="wrongMaker" then s.maker.cls=obj("otherMaker")
+  elseif mode=="differentBoat" then s.boat.root=obj("VehicleMesh");s.boat.root.owner=s.boat;a.root.link=s.boat.root
+  elseif mode=="lostMount" then a.parent,a.root.link=nil,nil
+  elseif mode=="notFresh" then a.loaded=true
+  elseif mode=="noMount" then a.parent,a.root.link=s.boat,s.boat.root
+  elseif mode=="end" then s.c.modEndQ[key]=10
+  elseif mode=="tomb" then s.c.modTomb[key]=true end
+  if mode~="noResult" then s:observe() end
+  s:pump()
+  if mode=="postDetach" then a.parent,a.root.link=nil,nil end
+  if mode=="postIdentity" then a.pc.PersistentUniqueIdRuntime=-818 end
+  local t=s.now
+  for i=1,40 do
+    s.now=t+i*.1
+    s:pump();s:tick(s.now)
+  end
+  assert(s:pump()==0 and not s.c.modNewQ[key] and not s.b.sent[key] and #s.out==0,mode)
+end
+for _,cls in ipairs({PANEL,WIND}) do
+ for _,role in ipairs({"H","C"}) do
+   for _,mode in ipairs({"noResult","loaded","old","saved","role","id","component","root","instance",
+      "disconnect","world","room","destroyed","expired","wrongMaker","differentBoat","noMount",
+      "lostMount","notFresh","end","tomb","endPlay","postDetach","postIdentity"})do
+     earlyNegative(cls,role,mode)
+   end
+ end
+end
+
+-- The delay is bounded. A legitimate loose body remains loose. Off-deck
+-- placement must not be delayed. A different body cannot inherit a wait.
+for _,cls in ipairs({PANEL,WIND}) do
+  for _,role in ipairs({"H","C"}) do
+    for _,mode in ipairs({"loose","world","replace","changedRoom","changedId","changedRoot"}) do
+      local s=scene(role,cls)
+      local a=s:place(5,mode=="world" and 2600 or 100,0,112.35,-818)
+      a.parent,a.root.link=nil,nil
+      s:observe();assert(s.register(a,true))
+      s:tick(.52)
+      if mode=="world" then
+        assert(#s.out==1 and not select(2,Build.parse(s.out[1],role=="H" and "C" or "H")).f)
+      else
+        assert(#s.out==0 and s.c.modNewQ[s.key])
+        if mode=="replace" then s.c.movers[s.key]=s:actor(-818)
+        elseif mode=="changedRoom" then s.room="11-22-33"
+        elseif mode=="changedId" then a.pc.PersistentUniqueIdRuntime=-819
+        elseif mode=="changedRoot" then a.root=obj("other");a.root.owner=a end
+        for i=6,19 do s:tick(i*.1) end
+        assert(#s.out==0)
+        s:tick(2.01)
+        if mode=="loose" then
+          assert(#s.out==1)
+          local k,r=Build.parse(s.out[1],role=="H" and "C" or "H")
+          assert(k==s.key and r.f==BARGE and r.mount=="")
+        else assert(#s.out==0 and not s.b.sent[s.key]) end
+      end
+    end
+  end
+end
+
+print("PASS 32 rapid build pairs, 128 confirmations, 96 late-result guards and 24 loose-mount checks")

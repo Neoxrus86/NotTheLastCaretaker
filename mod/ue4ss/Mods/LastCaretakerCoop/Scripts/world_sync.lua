@@ -517,6 +517,10 @@ local function register(a, isNew)
       reg.loose = true
       byAddr[addr] = reg
       mobs:npcLoose(a)
+    elseif isNew and k.module and not k.switch and not k.door and not k.box and scanned2
+        and core.connected and core.build and not core.build.b.born[addr] and core.build.b.early then
+      local p=core.build.b.early(a)
+      if p then return false,p end
     end
     return true
   end
@@ -4114,6 +4118,7 @@ function W.start()
     if core.build then
       if core.build.b.trace then core.build.b.trace(core.build.b.born[addr],16) end
       core.build.b.born[addr]=nil
+      if core.build.b.waiting then core.build.b.waiting[addr]=nil end
     end
     local reg = byAddr[addr]
     local why = reason:get()
@@ -4471,7 +4476,18 @@ function W.tick(p, w, onPeer, vehicle)
       try(function()
         local a = e[1]
         if not ok(a) or byAddr[a:GetAddress()] then return end
-        if not register(a, not a:HasAnyFlags(RF_WAS_LOADED)) and now - e[2] < 2 then keep[#keep + 1] = e end
+        local fresh=not a:HasAnyFlags(RF_WAS_LOADED)
+        if e[3] then
+          if not fresh or now-e[2]>=2 or not core.build then return end
+          local ready=core.build.b.late(a,e[3])
+          if ready==nil then keep[#keep+1]=e;return end
+          if not ready then return end
+        end
+        local done,early=register(a,fresh)
+        if not done and now-e[2]<2 then
+          e[3]=early or e[3]
+          keep[#keep+1]=e
+        end
       end)
     end
   end

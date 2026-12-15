@@ -89,7 +89,7 @@ local function supported(o,a)
   return (k.module or k.box) and not (k.switch or k.door or k.item or k.npc or k.boat or k.cable)
 end
 function M.new(o)
-  local b={born={}}
+  local b={born={},waiting=setmetatable({},{__mode="v"})}
   local lastKey,lastAction,lastFailure
   local function mounting(key,attach,why)
     if type(key)=="string" and key:match("^new[HC]%-?%d+:[%w_]+_C$") then
@@ -164,6 +164,11 @@ function M.new(o)
   end
   -- OnActorSpawned and queued BeginPlay can straddle a tick. Keep only
   -- scalar evidence from the callback. A UE address alone can be reused.
+  local function witness(c,a,world,address,now)
+    return {t=now,world=addr(world),side=c.tag,actor=address,instance=name(a),
+      class=addr(a:GetClass()),root=addr(a:K2_GetRootComponent()),id=o.id(a),
+      room=c.build.room and c.build.room()}
+  end
   function b.result(a,maker)
     local world,c=o.world(),o.core
     if not c.connected or not live(maker,world) or className(maker)~="BP_Location_Fabricator_C" then
@@ -175,9 +180,7 @@ function M.new(o)
     for k,m in pairs(b.born) do if now-m.t>3 then b.trace(m,1);b.born[k]=nil end end
     local address=addr(a)
     if b.born[address] then D.add("build","result_repeat");return end
-    local m={t=now,world=addr(world),side=c.tag,actor=address,instance=name(a),
-      class=addr(a:GetClass()),root=addr(a:K2_GetRootComponent()),id=o.id(a),
-      room=c.build.room and c.build.room()}
+    local m=witness(c,a,world,address,now)
     b.born[address]=m
     -- A registered component may already exist in the native callback.
     -- Pin it now if available. Missing setup can still finish in BeginPlay.
@@ -214,13 +217,42 @@ function M.new(o)
     m.boat,m.mesh=addr(boat),addr(mesh)
     return true
   end
+  -- BeginPlay can be drained just before OnActorSpawned. Keep the original
+  -- queue entry only for an otherwise unregistered, already welded generator.
+  -- A late callback must identify that same runtime body and connection.
+  function b.early(a)
+    local cls=a:GetClass()
+    local kind=name(cls)
+    if kind~="BP_Module_WindTurbine_Small_C" and kind~="BP_Module_Rotator_Solar_Panel_Level2_New_C" then return end
+    local c,world=o.core,o.world()
+    if not live(a,world) or o.static(a) or o.known(a) or o.key(a) or not Protocol.allowed(o.path(cls),kind) then return end
+    local p=witness(c,a,world,addr(a),c.api.now())
+    if not p.room or not p.root or not p.id or c.seen[p.id] or not mounted(a,p) then return end
+    p.scope=b.born
+    b.waiting[p.actor]=p
+    D.add("build","early_wait")
+    return p
+  end
+  function b.late(a,p)
+    if p.scope~=b.born or b.waiting[p.actor]~=p or not o.core.connected then return false end
+    local m=b.born[p.actor]
+    if not m then return nil end
+    if m.t<p.t or m.actor~=p.actor or m.instance~=p.instance or m.world~=p.world
+        or m.class~=p.class or m.root~=p.root or m.id~=p.id or m.component~=p.component
+        or m.side~=p.side or m.room~=p.room or o.core.build.room()~=p.room
+        or not live(a,o.world()) or o.known(a) or o.key(a)
+        or not identity(a,a:K2_GetRootComponent(),o.id(a),p) then return false end
+    if not m.early then D.add("build","early_result") end
+    m.early,m.boat,m.mesh=true,p.boat,p.mesh
+    return true
+  end
   function b.sameResult(a,key,m)
     if not live(a,o.world()) or o.key(a)~=key or not identity(a,a:K2_GetRootComponent(),o.id(a),m) then
       b.trace(m,2)
       return false
     end
     -- A later hand-off may legitimately change the mount after the ACK.
-    if not m.far then return true end
+    if not m.far and not m.early then return true end
     local good,why=mounted(a,m)
     if not good then b.trace(m,10+mountReason(why)) end
     return good
@@ -242,7 +274,7 @@ function M.new(o)
         return false
       end
       m.id,m.root,m.far=id,addr(root),m.far or far
-      if m.far then
+      if m.far or m.early then
         local ok,why=mounted(a,m)
         if not ok then
           b.trace(m,10+mountReason(why),id)

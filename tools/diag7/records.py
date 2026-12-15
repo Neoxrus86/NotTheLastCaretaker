@@ -17,9 +17,9 @@ MAX_RUNS = 16
 MAX_NAMES = 1024
 NUM = r"(?:0|[1-9][0-9]{0,9})"
 KEY = re.compile(r"[a-z][a-z0-9_]{0,19}")
-TIME = r"(?P<time>(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{3})"
+TIME = r"(?P<time>(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{3,7})"
 PREFIX = re.compile(
-    rf"(?:\[(?:[0-9]{{4}}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) )?{TIME}[0-9]{{0,4}}\] (?:\[Lua\] )?)?"
+    rf"(?:\[(?:(?P<date>[0-9]{{4}}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])) )?{TIME}\] (?:\[Lua\] )?)?"
     r"\[Coop\] diag7 v=1 role=([HC]) run=([0-7][0-9a-f]{7}) "
     r"link=([1-9][0-9]{0,8}) n=([1-9][0-9]{0,11}) t=(0|[1-9][0-9]{0,11}) (.+)")
 SIGNED = re.compile(rf"-?{NUM}")
@@ -136,10 +136,18 @@ class Session:
     pending_metrics: dict = field(default_factory=dict)
     pending_limits: dict = field(default_factory=dict)
     pending_span: int | None = None
+    clock_breaks: list[int] = field(default_factory=list, repr=False)
+    suspect: set[int] = field(default_factory=set, repr=False)
+    _day: str | None = field(default=None, repr=False)
+    _clock: str | None = field(default=None, repr=False)
 
     def flag(self, key, n, value=1):
         if value:
             self.issues[key] += value
+            # positions is only the first three examples. Retain every affected
+            # sequence number for local evidence, including discarded duplicates.
+            if key in ("missing", "order", "malformed", "switch", "link", "invalid", "failed", "incomplete"):
+                self.suspect.add(n)
             if len(self.positions) < 3 and n not in self.positions:
                 self.positions.append(n)
 
@@ -149,7 +157,7 @@ class Session:
         self.pending_limits.clear()
         self.pending_span, self.pending_events = None, 0
 
-    def observe(self, link, n, t, clock, b, size):
+    def observe(self, link, n, t, clock, b, size, date=None):
         if n <= self.last:
             self.flag("order", n)
             self.unreliable = True
@@ -163,6 +171,14 @@ class Session:
             self.flag("order", n)
             self.unreliable = True
             return
+        # Mark discontinuities even on a non-event row. Never put dates in the report.
+        if clock:
+            full = clock.ljust(16, "0")
+            if ((self._clock and full < self._clock)
+                    or (date and self._day and date != self._day)):
+                self.clock_breaks.append(n)
+            self._day, self._clock = date or self._day, full
+            clock = clock[:12]  # Keep the original millisecond precision on Event.
         self.sizes += size
         self.records += 1
         self.last, self.time = n, t
@@ -200,6 +216,8 @@ class Session:
             group, skipped, metrics = data
             check(group not in self.pending_limits)
             self.pending_limits[group] = skipped
+            if group in ("save", "session") and skipped > metrics:
+                self.suspect.add(n)
             self.skipped[group] += skipped
             self.lost_metrics[group] += metrics
         elif kind == "window":
@@ -237,10 +255,10 @@ class Journal:
 
     def record(self, line, size):
         m = PREFIX.fullmatch(line)
-        if not m or m[3] == "00000000":
+        if not m or m[4] == "00000000":
             self.unreadable += 1
             return
-        clock, role, run, link, n, t, body = m.groups()
+        date, clock, role, run, link, n, t, body = m.groups()
         if self.role is None:
             self.role = role
         elif self.role != role:
@@ -258,7 +276,7 @@ class Journal:
                 previous.flag("switch", previous.last)
         self.current = run
         try:
-            s.observe(int(link), int(n), int(t), clock, body, size)
+            s.observe(int(link), int(n), int(t), clock, body, size, date)
         except Invalid:
             s.flag("malformed", int(n))
             s.reset(damaged=True)
@@ -268,6 +286,7 @@ class Journal:
 
     def finish(self):
         for s in self.runs.values():
+            s._day = s._clock = None
             if s.pending_metrics or s.pending_limits or s.link_pending:
                 s.flag("incomplete", s.last)
             if s.records == 0:

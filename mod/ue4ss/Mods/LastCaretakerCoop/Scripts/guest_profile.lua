@@ -396,6 +396,9 @@ local function host(self,now,slot,stamp,last,age)
     -- Only the launcher's selectable host saves can produce receipts.
     -- Rotation never reuses a receipt by slot: the exact image must match.
     if not profile(slot,slot:match("_AutoSave_0$")) then saving(self,2,now,age);return end
+    -- Summary only. A change observed here can still fail the image check.
+    local digit=slot:match("_(%d)$")
+    if digit then D.event("save","h_slot",self.diagSave,slot:match("_AutoSave_0$") and 10 or tonumber(digit)) end
     if type(age)~="number" or not (age>=0 and age<=2) or not settled(self,now,age+1.25) then
       saving(self,3,now,age);note(self,"skipped busy save");return
     end

@@ -5,7 +5,7 @@ from collections import Counter
 from itertools import chain
 import re
 
-from . import build_power, cargo_recycle, enemies, progress, save_chest, weather
+from . import build_power, cargo_recycle, enemies, minute, progress, save_chest, weather
 from .vocabulary import OPERATIONS, SOURCES
 
 STATES = ("START", "LOADING", "WAITING", "READY", "PAUSED", "BLOCKED",
@@ -24,6 +24,8 @@ BUILD = 701
 
 
 def selector(option, value):
+    if option == "--minute":
+        return minute.select(value)
     match = (AT if option == "--at" else AROUND).fullmatch(value)
     if not match:
         raise ValueError
@@ -80,6 +82,11 @@ def description(e):
         if gap >= -1 and cost >= 0:
             timing = f", интервал {gap} мс" if gap >= 0 else ""
             return f"{result} {cost / 1000:.1f} мс{timing}"
+    if result == "save.selected" and len(e.args) == 1 and 0 <= e.args[0] <= (10 if e.role == "H" else 9):
+        return f"{result} {save_chest.slot_label(e.args[0])}"
+    if (result == "save.h_slot" and e.role == "H" and len(e.args) == 2
+            and 1 <= e.args[0] < 2**31 and 0 <= e.args[1] <= 10):
+        return f"{result} {save_chest.slot_label(e.args[1])}"
     note = location(e)
     return f"{result} ({note})" if note else result
 
@@ -153,6 +160,9 @@ def timing(s):
     for domain, key, desc in (
         ("avatar", "switches", "смен движения"), ("avatar", "gait_mismatch", "расхождений шага"),
         ("avatar", "craft_frames", "кадров крафта"), ("avatar", "bad_pose", "плохих поз"),
+        ("build", "early_wait", "ожиданий результата постройки"),
+        ("build", "early_result", "поздних результатов постройки"),
+        ("build", "weld_pending", "повторных проверок крепления генератора"),
         ("net", "invalid_rx", "отклонено входящих"), ("net", "invalid_tx", "отклонено исходящих"),
         ("net", "read_limit", "чтений на пределе"), ("net", "old_link", "от старой пары"),
         ("net", "cleared", "снято с очереди"), ("net", "cut_batch", "остаток при обрыве"),
@@ -230,6 +240,9 @@ def section(sessions):
         lines.append(f"Неизвестных событий {omitted}. Их текст и поля скрыты.")
     for s in sessions:
         lines.extend(overview(s))
+        if version(s) == BUILD:
+            lines.extend(save_chest.load_summary(s))
+            lines.extend(save_chest.write_summary(s))
         lines.extend(timing(s))
     if any(version(s) is None for s in sessions):
         lines.append("Разбор игровых действий отключён из-за неизвестного выпуска.")
@@ -250,6 +263,8 @@ def section(sessions):
 
 def render(journals, focus=None):
     """Return (printable summary, successful lookup). Takes one or two journals."""
+    if isinstance(focus, minute.Minute):
+        return minute.render(journals, focus, version)
     lines = ["Sync Test 7 · H — хост, C — гость. # — номер записи diag7."]
     single = len(journals) == 1
     join = paired(journals)

@@ -1,5 +1,11 @@
 # Changelog
 
+## Sync Test 7 · BBA09860
+
+- Recheck the first building offer when a newly placed module settles onto a deck after registration. Cover both callback orders and reject conflicting attachments.
+- Distinguish a guest's observations after a death report from the host's removal request. Record local hand-crafting effects, selected slots and later host save changes without adding packets.
+- Find an incident by one local minute. Check for contradictory save sequences, retries and partial files before reporting a confirmed restore. [Diagnostic guide in Russian](docs/sync/diagnostics/README.md).
+
 ## Sync Test 7 · CC24A6E2
 
 - Measure the separation and angular difference of independently attached cargo in deck space. Preserve the refusal to move a conflicting native attachment. Distinguish the receiver's disagreement from a missing acknowledgement in older traces.

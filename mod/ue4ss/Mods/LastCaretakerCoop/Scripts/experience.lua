@@ -1193,10 +1193,16 @@ function X:tick(now,pc,world,hands)
   -- Only the local hand job observed by fabricator_visual, never the
   -- other player's visual effect. Track the end before the slower XP poll.
   if hands and recent(now,hands.at,1.1) then
-    if not self.handLast then self.handPawn=safe(function()return address(pc.Pawn)end) end
+    if not self.handLast then
+      self.handPawn=safe(function()return address(pc.Pawn)end)
+      -- Phases of the observed local visual signal only. A pause or a
+      -- missing sample can also stop it. No grant is inferred here.
+      D.event("xp","hand_fx",1)
+    end
     self.handLast,self.handEnd=now,nil
   elseif self.handLast then
     self.handEnd=recent(now,self.handLast,.55) and now or nil
+    D.event("xp","hand_fx",self.handEnd and 2 or 3)
     self.handLast=nil
   end
   if now<self.next then return end

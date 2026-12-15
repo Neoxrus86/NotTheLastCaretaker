@@ -876,6 +876,27 @@ local function handJobs(h,g,both)
   h.hands=nil
   play(h,g,.15)
 end
+do
+  local h,g=pair(side("H",8,95),side("C",8,95))
+  local d=require("coop_diag")
+  local saves=d.event
+  local phases={}
+  d.event=function(group,op,value,...)
+    if group=="xp" and op=="hand_fx" then phases[#phases+1]=value end
+    return saves(group,op,value,...)
+  end
+  handJobs(h,g,false)
+  play(h,g,1)
+  assert(table.concat(phases,",")=="1,2")
+  assert(#h.writes==0 and #g.writes==0 and not h:find("E") and not g:find("E"))
+  h.hands={at=now}
+  h:tick()
+  now=now+1.2
+  h.hands=nil
+  h:tick()
+  assert(table.concat(phases,",")=="1,2,1,3")
+  d.event=saves
+end
 for _,scenario in ipairs({"both","lost","one","none","other","late","busy","kill","anonymous","second"})do
   local h,g=pair(side("H",8,95),side("C",8,95))
   if scenario~="none" then handJobs(h,g,scenario~="one") end

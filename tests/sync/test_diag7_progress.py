@@ -42,6 +42,20 @@ def boundary_rows(role="H", split=False):
 
 
 class ProgressTest(unittest.TestCase):
+    def test_hand_signal_does_not_create_rewards(self):
+        base = [event(1, "xp.hand_fx", 1), event(2, "xp.hand_fx", 2),
+                event(3, "xp.hand_fx", 3), event(4, "xp.hand_fx", 0)]
+        value = report(*base)
+        self.assertIn("начал работы рук 1", value)
+        self.assertIn("остановок сигнала рук 1", value)
+        self.assertIn("пропусков наблюдения за руками 1", value)
+        self.assertIn("не доказывает изготовление", value)
+        self.assertNotIn("зачислено", value)
+        after = report(*base, event(5, "xp.offer", 1, 1, 2, 3, 0, 2, 2, 0))
+        self.assertIn("предложений за ручную работу 1", after)
+        self.assertNotIn("зачислено", after)
+        self.assertEqual(report(event(1, "xp.hand_fx", 0), event(2, "xp.hand_fx", 1, 2)), "")
+
     def test_empty_irrelevant_and_setup(self):
         self.assertEqual(summarize(()), [])
         self.assertEqual(summarize((

@@ -70,16 +70,124 @@ function N.offer(e,id,birth,late,resume)
   D.add("night","offer")
   life(e,id,birth,resume and 10 or late and 3 or 2)
 end
+-- The receipt and the clean scan can land in different summary windows.
+-- Count a terminal observation once. Never infer a living copy from silence.
+local priorNotice=setmetatable({},{__mode="k"})
+-- The same epoch text can be observed after a transport reset. Birth
+-- tables are recreated on every reset even if local history survives it.
+local cohorts=setmetatable({},{__mode="k"})
+local function cohort(e)
+  local t=cohorts[e.births]
+  if not t or t.epoch~=e.epoch then
+    t={epoch=e.epoch}
+    cohorts[e.births]=t
+  end
+  return t
+end
+local function outcome(key)
+  D.add("night",key)
+  D.add("night","d_end")
+end
+local function finish(t,id,key)
+  if not t.open or not t.open[id] then return end
+  t.open[id]=nil
+  t.count=t.count-1
+  if t.count==0 then t.open,t.check=nil,nil end
+  outcome(key)
+end
+local function expire(e,now)
+  local t=cohorts[e.births]
+  if not t or t.epoch~=e.epoch or not t.check or now<t.check then return end
+  -- Only unresolved stamped receipts survive. The 75 s continuity window
+  -- and the final clean scan have time to complete before this cutoff.
+  t.check=now+80
+  for id,q in pairs(t.open) do
+    if now-q.at>=80 then finish(t,id,"d_unknown")
+    else t.check=math.min(t.check,math.max(now+1,q.at+80)) end
+  end
+end
+local function guestNotice(e,id,birth,kind,hit)
+  if e.host~=false or kind~="event" or hit then return end
+  local b,a,r=e.births[id],e.links[id],e.remote[id]
+  if b and b.seq==birth and b.status=="bound" and r and not r.ended and not r.notified
+      and a and a.stamp and a.life==a.stamp and e.stamped[id]==a.stamp then
+    priorNotice[b]={epoch=e.epoch,id=id,birth=birth,seq=e.seq,life=a.stamp}
+  end
+end
+local function guestReply(e,id,birth,code,reason)
+  if e.host~=false or code~="lost" or reason~="local death via=event" then return end
+  local t,b=cohort(e),e.births[id]
+  if not b or b.seq~=birth then return end
+  local g=priorNotice[b]
+  if g and g.epoch==e.epoch and g.id==id and g.birth==birth and g.life==e.stamped[id]
+      and g.seq==e.seq then g.lost=true end
+  local q=t.open and t.open[id]
+  if q and q.birth==birth and q.life==e.stamped[id] then
+    -- This local status followed receipt of D. Its callback could predate D.
+    finish(t,id,"d_overlap")
+  end
+end
+local function guestDeath(e,id,birth)
+  if e.host~=false then return end
+  local t,b,r=cohort(e),e.births[id],e.remote[id]
+  local a,stamp=e.links[id],e.stamped[id]
+  local h=e.history and e.history.ids[id]
+  if t.open and t.open[id] then
+    finish(t,id,"d_unknown")
+    return outcome("d_unknown")
+  end
+  if not r or not r.ended or r.seq~=e.seq or e.removing[id] or e.waiting and e.waiting.id==id then
+    return outcome("d_unknown")
+  end
+  if not a and not stamp and not h and not r.notified
+      and (not b and not e.closed[id] or b and b.status=="blocked") then
+    return outcome("d_no_pair")
+  end
+  if not b or b.seq~=birth or not stamp then return outcome("d_unknown") end
+  local g=priorNotice[b]
+  if g and g.epoch==e.epoch and g.id==id and g.birth==birth and g.life==stamp and g.seq<=e.seq and g.lost
+      and r.notified and b.status=="lost" and not a then return outcome("d_first") end
+  local same=a and a.stamp==stamp and a.life==stamp and e.reserved[a.slot]==stamp
+  local paused=not a and h and h.epoch==e.epoch and h.birth==birth and h.life==stamp
+      and e.reserved[h.slot]==stamp
+  if b.status~="bound" or r.notified or not (same or paused) or (t.count or 0)>=256 then
+    return outcome("d_unknown")
+  end
+  if not t.open then t.open,t.count,t.check={},0,r.ended+80 end
+  t.open[id]={birth=birth,life=stamp,at=r.ended}
+  t.count=t.count+1
+  D.add("night","d_watch")
+end
+function N.absent(e,id,d,now)
+  if e.host~=false then return end
+  local t=cohort(e)
+  local q=t.open and t.open[id]
+  if not q then return end
+  local b,stamp=e.births[id],e.stamped[id]
+  -- A delayed receipt can outlive the ordinary birth record. It still
+  -- has to refer to the same opaque local generation as the original D.
+  if e.removing[id]~=d or d.verify or q.life~=d.life or now<q.at or now-q.at>=80
+      or stamp and stamp~=q.life or b and b.seq~=q.birth
+      or not d.recovered and (not b or not stamp or b.status~="bound") then
+    finish(t,id,"d_unknown")
+  else finish(t,id,d.recovered and "d_late" or "d_clear") end
+end
+function N.rejectedDeath(recent)
+  -- Counts attempts only, not unique deaths or transport losses.
+  D.add("night",recent and "d_far" or "d_stale")
+end
 function N.reply(e,id,birth,code,reason,seq)
   if code=="bound" then D.add("night","bound")
   elseif code=="blocked" or code=="fault" then D.add("night","refusal")
   elseif code=="lost" then D.add("night","lost")
   elseif code=="removed" then D.add("night","removed") end
   life(e,id,birth,status[code],why[reason] or (code=="blocked" and 29 or 0),0,seq)
+  guestReply(e,id,birth,code,reason)
 end
 function N.death(e,id,birth,kind,replaced)
   D.add("night","death")
   life(e,id,birth,11,evidence[kind],replaced and 1 or 0)
+  guestDeath(e,id,birth)
 end
 function N.pause(e,id,birth,reason)
   D.add("night","pause")
@@ -87,6 +195,7 @@ function N.pause(e,id,birth,reason)
 end
 function N.unavailable(e,now)
   local t=stream(e)
+  expire(e,now)
   if t.id then
     t.now=now
     D.add("night","pause")
@@ -96,6 +205,7 @@ function N.unavailable(e,now)
 end
 function N.notice(e,id,birth,kind,hit,seq)
   life(e,id,birth,16,evidence[kind],hit and 1 or 0,seq)
+  guestNotice(e,id,birth,kind,hit)
 end
 function N.defer(e,id,birth,reason)
   local t=stream(e)
@@ -348,6 +458,7 @@ function N.scan(e,now,obs,rows)
   t.now=now
   if t.next and now<t.next then return end
   t.next=now+.5
+  expire(e,now)
   local host,guest
   if e.host then host,guest=obs.origin,e.mate else host,guest=e.mate,obs.origin end
   if e.mate and e.mate.reported then

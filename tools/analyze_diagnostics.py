@@ -10,9 +10,10 @@ else:
     from diag7 import records, report
 
 
-USAGE = """python tools/analyze_diagnostics.py [--at H@01:52:28 | --around C#165] <log|zip> [<log|zip>]
+USAGE = """python tools/analyze_diagnostics.py [--minute H@01:46 | --at H@01:52:28 | --around C#165] <log|zip> [<log|zip>]
 H — хост, C — гость. Нужны исходный UE4SS.log, копия diag7 или ZIP лаунчера.
 Время местное для указанной стороны. Номер записи указан в поле n.
+--minute показывает одну минуту выбранной стороны, без общей сводки.
 Файлы только читаются. Для журналов без diag7 используйте tools/analyze_match.py."""
 
 
@@ -25,7 +26,7 @@ def main(args):
         print(USAGE)
         return 0
     focus = None
-    if args and args[0] in ("--at", "--around"):
+    if args and args[0] in ("--at", "--around", "--minute"):
         try:
             focus = report.selector(*args[:2])
         except (TypeError, ValueError):

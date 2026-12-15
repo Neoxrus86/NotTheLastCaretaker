@@ -14,6 +14,12 @@ _SKIPS = ("", "неоднозначная группа", "запрет напа�
 def _xp(op, a, add):
     # У предложения, попытки и квитанции разные суммы. В выдачу попадает только applied.
     match op, a:
+        case "hand_fx", (1,):
+            add("начал работы рук", priority=3)
+        case "hand_fx", (2,):
+            add("остановок сигнала рук", priority=3)
+        case "hand_fx", (3,):
+            add("пропусков наблюдения за руками", priority=2)
         case "applied", (i, s, regular, cap) if (
             i > 0 and s in _SOURCES and min(regular, cap) >= 0 and 0 < regular + cap <= 2500
         ):
@@ -28,8 +34,10 @@ def _xp(op, a, add):
                 add("последний проверенный переход", f"{before}→{after}", priority=0)
             elif ok == 0:
                 add("непроверенных переходов", detail="переход уровня не подтверждён")
-        case "offer", (i, s, amount, _, _, _, _, _) if i > 0 and s in _SOURCES and 0 < amount <= 2500:
+        case "offer", (i, s, amount, evidence, _, _, _, _) if i > 0 and s in _SOURCES and 0 < amount <= 2500:
             add("предложено напарнику очков", amount, priority=2)
+            if s == 1 and evidence == 3:
+                add("предложений за ручную работу", priority=2)
         case "incoming", (i, s, amount, _, _, _, _) if i > 0 and s in _SOURCES and 0 < amount <= 2500:
             add("входящих предложений")
         case "receipt", (i, s, _, status) if i > 0 and s in _SOURCES and 1 <= status <= 3:
@@ -72,7 +80,7 @@ def _boundary_match(trail, e):
             or not trail[-1].t <= e.t <= first.t + 12_000):
         trail.clear()
         return False
-    if e.op == "level":
+    if e.op == "level" or (e.op == "hand_fx" and e.args in ((1,), (2,), (3,))):
         return False
     if len(trail) == 8 or e.op not in ("paired", "incoming", "attempt", "applied"):
         trail.clear()
@@ -237,6 +245,7 @@ def summarize(events: tuple) -> list[str]:
     last = {"H": 0, "C": 0}
     trails = {"H": [], "C": []}
     coincidence = False
+    observed_hands = False
 
     def add(label, value=1, *, detail=None, priority=None):
         facts = groups.setdefault(key, Counter())
@@ -262,6 +271,8 @@ def summarize(events: tuple) -> list[str]:
         last[e.role] = e.n
         key = e.domain, e.role
         sections[e.domain][1](e.op, e.args, add)
+        if (e.domain, e.op) == ("xp", "hand_fx") and e.args in ((1,), (2,), (3,)):
+            observed_hands = True
         if e.domain == "xp" and _boundary_match(trails[e.role], e):
             coincidence = True
             add("совпадений сумм при подключении", detail="выдача после подключения")
@@ -279,6 +290,8 @@ def summarize(events: tuple) -> list[str]:
         limits = ["Пропуск записи в журнале не доказывает потерю."]
         if any(d == "xp" for d, _ in groups):
             limits.append("Попытка не гарантирует выдачу. Общий опыт неизвестен.")
+            if observed_hands:
+                limits.append("Остановка работы рук не доказывает изготовление или награду.")
         if coincidence:
             limits.append("Сумма выдачи совпала с местной прибавкой при подключении. "
                           "Это не доказывает повтор. У разных действий суммы тоже могут совпасть.")

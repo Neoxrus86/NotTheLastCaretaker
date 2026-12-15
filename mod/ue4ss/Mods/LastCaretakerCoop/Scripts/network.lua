@@ -208,6 +208,9 @@ function M.prepare(slot)
   if not fout:write(marker) or not fout:flush() or read(out,#marker+1)~=marker then
     return M.stop("could not claim bridge","REUSED")
   end
+  -- The launcher and native path agree. Only a single digit or code 10
+  -- leaves this scope, never the path, account, image or bridge marker.
+  D.event("save","selected",number=="A" and 10 or tonumber(number))
   M.loading=true
   announce("LOADING","checking selected save")
   return t

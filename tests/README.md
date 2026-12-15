@@ -57,7 +57,7 @@ launcher sources. Keep real journals and saves out of Git.
 Use Python 3 and Lua 5.4 through Lupa. From the repository root, the following
 commands select the release and run individual regressions or the entire set.
 
-    python tests/sync/run.py --expect CC24A6E2
+    python tests/sync/run.py --expect BBA09860
     python tests/sync/run.py --suite startup_chest_spec.lua
     python tests/sync/run.py --suite cargo7_spec.lua
     python tests/sync/run.py --suite night_sparse_spec.lua
@@ -80,12 +80,15 @@ blocked Check-Coop.ps1 under its existing policy, which was left in place.
     python tests/sync/loopback_smoke.py --loopback-test --wide --pwsh PATH_TO_PWSH_EXE --work EXISTING_PRIVATE_FOLDER
     python tests/sync/test_readiness.py --engine pwsh.exe
     python tests/sync/test_analyze_match.py
+    python tests/sync/test_diag7_minute.py
+    python tests/sync/test_diag7_join.py
+    python tests/sync/test_diag7_night_outcomes.py
 
 To verify the main archive against the Git index, place the ZIP and its
 `.sha256` file in a separate folder, then run these commands with your paths.
 
-    python tools/package.py --out PATH_TO_ARCHIVES --expect CC24A6E2 --verify
-    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect CC24A6E2
+    python tools/package.py --out PATH_TO_ARCHIVES --expect BBA09860 --verify
+    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect BBA09860
 
 The wider check starts two hidden WPF windows and two loopback-only
 bridge processes. It simulates game state in Lua. A successful result

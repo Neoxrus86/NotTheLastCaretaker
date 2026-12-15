@@ -249,13 +249,47 @@ def summarize(events, metrics) -> list[str]:
             # A nearby H# link is only an example of a missing attachment.
             lines[near_line] += f" Наибольшее расхождение выбранной цели по сводкам C до поправки — {error} см."
 
-    if has("death", "removed", "lost") or h["death"] or c["death"]:
+    def guest_outcomes():
+        # Only positive counts from the guest. Receipt and resolution may be
+        # logged in different windows, including at either end of a slice.
+        parts = (("d_clear", "отсутствие подтверждено"),
+                 ("d_late", "позднее по истории"),
+                 ("d_first", "местная гибель до приёма"),
+                 ("d_overlap", "местный статус после приёма"),
+                 ("d_no_pair", "без подтверждённой пары"),
+                 ("d_unknown", "неясный исход"))
+        total = metric("C", "d_end")
+        values = [(label, metric("C", key)) for key, label in parts]
+        shown = [(label, n) for label, n in values if n]
+        extra = []
+        if total or shown:
+            if sum(n for label, n in shown) != total:
+                extra.append("Разбивка исходов C неполна")
+            else:
+                extra.append("Исходы C по сводкам — " +
+                             ", ".join(f"{label} {n}" for label, n in shown))
+                if total != metric("C", "death"):
+                    extra.append("Приём и исход могут попасть в разные окна")
+        elif metric("C", "d_watch"):
+            extra.append("Зарегистрированы проверки C, итог в сводках отсутствует")
+        far, stale = metric("C", "d_far"), metric("C", "d_stale")
+        if far:
+            extra.append(f"Попыток приёма вне допуска 125 см у C — {far}")
+        if stale:
+            extra.append(f"Попыток без свежего положения у C — {stale}")
+        return ". ".join(extra)
+
+    outcomes = guest_outcomes()
+    if outcomes or has("death", "removed", "lost") or h["death"] or c["death"]:
         if has("death"):
             text = f"Сообщения о гибели по сводкам — H отправил {stat('H', 'death')}, C принял {stat('C', 'death')}"
         else:
             text = f"Отдельные отметки гибели H {recorded('H', 'death')}, C {recorded('C', 'death')}"
         if has("removed", "lost"):
             text += f". Ответы C о снятии {stat('C', 'removed')}, о потере {stat('C', 'lost')}"
+        if outcomes:
+            text = (text + ". " + outcomes if has("death", "removed", "lost") or h["death"] or c["death"]
+                    else outcomes)
         add(text, "death")
 
     if h["gap"] or h["resume"] or c["resume"] or has("resume", "pause", "refusal"):

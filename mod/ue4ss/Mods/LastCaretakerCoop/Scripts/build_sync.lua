@@ -238,6 +238,20 @@ function B:publish(key,again)
   end
   self.describing[key]=nil
   if self.b.track then self.b.track(a,key,r) end
+  -- A native generator can acquire its VehicleMesh parent after the first
+  -- 500 ms sample. Acknowledging the loose copy would end publication.
+  -- Defer only that first loose barge offer, never reattach either body.
+  if c.connected and proof and not proof.far and not proof.delivered and side==c.tag
+      and not again and not self.sent[key] and not self.confirmed[key] and not c.modOwn[key]
+      and (name=="BP_Module_WindTurbine_Small_C" or name=="BP_Module_Rotator_Solar_Panel_Level2_New_C")
+      and r.f=="BP_Boat_Barge_C" and r.binding=="L" and not r.mount and type(proof.t)=="number" then
+    local now=c.api.now()
+    if now>=proof.t and now<proof.t+2 then
+      D.add("build","weld_pending")
+      c.modNewQ[key]=math.min(now+.2,proof.t+2)
+      return false,true
+    end
+  end
   if not c.connected then D.event("build","offline",ref(key),c.tag=="H" and 1 or 0);return c.tag=="H" end
   if job and not ready(self,key,job,c.api.now()) then return false end
   local q=r.deckAngles or r

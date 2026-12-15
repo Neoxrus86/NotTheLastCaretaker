@@ -917,7 +917,10 @@ function E:receive(f)
   local before=self.remote[id]
   if before and (before.seq>=seq or before.p.kind~=p.kind or before.ended) then return false end
   if op=="D" then
-    if not before or now-before.t>0.85 or dist(before.p,p)>125^2 then return false end
+    if not before or now-before.t>0.85 or dist(before.p,p)>125^2 then
+      if p.kind==NIGHT then Diag.rejectedDeath(before and now-before.t<=.85) end
+      return false
+    end
     self.seq=seq
     before.ended,before.seq=now,seq
     self.deaths=self.deaths+1
@@ -1483,6 +1486,7 @@ function E:follow(now,obs,rows)
     elseif obs.clean and now-d.at<.65 and not p then
       self.taggedKills=self.taggedKills+1
       if d.recovered then self.a.log("enemy6 recovered host death verified absent id="..id) end
+      Diag.absent(self,id,d,now)
       status(self,id,"removed","confirmed absent")
       self.removing[id]=nil
     elseif not obs.clean or now-d.at>=.45 or not p or p.life~=d.life then
