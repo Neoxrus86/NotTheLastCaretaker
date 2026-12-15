@@ -211,7 +211,7 @@ def make_game(folder, client, source_name=None, auto=False):
     """Real Lua load gate and network, fixture codec, clock, and UE objects."""
     lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False, register_builtins=False)
     lua.execute("package.path=''; package.cpath=''; os.execute=nil; io.popen=nil; package.loadlib=nil; python=nil")
-    for name in ("boxes", "guest_profile", "save_import", "network", "autoload"):
+    for name in ("boxes", "guest_profile", "save_import", "network", "autoload", "coop_diag"):
         lua.execute("local k,s=...; package.preload[k]=assert(load(s,k,'t'))", name,
                     (folder / SCRIPTS / (name + ".lua")).read_text("utf-8-sig"))
     ident = CLIENT if client else HOST

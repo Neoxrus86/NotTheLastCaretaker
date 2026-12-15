@@ -1,6 +1,35 @@
 -- Monotone cooperative quest milestones. Each PC keeps its own map, rewards and tracking.
 -- z A name index | z T name index | z F name 0. No asset paths or quest state blobs from a peer.
+local D=require("coop_diag")
 local Q={}
+local opCode={A=1,T=2,F=3,R=4,K=5}
+local function status(s)
+  if type(s)=="number" and s>=0 and s<=255 and s%1==0 then return s end
+  return -1
+end
+-- Aggregate periodic announcements. Report the first opcode/index in
+-- each direction only for a known local asset. Unknown peer names are skipped.
+local traces=setmetatable({},{__mode="k"})
+local function wire(self,sending,op,k,i)
+  if sending then
+    D.add("quest","tx")
+    if op=="A" then D.add("quest","tx_a") elseif op=="T" then D.add("quest","tx_t")
+    elseif op=="F" then D.add("quest","tx_f") elseif op=="R" then D.add("quest","tx_r")
+    else D.add("quest","tx_k") end
+  else
+    D.add("quest","rx")
+    if op=="A" then D.add("quest","rx_a") elseif op=="T" then D.add("quest","rx_t")
+    elseif op=="F" then D.add("quest","rx_f") elseif op=="R" then D.add("quest","rx_r")
+    else D.add("quest","rx_k") end
+  end
+  if not self.assets[k] then D.add("quest","before_catalog");return end
+  local t=traces[self]
+  if not t or t.count>=512 then return end
+  local key=(sending and "s" or "r")..op..":"..i..":"..k
+  if t[key] then return end
+  t.count,t[key]=t.count+1,true
+  D.event("quest","wire",sending and 1 or 2,opCode[op],D.ref(k),i)
+end
 Q.__index=Q
 local function valid(o) return o and o:IsValid() end
 local function safe(f,...) local good,a,b=pcall(f,...); if good then return a,b end end
@@ -22,6 +51,7 @@ local function catalog(self)
   if #order<1 then return false end
   table.sort(order)
   self.q,self.list,self.assets,self.idx=q,order,by,1
+  D.event("quest","catalog",#order)
   self.log("quests catalog="..#order)
   return true
 end
@@ -31,6 +61,7 @@ function Q.new(log,send,session)
   return q
 end
 function Q:reset()
+  traces[self]={count=0}
   self.ask={}
   self.q,self.assets,self.list,self.pending,self.sent,self.active,self.seen=nil,{},{},{},{},{},{}
   self.todo,self.tasks,self.observedAt,self.marks={},{},{},{}
@@ -55,12 +86,14 @@ function Q:receive(line,now)
   local i=tonumber(is)
   if i>254 or (op~="T" and i~=0) or (self.q and not self.assets[k]) then return false end
   local key=k..":"..op..":"..i
-  if self.pending[key] then return true end
-  if self.n>=128 then return false end
+  if self.pending[key] then D.add("quest","pending_duplicate");return true end
+  if self.n>=128 then D.add("quest","pending_full");return false end
   local ttl=op=="R" and 6 or op=="K" and 3 or 40
   self.pending[key]={key=key,op=op,k=k,i=i,untilAt=now+ttl,due=now,from=from,to=to}
   self.todo[#self.todo+1]=key
   self.n=self.n+1
+  D.sample("quest","pending",self.n)
+  wire(self,false,op,k,i)
   return true
 end
 local function emit(self,op,k,i,now)
@@ -68,6 +101,7 @@ local function emit(self,op,k,i,now)
   if (self.sent[key] or 0)>now then return end
   self.sent[key]=now+18
   self.send("z\t"..op.."\t"..k.."\t"..i)
+  wire(self,true,op,k,i)
 end
 -- Some quests finish in the same game tick as the last step. Their quest
 -- object has already gone away at the next poll. Save the exact step only
@@ -99,6 +133,7 @@ local function ask(self,k,x,a,now)
   if not owner(token) or not free(x) or not open(a) then return end
   self.ask[k]={token=token,at=now,object=addr(a)}
   self.send("z\tR\t"..k.."\t"..token.."\t-")
+  wire(self,true,"R",k,0)
 end
 local function matches(self,p,pc,x)
   return p and p.pc==addr(pc) and p.q==addr(self.q) and p.x==addr(x)
@@ -110,6 +145,7 @@ local function resume(self,pc,x,s,e,now)
   if e.op=="R" and s==4 then
     local a=self.q:GetQuestObject(pc,x)
     if open(a) and addr(pc) and addr(x) and addr(self.q) then
+      if not p then D.event("quest","reconnect",1,D.ref(e.k)) end
       self.paired[e.k]={pc=addr(pc),q=addr(self.q),x=addr(x),object=addr(a),at=now,me=me,peer=e.from}
     end
     return
@@ -120,6 +156,8 @@ local function resume(self,pc,x,s,e,now)
     if s==6 and p.done and now>=p.done and now-p.done<=90 and (not p.reply or now-p.reply>=3) then
       p.reply=now
       self.send("z\tK\t"..e.k.."\t"..me.."\t"..e.from)
+      wire(self,true,"K",e.k,0)
+      D.event("quest","reconnect",3,D.ref(e.k))
       self.log("quests offered verified free step "..e.k)
     end
     return
@@ -149,6 +187,7 @@ local function record(current,entry,ctx,result)
      result:get()~=true or addr(ctx:get())~=entry.id or addr(pc)~=entry.controller then return end
   entry.scope=nil
   self.marks[#self.marks+1]=entry
+  D.event("quest","native",1,D.ref(entry.k),entry.i)
 end
 function Q.hook(current)
   local stack,depth={},0
@@ -164,7 +203,9 @@ function Q.hook(current)
     if entry then safe(record,current,entry,ctx,result) end
   end
   local ok,b,c=pcall(RegisterHook,"/Script/Voyage.VoyageQuestSubsystem:CompleteTask",pre,post)
-  return ok and type(b)=="number" and b>0 and type(c)=="number" and c>0
+  local installed=ok and type(b)=="number" and b>0 and type(c)=="number" and c>0
+  D.event("quest","observer",installed and 1 or 0)
+  return installed
 end
 local function confirm(self,pc,m,now)
   if now<m.at or now-m.at>1.5 or addr(pc)~=m.controller or addr(self.q)~=m.id then return end
@@ -182,6 +223,7 @@ local function confirm(self,pc,m,now)
   self.tasks[k][i]=true
   local pair=self.paired[k]
   if pair and i==0 and pair.object==m.object and pair.at<=m.at then pair.verified=m.at end
+  D.event("quest","native",2,D.ref(k),i,status(s))
   self.log("quests verified native task "..k.." index="..i.." status="..s)
 end
 local function observe(self,pc,k,now)
@@ -189,6 +231,9 @@ local function observe(self,pc,k,now)
   if not valid(x) then return end
   local s=q:GetQuestStatus(pc,x)
   local before,prevAt=self.seen[k],self.observedAt[k]
+  if before~=s and (self.active[k] or s==4 or s==5 or before==1 and s==6) then
+    D.event("quest","state",D.ref(k),status(before),status(s))
+  end
   self.seen[k],self.observedAt[k]=s,now
   local pair=self.paired[k]
   if pair and (s~=4 and s~=5 and s~=6 or s==4 and pair.done or now<pair.at or now-pair.at>120) then
@@ -209,6 +254,7 @@ local function observe(self,pc,k,now)
       for i=0,math.min(254,#x.TasksArray-1) do
         if a:IsValidTaskIndex(i) and a:IsTaskCompleted(i) then
           self.tasks[k]=self.tasks[k] or {}
+          if not self.tasks[k][i] then D.event("quest","step",D.ref(k),i,status(s)) end
           self.tasks[k][i]=true
           emit(self,"T",k,i,now)
         end
@@ -219,6 +265,7 @@ local function observe(self,pc,k,now)
     -- Repeat only the request to start. The receiving game still has to
     -- accept it and decide whether it completes. Never backfill old saves.
     emit(self,"A",k,0,now)
+    D.event("quest","instant",D.ref(k))
     self.log("quests instant "..k)
   elseif s==6 and self.active[k] then
     -- Only a transition from an observed active mission can be shared.
@@ -237,6 +284,7 @@ local function observe(self,pc,k,now)
       if pair and pair.verified and self.tasks[k] and self.tasks[k][0] and now-pair.at<=30
         and safe(matches,self,pair,pc,x) and pair.me==self.session() and safe(free,x) then
         pair.done=now
+        D.event("quest","reconnect",2,D.ref(k))
       end
     end
     if type(self.active[k])=="number" and now>self.active[k] then
@@ -251,9 +299,13 @@ end
 -- Native effects can precede the Lua result or the next status read. Retry
 -- preconditions only. Keep this fence on reconnect, discard on world reload.
 local function issue(self,key,fn)
-  if self.issued[key] then return false end
+  if self.issued[key] then D.add("quest","spent");return false end
   self.issued[key]=true
+  local k,op,i=key:match("^([%w_]+):([ATF]):(%d+)$")
+  local ref=k and self.assets[k] and D.ref(k) or 0
+  D.event("quest","invoke",opCode[op] or 0,ref,tonumber(i) or -1,0)
   local ok,result=pcall(fn)
+  D.event("quest","invoke",opCode[op] or 0,ref,tonumber(i) or -1,not ok and 1 or result==true and 2 or 3)
   if not ok or result~=true then
     self.log("quests unconfirmed "..key..", check in game")
     return false
@@ -262,7 +314,7 @@ local function issue(self,key,fn)
 end
 local function apply(self,pc,e,now)
   local q,x=self.q,self.assets[e.k]
-  if not valid(x) then return false end
+  if not valid(x) then D.add("quest","asset_missing");return false end
   local s=q:GetQuestStatus(pc,x)
   local op,key=e.op,e.key
   if e.from then
@@ -270,31 +322,32 @@ local function apply(self,pc,e,now)
     -- object is visible. R retries only readiness reads on this connection.
     if op=="R" and (s==1 or s==2 or s==3 or s==4 and not valid(q:GetQuestObject(pc,x))) then return false end
     if not resume(self,pc,x,s,e,now) then return true end
+    D.event("quest","reconnect",4,D.ref(e.k))
     op,key="T",e.k..":T:0"
   end
-  if s==6 or s==7 or s==8 then return true end
+  if s==6 or s==7 or s==8 then D.add("quest","terminal");return true end
   if op=="A" then
     if s==4 or s==5 then
       if not self.active[e.k] then safe(observe,self,pc,e.k,now) end
       return true
     end
     if s==3 then return true end
-    if s~=1 or not q:CanAcceptQuest(pc,x,true) then return false end
+    if s~=1 or not q:CanAcceptQuest(pc,x,true) then D.add("quest","accept_wait");return false end
     -- Never force-start unavailable or aborted quests or ask for their rewards.
     if not issue(self,key,function()return q:BeginQuest(pc,x)end) then return true end
   elseif op=="T" then
-    if s~=4 then return s==5 end
+    if s~=4 then D.add("quest","task_state");return s==5 end
     local a=q:GetQuestObject(pc,x)
-    if not valid(a) or e.i>=#x.TasksArray or not a:IsValidTaskIndex(e.i) then return false end
-    if a:IsTaskCompleted(e.i) then return true end
+    if not valid(a) or e.i>=#x.TasksArray or not a:IsValidTaskIndex(e.i) then D.add("quest","task_missing");return false end
+    if a:IsTaskCompleted(e.i) then D.add("quest","task_already_done");return true end
     local task=x.TasksArray[e.i+1]
-    if not task or task.bConsumeSource~=false then return false end
-    if not q:CanCompleteTask(pc,x,e.i) or not a:CanCompleteTasks(e.i) then return false end
+    if not task or task.bConsumeSource~=false then D.add("quest","task_cost");return false end
+    if not q:CanCompleteTask(pc,x,e.i) or not a:CanCompleteTasks(e.i) then D.add("quest","task_wait");return false end
     if not issue(self,key,function()return q:CompleteTask(pc,x,e.i)end) then return true end
   else
-    if s~=5 then return false end
+    if s~=5 then D.add("quest","finish_state");return false end
     local a=q:GetQuestObject(pc,x)
-    if not valid(a) or not a:IsAllQuestTaskCompleted() then return false end
+    if not valid(a) or not a:IsAllQuestTaskCompleted() then D.add("quest","finish_wait");return false end
     if not issue(self,key,function()return q:CompleteQuest(pc,x,false)end) then return true end
   end
   self.sent[key]=now+18
@@ -332,7 +385,10 @@ function Q:tick(now,pc)
       local done=expired or safe(apply,self,pc,e,now)
       self.applying=false
       if done then
-        if expired then self.log("quests unresolved "..key) end
+        if expired then
+          D.event("quest","expired",opCode[e.op],self.assets[e.k] and D.ref(e.k) or 0,e.i)
+          self.log("quests unresolved "..key)
+        end
         self.pending[key]=nil;self.n=self.n-1
       end
     end

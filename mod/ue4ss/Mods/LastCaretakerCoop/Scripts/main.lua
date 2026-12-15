@@ -1,6 +1,7 @@
 -- The Last Caretaker Co-op - unofficial multiplayer mod, MIT license
 local UEHelpers = require("UEHelpers")
 
+local D = require("coop_diag")
 local W = require("world_sync")
 local Rot = require("rot")
 local Avatar = require("avatar")
@@ -10,7 +11,13 @@ local peerPose,peerAt = nil,0
 local function onPeer(kind, data)
     if kind=="P" then
         local pose=Avatar.parsePose(data)
-        if pose then peerPose,peerAt=pose,os.clock() end
+        if pose then
+            local seen=os.clock()
+            if peerPose and seen>=peerAt then
+                D.sample("avatar","pose_gap_ms",math.floor((seen-peerAt)*1000+.5))
+            end
+            peerPose,peerAt=pose,seen
+        else D.add("avatar","bad_pose") end
     end
 end
 local lastChar, lastPoseSent = nil, 0
@@ -212,6 +219,8 @@ local function ObservePose(now,s,x,y,z)
     d.n=d.n+1
     if d.moving~=nil and s.moving~=d.moving then d.changes=d.changes+1 end
     d.moving=s.moving
+    if now>=peerAt then D.sample("avatar","pose_age_ms",math.floor((now-peerAt)*1000+.5)) end
+    if W.fab4 and W.fab4.playing then D.add("avatar","craft_frames") end
     if now<d.next then return end
     d.next=now+3
     local actual,tick,err,gait=-1,"?",-1,"?"
@@ -227,6 +236,9 @@ local function ObservePose(now,s,x,y,z)
     end)
     pcall(function() gait=tostring(DummyActor.Mesh:GetAnimInstance().ShouldMove) end)
     local q=track.latest
+    D.add("avatar","switches",d.changes)
+    if err>=0 then D.sample("avatar","error_mm",math.floor(err*10+.5)) end
+    if gait~="?" and gait~=tostring(s.moving) then D.add("avatar","gait_mismatch") end
     print(("[Coop] avatar7 deck=%s frames=%d switches=%d move=%s gait=%s source=%.1f measured=%.1f applied=%.1f read=%.1f tick=%s err=%.2f h=%.1f/%.1f\n")
         :format(tostring(s.frame~=nil),d.n,d.changes,tostring(s.moving),gait,q.source,q.measured,s.speed,actual,tick,err,standing,crouched))
     d.n,d.changes=0,0
@@ -253,9 +265,19 @@ end
 -- Prime once per existing game-thread loop. Neither pass grants an entry.
 local primeTimer = require("phone_journal").prime
 local primeFrame = primeTimer
+local lastLoopAt,wasPlaying
 LoopInGameThreadWithDelay(40, function()
     if primeTimer then primeTimer("timer"); primeTimer=nil end
     do
+        local started=os.clock()
+        D.pump()
+        local inPlay=D.playing()
+        local gap=lastLoopAt and started>=lastLoopAt and math.floor((started-lastLoopAt)*1000+.5)
+        if gap then
+            D.sample("perf","gap_ms",gap)
+            if inPlay and wasPlaying then D.sample("perf","play_gap_ms",gap) end
+        end
+        lastLoopAt=started
         local good, fail = pcall(function()
             local PC = GetSafePlayerController()
             if not PC or not PC:IsValid() then State("no controller") return end
@@ -287,7 +309,9 @@ LoopInGameThreadWithDelay(40, function()
             if not vehicle then lastChar = myPawn end
             State("active")
             W.controller = PC
+            local beforeTick=os.clock()
             W.tick(myPawn, World, onPeer, vehicle)
+            D.sample("perf","world_us",math.floor((os.clock()-beforeTick)*1000000+.5))
 
             local loc = myPawn:K2_GetActorLocation()
             local ctrlRot = PC:GetControlRotation()
@@ -353,6 +377,7 @@ LoopInGameThreadWithDelay(40, function()
             local id=ship and ship.a:GetAddress() or nil
             local changed=frame~=fk or parentId~=id
             if changed then
+                D.add("avatar","new_frame")
                 local old=frame and W.boatPose(frame)
                 if old and old.a:GetAddress()~=parentId then old=nil end
                 if not track:rebase(old,ship,fk,standing,crouched,q) then track=Avatar.track() end
@@ -396,8 +421,21 @@ LoopInGameThreadWithDelay(40, function()
                 end
             end
             -- Keep the old timer as fallback if the frame hook is absent.
-            if not lastFrame or now-lastFrame>.080 then RenderAvatar(now) end
+            if not lastFrame or now-lastFrame>.080 then
+                D.add("avatar","fallback")
+                RenderAvatar(now)
+            end
         end)
+        local cost=math.floor((os.clock()-started)*1000000+.5)
+        D.sample("perf","loop_us",cost)
+        if inPlay and D.playing() then
+            D.sample("perf","play_loop_us",cost)
+            if (wasPlaying and gap and gap>=250) or cost>=100000 then
+                D.event("perf","slow",wasPlaying and gap or -1,cost)
+            end
+        end
+        wasPlaying=inPlay and D.playing()
+        if not good then D.add("perf","loop_error");D.fault(1,fail) end
         if not good and fail ~= lastFail then
             lastFail = fail
             print("[Coop] error: " .. tostring(fail) .. "\n")
@@ -429,6 +467,7 @@ LoopInGameThreadAfterFrames(1, function()
     if primeFrame then primeFrame("frame"); primeFrame=nil end
     local now=os.clock()
     local good,fail=pcall(RenderAvatar,now)
+    if not good then D.add("avatar","frame_error");D.fault(4,fail) end
     if good then lastFrame=now
     elseif fail~=lastFail and now>=nextFrameError then
         nextFrameError=now+3

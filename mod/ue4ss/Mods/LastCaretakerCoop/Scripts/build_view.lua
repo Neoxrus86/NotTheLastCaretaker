@@ -1,10 +1,20 @@
 -- UE4SS adapter for finished modules. Work on the game thread only.
 -- Do not queue recipes, consume materials or clone inventories.
+local D=require("coop_diag")
 local Protocol = require("build_sync")
 local Runtime = require("runtime_actor")
 local Rot = require("rot")
 local Saved = require("restore_ids")
 local M = {}
+local stages={OnFabricationStarted=1,OnFabricationFinished=2,OnFabricationCancelled=3,
+  OnFabricationPaused=4,OnFabricationResumed=5}
+local function mountReason(why)
+  return why=="runtime" and 1 or why=="runtime ID" and 2 or why=="barge" and 3
+    or why=="changed mount" and 4 or 0
+end
+local function refused(key,why)
+  D.event("build","body_reject",D.ref(key),why)
+end
 local function valid(a) return a and a:IsValid() end
 local function addr(a) if valid(a) then return a:GetAddress() end end
 local function name(a) return a:GetFName():ToString() end
@@ -80,6 +90,69 @@ local function supported(o,a)
 end
 function M.new(o)
   local b={born={}}
+  local lastKey,lastAction,lastFailure
+  local function mounting(key,attach,why)
+    if type(key)=="string" and key:match("^new[HC]%-?%d+:[%w_]+_C$") then
+      local token,action=D.ref(key),attach and 1 or 0
+      if why~=0 and lastKey==token and lastAction==action and lastFailure==why then
+        D.add("build","mount_repeat");return
+      end
+      lastKey,lastAction,lastFailure=token,action,why
+      D.event("build","mount",token,action,why)
+    end
+  end
+  -- The pre-existing callbacks may wrap the same UE actor differently.
+  -- Keep only weak keys and numeric labels. Never infer a match by time.
+  local phases=setmetatable({},{__mode="k"})
+  local results=setmetatable({},{__mode="k"})
+  -- Passive edge detection only on the same live Lua handle as a verified
+  -- build. Missing/ambiguous pose data never proves a change of attachment.
+  local tracks=setmetatable({},{__mode="k"})
+  function b.binding(a,mode)
+    local t=tracks[a]
+    if not t or (mode~="V" and mode~="L") then return end
+    local v=mode=="V" and 1 or 0
+    if t.mode~=nil and t.mode~=v then D.event("build","binding",t.key,t.mode,v) end
+    t.mode=v
+  end
+  function b.track(a,key,r)
+    if type(a)~="table" and type(a)~="userdata" then return end
+    local token=D.ref(key)
+    local t=tracks[a]
+    if not t or t.key~=token then tracks[a]={key=token} end
+    b.binding(a,r.mount=="V" and "V" or r.binding)
+  end
+  local serial=0
+  local function nextTrace()
+    serial=serial%2147483647+1
+    return serial
+  end
+  function b.phaseEnd()
+    phases=setmetatable({},{__mode="k"})
+    lastKey,lastAction,lastFailure=nil,nil,nil
+  end
+  function b.phase(maker,fn)
+    local stage=stages[fn]
+    if not stage or not maker then return end
+    if stage==1 then phases[maker]=nextTrace() end
+    D.event("build","phase",phases[maker] or 0,stage)
+    if stage==2 or stage==3 then phases[maker]=nil end
+  end
+  function b.trace(m,code,id)
+    local trace=m and results[m]
+    if not trace then return end
+    if trace.last==code then return end
+    trace.last=code
+    D.event("build","result",trace.n,code,D.ref(id or m.id))
+  end
+  function b.notify(hasItem)
+    D.event("build","completion",hasItem and 1 or 0)
+  end
+  function b.retire(key,destroy)
+    if type(key)=="string" and key:match("^new[HC]%-?%d+:[%w_]+_C$") then
+      D.event("build","end_play",D.ref(key),destroy and 1 or 0)
+    end
+  end
   local function component(a,m)
     local sub=o.subsystem()
     if not Saved.runtime(m.id) or not valid(sub) or addr(sub:GetWorld())~=m.world
@@ -93,13 +166,15 @@ function M.new(o)
   -- scalar evidence from the callback. A UE address alone can be reused.
   function b.result(a,maker)
     local world,c=o.world(),o.core
-    if not c.connected or not live(maker,world) or className(maker)~="BP_Location_Fabricator_C"
-        or not live(a,world) or o.static(a) or o.known(a) or o.key(a)
-        or not Protocol.allowed(o.path(a:GetClass()),className(a)) then return end
+    if not c.connected or not live(maker,world) or className(maker)~="BP_Location_Fabricator_C" then
+      D.add("build","maker_ignored");return
+    end
+    if not live(a,world) or o.static(a) or o.known(a) or o.key(a) then D.add("build","body_ignored");return end
+    if not Protocol.allowed(o.path(a:GetClass()),className(a)) then D.add("build","class_ignored");return end
     local now=c.api.now()
-    for k,m in pairs(b.born) do if now-m.t>3 then b.born[k]=nil end end
+    for k,m in pairs(b.born) do if now-m.t>3 then b.trace(m,1);b.born[k]=nil end end
     local address=addr(a)
-    if b.born[address] then return end
+    if b.born[address] then D.add("build","result_repeat");return end
     local m={t=now,world=addr(world),side=c.tag,actor=address,instance=name(a),
       class=addr(a:GetClass()),root=addr(a:K2_GetRootComponent()),id=o.id(a),
       room=c.build.room and c.build.room()}
@@ -110,7 +185,12 @@ function M.new(o)
       local ok,pc=pcall(component,a,m)
       if ok then m.component=pc end
     end
-    o.log("build4 native result "..className(a))
+    local kind=className(a)
+    local trace=nextTrace()
+    results[m]={n=trace}
+    D.event("build","native",trace,phases[maker] or 0,D.ref(m.id),D.item(kind),
+      m.root and 1 or 0,m.component and 1 or 0)
+    o.log("build4 native result "..kind)
   end
   local function identity(a,root,id,m)
     local c=o.core
@@ -136,10 +216,14 @@ function M.new(o)
   end
   function b.sameResult(a,key,m)
     if not live(a,o.world()) or o.key(a)~=key or not identity(a,a:K2_GetRootComponent(),o.id(a),m) then
+      b.trace(m,2)
       return false
     end
     -- A later hand-off may legitimately change the mount after the ACK.
-    return not m.far or mounted(a,m)
+    if not m.far then return true end
+    local good,why=mounted(a,m)
+    if not good then b.trace(m,10+mountReason(why)) end
+    return good
   end
   function b.notice(a)
     if live(a,o.world()) and className(a)=="BP_Location_Fabricator_C" then
@@ -153,6 +237,7 @@ function M.new(o)
     if m then
       local age=o.core.api.now()-m.t
       if age<0 or age>3 or not o.core.connected or not identity(a,root,id,m) then
+        b.trace(m,(age<0 or age>3) and 3 or not o.core.connected and 4 or 5,id)
         o.log("build7 refused stale result "..className(a))
         return false
       end
@@ -160,10 +245,12 @@ function M.new(o)
       if m.far then
         local ok,why=mounted(a,m)
         if not ok then
+          b.trace(m,10+mountReason(why),id)
           if m.wait~=why then o.log("build7 waiting for "..why.." "..className(a));m.wait=why end
           return nil -- bounded BeginPlay retry, never fall back to a nearby body
         end
       end
+      b.trace(m,m.far and 7 or 6,id)
       return true,m
     end
     if far then return false end
@@ -216,6 +303,7 @@ function M.new(o)
     if not (math.abs(r.Pitch)<2 and math.abs(r.Roll)<2) then return end
     local prev=ticket.contact
     if not prev then
+      D.event("build","landing",D.ref(key),1)
       ticket.contact={t=now,x=p.x,y=p.y,z=p.z,w=p.yaw,mesh=addr(mesh),body=addr(body)}
       return true
     end
@@ -226,8 +314,9 @@ function M.new(o)
     local reported=sub:AttachActor(a,mesh,false)
     if parentIs(a,boat,mesh) then
       if not c.cargo.localUntil[key] and not c.cargo.touched[key] then c.trail[key]=nil end
+      D.event("build","landing",D.ref(key),reported==true and 2 or 3)
       o.log("deck6 first landing confirmed native="..tostring(reported==true))
-    end
+    else D.event("build","landing",D.ref(key),4) end
   end
   function b.describe(a)
     if not live(a,o.world()) or not supported(o,a) or o.static(a) then return end
@@ -236,15 +325,16 @@ function M.new(o)
     r.class=o.path(a:GetClass())
     local up=a:GetAttachParentActor()
     if valid(up) then
-      if not r.f or className(up)~=r.f then return end
+      if not r.f or className(up)~=r.f then D.add("build","bad_frame");return end
       local boat,mesh=vessel(o,r.f,true)
-      if not boat or not parentIs(a,boat,mesh) then return end
+      if not boat or not parentIs(a,boat,mesh) then D.add("build","bad_mount");return end
       r.mount="V"
       if Protocol.deckRotation(className(a),r.f) then
         local ok,q=pcall(deckAngles,a,mesh)
         if ok then r.deckAngles=q end
+        if not ok or not q then D.add("build","angle_fallback") end
       end
-    elseif valid(a:K2_GetRootComponent():GetAttachParent()) or r.f and not vessel(o,r.f,false) then return end
+    elseif valid(a:K2_GetRootComponent():GetAttachParent()) or r.f and not vessel(o,r.f,false) then D.add("build","bad_parent");return end
     r.source=o.id(a)
     return r
   end
@@ -290,16 +380,17 @@ function M.new(o)
     end
     if not frame then return end
     local boat,mesh=vessel(o,frame,true)
-    if not boat then return end
+    if not boat then mounting(key,mount,1);return end
     if mount then
       if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent())
-        or not root:IsSimulatingPhysics(FName("None")) then return end
-      if sub:AttachActor(a,mesh,false)~=true or not parentIs(a,boat,mesh) then return end
+        or not root:IsSimulatingPhysics(FName("None")) then mounting(key,mount,2);return end
+      if sub:AttachActor(a,mesh,false)~=true or not parentIs(a,boat,mesh) then mounting(key,mount,3);return end
     else
-      if not parentIs(a,boat,mesh) or not sub:IsActorDetachable(a) then return end
+      if not parentIs(a,boat,mesh) or not sub:IsActorDetachable(a) then mounting(key,mount,4);return end
       sub:DetachActor(a,false)
-      if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent()) then return end
+      if valid(a:GetAttachParentActor()) or valid(root:GetAttachParent()) then mounting(key,mount,5);return end
     end
+    mounting(key,mount,0)
     o.log("cargo5 "..(mount and "attached " or "detached ")..className(a).." frame="..frame)
     return true
   end
@@ -334,11 +425,14 @@ function M.new(o)
   end
   function b.prepare(key,r)
     if not valid(o.world()) or not valid(o.subsystem()) then return end
-    if o.core.movers[key] then return nil,"conflict" end
+    if o.core.movers[key] then refused(key,1);return nil,"conflict" end
     local ticket={}
     if r.f then
       local boat,mesh=vessel(o,r.f,r.mount=="V")
-      if not boat then return nil,mesh end
+      if not boat then
+        if mesh=="conflict" then refused(key,2) else D.add("build","prep_boat") end
+        return nil,mesh
+      end
       ticket.boat,ticket.mesh=boat,mesh
     end
     -- A strictly identified body already present in the loaded host save
@@ -347,87 +441,94 @@ function M.new(o)
     if r.source~="" and r.source then
       local c=o.core
       local old=r.source..":"..r.name
-      if c.modTomb[old] or c.modEndQ[old] then return nil,"conflict" end
+      if c.modTomb[old] or c.modEndQ[old] then refused(key,3);return nil,"conflict" end
       local a=c.movers[old]
       if c.seen and c.seen[r.source] then
         -- This is an existing saved actor. A hand grab or its motion tail
         -- is temporary. Wait in the bounded offer queue instead of spending
         -- the one creation attempt on a rekey that must currently refuse.
-        if not a or c.held==old or c.trail[old] then return end
+        if not a or c.held==old or c.trail[old] then D.add("build","prep_saved");return end
         if c.tag~="C" or not Saved.runtime(r.source) or not c:trusted(r.source)
            or (key:sub(1,4)=="newH" and key~="newH"..old)
            or not b.matches(a,old,r.name,nil,r.source) or o.path(a:GetClass())~=r.class
            or not Runtime.registered(o.subsystem(),a,a:GetClass())
-           or d2(a,r)>180^2 or not o.restore then return nil,"conflict" end
-        if r.mount=="V" and not parentIs(a,ticket.boat,ticket.mesh) then return end
-        if r.mount~="V" and valid(a:GetAttachParentActor()) then return nil,"conflict" end
+           or d2(a,r)>180^2 or not o.restore then refused(key,4);return nil,"conflict" end
+        if r.mount=="V" and not parentIs(a,ticket.boat,ticket.mesh) then D.add("build","prep_parent");return end
+        if r.mount~="V" and valid(a:GetAttachParentActor()) then refused(key,5);return nil,"conflict" end
         ticket.saved,ticket.old=a,old
         return ticket
-      elseif a then return nil,"conflict" end
+      elseif a then refused(key,6);return nil,"conflict" end
     end
     -- Existing, local simultaneous and remotely created modules all count.
     for _,a in pairs(o.core.movers) do
-      if live(a,o.world()) and className(a)==r.name and d2(a,r)<35^2 then return nil,"conflict" end
+      if live(a,o.world()) and className(a)==r.name and d2(a,r)<35^2 then refused(key,7);return nil,"conflict" end
     end
     local cls=o.asset(r.class)
-    if not valid(cls) then return end
-    if o.path(cls)~=r.class or name(cls)~=r.name then return nil,"unsupported" end
+    if not valid(cls) then D.add("build","prep_asset");return end
+    if o.path(cls)~=r.class or name(cls)~=r.name then refused(key,8);return nil,"unsupported" end
     -- Include native results still waiting for their persistent id.
     for _,a in pairs(FindAllOf(r.name) or {}) do
-      if live(a,o.world()) and className(a)==r.name and d2(a,r)<35^2 then return nil,"conflict" end
+      if live(a,o.world()) and className(a)==r.name and d2(a,r)<35^2 then refused(key,9);return nil,"conflict" end
     end
     ticket.cls=cls
     if r.deckAngles then
       local k=StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
-      if not valid(k) or not valid(ticket.mesh) then return end
+      if not valid(k) or not valid(ticket.mesh) then D.add("build","prep_transform");return end
       local q=r.deckAngles
       local v=k:TransformRotation(ticket.mesh:K2_GetComponentToWorld(),Rot.make(q.p,q.w,q.r))
       r.p,r.w,r.r=Rot.p(v),Rot.w(v),Rot.r(v)
     end
     ticket.runtime=Runtime.prepare(o.world(),cls,r,o.rotate)
-    if not ticket.runtime then return end
+    if not ticket.runtime then D.add("build","prep_runtime");return end
     return ticket
   end
   function b.create(key,r,ticket)
     if ticket.saved then
       local a=ticket.saved
       if o.restore(a,ticket.old,key) then
+        b.track(a,key,r)
+        D.event("build","restored",D.ref(key),D.ref(ticket.old))
         o.log("build5 linked saved "..r.name)
         return a
       end
+      refused(key,10)
       return
     end
     local world,sub=o.world(),o.subsystem()
-    if not valid(world) or not valid(sub) or not valid(ticket.cls) then return end
+    if not valid(world) or not valid(sub) or not valid(ticket.cls) then refused(key,11);return end
     if ticket.boat then
       local boat,mesh=vessel(o,r.f,r.mount=="V")
-      if not boat or addr(boat)~=addr(ticket.boat) or addr(mesh)~=addr(ticket.mesh) then return end
+      if not boat or addr(boat)~=addr(ticket.boat) or addr(mesh)~=addr(ticket.mesh) then refused(key,12);return end
     end
     -- No retry past this point. SpawnActor may have committed even on error.
     local a=Runtime.create(ticket.runtime)
-    if not valid(a) or o.known(a) or addr(a:GetClass())~=addr(ticket.cls) then return end
+    if not valid(a) or o.known(a) or addr(a:GetClass())~=addr(ticket.cls) then refused(key,13);return end
     local created=addr(a)
     local ok,registered=pcall(function()
       if not live(a,world) or not supported(o,a) or d2(a,r)>70^2
-         or not Runtime.registered(sub,a,ticket.cls) then return false end
+         or not Runtime.registered(sub,a,ticket.cls) then refused(key,14);return false end
       o.mark(a,key)
       if r.mount=="V" then
         if not live(ticket.boat,world) or not valid(ticket.mesh)
-           or addr(ticket.mesh:GetOwner())~=addr(ticket.boat) then return false end
-        if not valid(a:GetAttachParentActor()) and sub:AttachActor(a,ticket.mesh,false)~=true then return false end
-        if not parentIs(a,ticket.boat,ticket.mesh) or d2(a,r)>70^2 then return false end
+           or addr(ticket.mesh:GetOwner())~=addr(ticket.boat) then refused(key,15);return false end
+        if not valid(a:GetAttachParentActor()) and sub:AttachActor(a,ticket.mesh,false)~=true then refused(key,16);return false end
+        if not parentIs(a,ticket.boat,ticket.mesh) or d2(a,r)>70^2 then refused(key,17);return false end
+        D.event("build","welded",D.ref(key),r.deckAngles and 1 or 0)
       end
       o.register(a,false)
-      return o.core.movers[key]==a and o.key(a)==key
+      local accepted=o.core.movers[key]==a and o.key(a)==key
+      if not accepted then refused(key,19) end
+      return accepted
     end)
-    if ok and registered then return a end
+    if ok and registered then b.track(a,key,r);return a end
     -- Roll back this exact new body only. Never use proximity to choose a victim.
-    if not ok then o.log("build5 registration error "..tostring(registered):sub(1,170)) end
+    if not ok then refused(key,18);o.log("build5 registration error "..tostring(registered):sub(1,170)) end
     if valid(a) and addr(a)==created and addr(a:GetClass())==addr(ticket.cls) then
       o.block(a,key)
-      if live(a,world) then sub:DestroyActor(a,0.0) end
+      if live(a,world) then D.event("build","rollback",D.ref(key),1);sub:DestroyActor(a,0.0)
+      else D.event("build","rollback",D.ref(key),2) end
       o.log("build4 rejected new body, requested rollback "..r.name)
-    end
+    else D.event("build","rollback",D.ref(key),3) end
   end
   return b
 end

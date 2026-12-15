@@ -2,7 +2,7 @@
 
 **Тестовая ветка для хоста и одного гостя.** Оба игрока используют одну версию игры, одинаковые скрипты и новый мост. Проверяли Steam **0.11.0.655540**, сборка **27024100**, Windows. Сетевой тест с двумя людьми на разных компьютерах ещё предстоит.
 
-[Как сыграть за один вход](PLAY-RU.md) · [Проверка установки](CHECK-RU.md) · [Что испытали](test-7.md) · [Разбор журналов](analyze-match-ru.md) · [Выпуск Sync Test 6](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [English](../../README.md)
+[Как сыграть за один вход](PLAY-RU.md) · [Проверка установки](CHECK-RU.md) · [Что испытали](test-7.md) · [Поиск по времени в диагностике](diagnostics/README.md) · [Разбор полных журналов](analyze-match-ru.md) · [Выпуск Sync Test 6](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [English](../../README.md)
 
 ## Выбор мира
 
@@ -14,8 +14,8 @@
 
 | Файл | SHA-256 архива |
 |---|---|
-| `NTLC-Sync-Test-7-C523951E.zip` для обоих | `02286f91f16b987a770e0a2f176d73cc20d740382d40cb3c5a7ff063bfffa323` |
-| `NTLC-Sync-Test-7-Launcher-C523951E-F4A3AA0A.zip` с лаунчером 1.1.0-sync7 | `b228f4de1eb7e8be403f991bfb535270adde1eef99d50d6d473c6aec84453d06` |
+| `NTLC-Sync-Test-7-3CE42813.zip` для обоих | `65a48b4dd0e0ce25d5fc97f11fbb2591b561653b8cfbc4be88b687ce879996a0` |
+| `NTLC-Sync-Test-7-Launcher-3CE42813-E020A9EA.zip` с лаунчером 1.1.0-sync7 | `4e6646767cb9dcd78fef7accdfbcc172586a723805473951f2d4e8a2e80bdda5` |
 
 Здесь указаны контрольные суммы проверенных комплектов. Исходники можно собрать [из индекса Git](../../tools/package.py). Для воспроизведения [архива лаунчера](../../tools/package_launcher.py) нужен тот же EXE. При самостоятельной компиляции его SHA-256 может измениться.
 

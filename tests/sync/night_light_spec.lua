@@ -20,24 +20,36 @@ local function ue(v)
   return v
 end
 function StaticFindObject(name) return ue({name=name}) end
+local initialRotation, refusePose
 local function world()
   local w = ue()
   function w:SpawnActor(cls,p,r)
-    local a = ue({loc=p,rot=r})
+    local a = ue({loc=p,rot=initialRotation or r,fail=refusePose,moves=0})
     local c = ue()
     if cls.name == "/Script/Engine.SpotLight" then a.SpotLightComponent=c
     else assert(cls.name == "/Script/Engine.PointLight"); a.PointLightComponent=c end
     function c:GetOwner() return a end
     function c:SetMobility(m) self.Mobility=m end
-    function c:SetIntensity(v) self.Intensity=v end
+    function c:SetIntensity(v)
+      if v>0 then a.movesBeforeLight=a.moves end
+      self.Intensity=v
+    end
     function c:SetAttenuationRadius(v) self.AttenuationRadius=v end
     function c:SetOuterConeAngle(v) self.OuterConeAngle=v end
     function c:SetInnerConeAngle(v) self.InnerConeAngle=v end
-    function c:SetVisibility(v) self.visible=v end
+    function c:SetVisibility(v)
+      if v then a.everVisible=true end
+      self.visible=v
+    end
     function c:SetLightColor(v,srgb) assert(srgb); self.color=v end
     function a:SetActorEnableCollision(v) assert(v==false) end
     function a:GetWorld() return w end
-    function a:K2_TeleportTo(pos,rot) self.loc,self.rot=pos,rot; return not self.fail end
+    function a:K2_TeleportTo(pos,rot)
+      self.moves=self.moves+1
+      if self.fail then return false end
+      self.loc,self.rot=pos,rot
+      return true
+    end
     function a:K2_DestroyActor()
       assert(not self.gone and c.Intensity==0 and c.visible==false)
       self.gone=true
@@ -93,8 +105,12 @@ local j=outgoing()
 local photometry="spot,12000.0,0,1600,20.0,35.0,218,230,187"
 assert(j:find(photometry..",h,",1,true)==1)
 pose()
+-- A newly created component may initially point away from the requested ray.
+initialRotation=Rot.make(-75,0,0)
 show(j)
+initialRotation=nil
 local lamp=assert(created[1])
+assert(lamp.movesBeforeLight==1 and lamp.moves==1)
 local clone=lamp.SpotLightComponent
 assert(clone.visible and clone.IntensityUnits==0 and clone.Intensity==12000 and clone.AttenuationRadius==1600)
 assert(clone.InnerConeAngle==20 and clone.OuterConeAngle==35 and clone.Mobility==2)
@@ -139,6 +155,17 @@ local function stayOff(sid)
   show(nil,true,sid)
   assert(#created==n)
 end
+-- A declined first pose must be hidden without configuring a positive intensity.
+refusePose=true
+pose()
+show(j)
+refusePose=nil
+local declined=created[#created]
+assert(declined.moves==1 and declined.gone and not declined.movesBeforeLight and not declined.everVisible)
+now=now+.2
+stayOff()
+show("-")
+now=now+.4
 lamp=turnOn()
 show(nil,false)
 assert(lamp.gone)
@@ -204,6 +231,7 @@ for _,bad in ipairs(failures) do
 end
 show(photometry.."|point,400.0,0,200,0.0,0.0,255,200,180")
 assert(created[#created].PointLightComponent.Intensity==400 and created[#created-1].SpotLightComponent.Intensity==12000)
+assert(created[#created].moves==0 and created[#created-1].moves==0)
 Gear.drop()
 for _,a in ipairs(created) do assert(a.gone) end
 print("PASS measured headlamp geometry, on/off, P and J expiry, reconnect, world, movement and "..#failures.." invalid light packets")

@@ -116,6 +116,29 @@ static class LauncherProbe
             Check((string)Get("lastWorld") == v, "missing world state " + v);
         }
         Check((bool)Get("restartRequired") && !(bool)Get("online"), "bad world still online");
+        // Terminal statuses from the same game are still meaningful offline.
+        // An ordinary disconnect must not reuse or promote a stale status.
+        foreach (string state in new string[] { "LOADING", "WAITING", "READY", "PAUSED",
+                                                "BAD_SAVE", "REUSED", "PEER_CHANGED", "WORLD_CHANGED", "BLOCKED" })
+        {
+            Set("online", false);
+            Set("restartRequired", false);
+            Set("lastWorld", "");
+            Set("receiptTime", DateTime.UtcNow.AddSeconds(-2).Ticks);
+            File.WriteAllText(world, id + " C " + state + "\n");
+            File.SetLastWriteTimeUtc(world, DateTime.UtcNow.AddSeconds(-10));
+            Call("RefreshWorld");
+            Check(!(bool)Get("restartRequired") && (string)Get("lastWorld") == "", "older offline file " + state);
+            File.SetLastWriteTimeUtc(world, DateTime.UtcNow.AddSeconds(10));
+            Call("RefreshWorld");
+            Check(!(bool)Get("restartRequired") && (string)Get("lastWorld") == "", "future offline file " + state);
+            File.SetLastWriteTimeUtc(world, DateTime.UtcNow.AddMilliseconds(-25));
+            Call("RefreshWorld");
+            bool terminal = state == "BAD_SAVE" || state == "REUSED" || state == "BLOCKED" ||
+                            state == "PEER_CHANGED" || state == "WORLD_CHANGED";
+            Check(!(bool)Get("online") && (bool)Get("restartRequired") == terminal &&
+                  (string)Get("lastWorld") == (terminal ? state : ""), "offline terminal check " + state);
+        }
         Call("StopBridge");
         Check((long)Get("bridgeSession") == 0, "peer session not reset");
         Set("dir", folder);
@@ -346,19 +369,26 @@ static class LauncherProbe
         var samples = Directory.CreateDirectory(Path.Combine(folder, "archive samples")).FullName;
         string oldPair = new string('1', 18), livePair = new string('2', 18);
         var account = new string('8', 17);
+        var original = new System.Collections.Generic.Dictionary<string, string>();
         foreach (string dir in new string[] { "in", "out" })
         {
             var oldFile = Path.Combine(samples, "coop_" + dir + "_" + oldPair + ".log");
             File.WriteAllText(oldFile, "stale " + dir);
             File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddHours(2));
             string transfer = new string('a', 32), suffix = "\t@7" + new string('1', 16) + "\n";
-            File.WriteAllText(Path.Combine(samples, "coop_" + dir + "_" + livePair + ".log"),
-                "s7\tB\tH\t" + transfer + "\nP\t" + dir + suffix +
+            string lines = "";
+            foreach (char action in "BQA") lines += "b7\t" + action + "\t" + transfer + "\t10-2\t10-3\t1\tprivate" + suffix;
+            foreach (char action in "LADVF") lines += "y7\t" + action + "\t" + transfer + "\tH\t10-2\t10-3\tprivate" + suffix;
+            lines += "b7\tV\tprivate\ny7\tB\tprivate\nb7\tQA\tprivate\ny7\t\n";
+            lines += "R\tprivate\ty7\tH\t10-2\t10-3\t12\t14" + suffix + "R\tprivate\ty7\nR\tordinary" + suffix + "R\ty7" + suffix;
+            string file = Path.Combine(samples, "coop_" + dir + "_" + livePair + ".log");
+            original[file] = "s7\tB\tH\t" + transfer + "\nP\t" + dir + suffix + lines +
                 "m7\tW\t" + transfer + "\titem\tmark" + suffix +
                 "i7\tB\t" + transfer + "\tmachine" + suffix +
                 "D\tid\tlabel\tstamp\t" + transfer + "\tmark\tsig" + suffix +
                 "D\tid\tlabel\tstamp" + suffix +
-                "p6\tS\t" + new string('b', 32) + "\t" + new string('c', 32) + "\t123\ttoken" + suffix);
+                "p6\tS\t" + new string('b', 32) + "\t" + new string('c', 32) + "\t123\ttoken" + suffix;
+            File.WriteAllText(file, original[file]);
         }
         File.WriteAllText(Path.Combine(samples, "coop_in_" + new string('3', 18) + ".log"), "unpaired");
         File.WriteAllText(Path.Combine(samples, "coop_in_unrelated.log"), "private");
@@ -367,6 +397,7 @@ static class LauncherProbe
         File.WriteAllText(Path.Combine(samples, "ue4ss", "UE4SS.log"), "save " + account + "\n");
         launcher.GetMethod("CollectLogs").Invoke(null,
             new object[] { samples, "peer 127.0.0.1 " + account, folder });
+        foreach (var item in original) Check(File.ReadAllText(item.Key) == item.Value, "collector changed the live wire");
         window.Close();
         Console.WriteLine("PASS WPF, manual releases, session ownership, roles, reconnect, hash " + expected);
     }

@@ -11,7 +11,11 @@ local function module(name,env)
   return assert(load(read("candidate/"..name..".lua"),"@"..name,"t",env or _G))()
 end
 local B=module("boxes")
-local C=module("chests",setmetatable({require=function(n) assert(n=="boxes") return B end},{__index=_G}))
+local C=module("chests",setmetatable({require=function(n)
+  if n=="coop_diag" then return require(n) end
+  assert(n=="boxes")
+  return B
+end},{__index=_G}))
 local world=read("candidate/world_sync.lua")
 local code=read("containers.lua"):gsub("%s+$","")
 local _,initial=assert(world:find("local xa = {",1,true))

@@ -134,7 +134,7 @@ class GuestSlotTests(unittest.TestCase):
         cls.lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False, register_builtins=False)
         cls.lua.execute("package.path=''; package.cpath=''; os.execute=nil; io.popen=nil; "
                         "package.loadlib=nil; python=nil")
-        for name in ("boxes", "guest_profile", "save_import"):
+        for name in ("boxes", "coop_diag", "guest_profile", "save_import"):
             file = mod / "ue4ss/Mods/LastCaretakerCoop/Scripts" / (name + ".lua")
             cls.lua.execute("local k,s=...; package.preload[k]=assert(load(s,k,'t'))",
                             name, file.read_text("utf-8-sig"))

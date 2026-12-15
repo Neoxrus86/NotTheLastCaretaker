@@ -26,7 +26,7 @@ class Unsupported(Exception):
     pass
 
 
-def read_zip(file, size):
+def read_zip(file, size, *, scanner=None):
     # CollectLogs writes a small, single-volume directory, no comment or ZIP64.
     # Reject an oversized central directory before ZipFile builds its entry list.
     if size < 42:
@@ -54,7 +54,7 @@ def read_zip(file, size):
         if item.compress_type == zipfile.ZIP_STORED and item.file_size != item.compress_size:
             raise Unsupported
         with archive.open(item, "r") as stream:
-            return scan(stream, item.file_size)
+            return (scanner or scan)(stream, item.file_size)
 
 
 def stamp(info):
@@ -62,7 +62,7 @@ def stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def analyze(name):
+def analyze(name, *, scanner=None):
     path = Path(name)
     if str(path).startswith(("//", "\\\\")):
         raise Unsupported
@@ -77,11 +77,11 @@ def analyze(name):
         header = file.read(4)
         file.seek(0)
         if header == b"PK\x03\x04":
-            result = read_zip(file, info.st_size)
+            result = read_zip(file, info.st_size, scanner=scanner)
         elif path.suffix.lower() == ".zip":
             raise Unsupported
         else:
-            result = scan(file, info.st_size)
+            result = (scanner or scan)(file, info.st_size)
         if stamp(os.fstat(file.fileno())) != stamp(info) or stamp(path.lstat()) != stamp(info):
             raise Unsupported
     return result

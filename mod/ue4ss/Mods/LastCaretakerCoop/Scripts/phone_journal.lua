@@ -1,6 +1,19 @@
 -- The one ordered telephone journal. All identities are local to this game
 -- instance. No remote path, actor, quest or inventory object is accepted.
+local D=require("coop_diag")
 local J={}
+-- Only bounded enum values cross the diagnostic API. Unknown failures and
+-- engine exceptions must never be serialized, even as hashed strings.
+local reasons={
+  ok=1,mask=2,observer=3,peer=4,wave=5,read=6,["peer-baseline"]=7,changed=8,selector=9,
+  flag=10,count=11,data=12,["unordered-or-complete"]=13,["save-subsystem"]=14,
+  ["pending-save"]=15,world=16,pawn=17,bound=18,voice=19,source=20,["fragment-path"]=21,
+  ["source-marker"]=22,day=23,["api-character"]=24,["api-method"]=25,["api-name"]=26,
+  ["api-path"]=27,["api-outer"]=28,["api-arguments"]=29,["api-shape"]=30,
+  declaration=31,baseline=32,state=33,unconfirmed=34,["stop withheld"]=35,
+  ["stop uncertain"]=36,["recorded and stopped"]=37
+}
+function J.diagReason(why)return reasons[why] or 0 end
 J.data="/Game/Data/LogData/DA_Log_Phone_Test.DA_Log_Phone_Test"
 local function id(x)
   if x and x:IsValid() then
@@ -57,6 +70,7 @@ end
 function J.prime(phase)
   local ok,mark,why=pcall(signature)
   if not ok or not mark then
+    D.event("phone","api_fail",ok and J.diagReason("api-"..why) or 6)
     if phase then print("[Coop] phone7 early API check "..phase.." failed "..(ok and why or "read").."\n") end
     return false
   end
@@ -168,6 +182,7 @@ function J.apply(r,pawn,b)
   if declaration~=b.declaration then return nil,"declaration" end
   local d,src=read(r,pawn,b,false)
   if not d or r.a.IsRinging~=false or r.c:IsPlaying()~=false then return nil,"changed" end
+  D.event("phone","entry_call",1,b.index)
   return pawn:UnlockLogFragment(d,b.index,src,false)
 end
 
@@ -212,6 +227,7 @@ function J.applyNatural(r,pawn,controller,b)
   if declaration~=b.declaration then return nil,"declaration" end
   local d,src=snapshot(r,pawn,controller,b,false)
   if not d or r.a.IsRinging~=true or r.c:IsPlaying()~=false then return nil,"changed" end
+  D.event("phone","entry_call",2,b.index)
   return pawn:UnlockLogFragment(d,b.index,src,false)
 end
 return J

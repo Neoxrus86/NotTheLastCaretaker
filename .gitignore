@@ -1,4 +1,5 @@
 coop_*
+!/mod/ue4ss/Mods/LastCaretakerCoop/Scripts/coop_diag.lua
 *.log
 *.dmp
 *.sav

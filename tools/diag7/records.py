@@ -1,0 +1,317 @@
+"""Bounded, read-only parser for v1 of the local UE4SS diagnostic channel."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+import re
+
+# Values are emitted by coop_diag.lua. Reject other text instead of showing
+# it to the user. Stable names supplied by the game are never required.
+DOMAINS = frozenset("session save chest cargo recycle xp night water boat cable "
+                    "build net avatar phone quest perf".split())
+LIMIT = 2147483647
+MAX_RECORDS = 180_000
+MAX_EVENTS = 80_000
+MAX_METRICS = 768
+MAX_RUNS = 16
+MAX_NAMES = 1024
+NUM = r"(?:0|[1-9][0-9]{0,9})"
+KEY = re.compile(r"[a-z][a-z0-9_]{0,19}")
+TIME = r"(?P<time>(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{3})"
+PREFIX = re.compile(
+    rf"(?:\[(?:[0-9]{{4}}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) )?{TIME}[0-9]{{0,4}}\] (?:\[Lua\] )?)?"
+    r"\[Coop\] diag7 v=1 role=([HC]) run=([0-7][0-9a-f]{7}) "
+    r"link=([1-9][0-9]{0,8}) n=([1-9][0-9]{0,11}) t=(0|[1-9][0-9]{0,11}) (.+)")
+SIGNED = re.compile(rf"-?{NUM}")
+DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,15})")
+STATS = re.compile(r"stats ([a-z]+) span=([0-9]{1,12}) (.*)")
+SKIPPED = re.compile(r"limit ([a-z]+) skipped=([0-9]{1,12})(?: metrics=([0-9]{1,12}))?")
+WINDOW = re.compile(r"window (period|change|stop|clock|link) span=([0-9]{1,12}) "
+                    r"events=([0-9]{1,4}) skipped=([0-9]{1,12}) invalid=([0-9]{1,12}) failed=([0-9]{1,12})")
+
+
+class Invalid(ValueError):
+    """Bad or incomplete row. No part of the row is exposed in the exception."""
+
+
+def check(condition):
+    if not condition:
+        raise Invalid
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    role: str
+    run: str
+    link: int
+    n: int
+    t: int
+    domain: str
+    op: str
+    args: tuple[int, ...]
+    time: str | None = None
+
+
+@dataclass(slots=True)
+class Metric:
+    count: int = 0
+    total: int = 0
+    low: int | None = None
+    high: int | None = None
+
+    def merge(self, v):
+        check(self.count == 0 or (self.low is None) == (v.low is None))
+        self.count += v.count
+        self.total += v.total
+        if v.low is not None:
+            self.low = v.low if self.low is None else min(v.low, self.low)
+            self.high = v.high if self.high is None else max(v.high, self.high)
+
+
+def metric_field(token):
+    key, sep, raw = token.partition("=")
+    check(sep and key != "span" and KEY.fullmatch(key))
+    parts = raw.split("/")
+    if len(parts) == 1:
+        check(DECIMAL.fullmatch(raw) and int(raw) <= 10_000_000 * LIMIT)
+        return key, Metric(1, int(raw))
+    check(len(parts) == 4)
+    n, total, lo, hi = parts
+    check(DECIMAL.fullmatch(n) and DECIMAL.fullmatch(total.removeprefix("-"))
+          and SIGNED.fullmatch(lo) and SIGNED.fullmatch(hi))
+    n, total, lo, hi = map(int, parts)
+    check(1 <= n <= 10_000_000 and -LIMIT <= lo <= hi <= LIMIT)
+    # Both extrema must have been observed at least once.
+    check(lo * (n - 1) + hi <= total <= hi * (n - 1) + lo)
+    return key, Metric(n, total, lo, hi)
+
+
+def parse_body(e, body):
+    if body == "open start" or body == "open resume":
+        return "open", body[5:]
+    if body.startswith("event "):
+        parts = body.split(" ")
+        check(3 <= len(parts) <= 11 and parts[1] in DOMAINS and KEY.fullmatch(parts[2]))
+        check(all(SIGNED.fullmatch(v) and abs(int(v)) <= LIMIT for v in parts[3:]))
+        return "event", Event(*e, parts[1], parts[2], tuple(map(int, parts[3:])))
+    if m := STATS.fullmatch(body):
+        check(m[1] in DOMAINS)
+        fields = [metric_field(k) for k in m[3].split(" ")]
+        check(1 <= len(fields) <= 72 and len(dict(fields)) == len(fields))
+        return "stats", (m[1], int(m[2]), fields)
+    if m := SKIPPED.fullmatch(body):
+        check(m[1] in DOMAINS and 0 <= int(m[3] or 0) <= int(m[2]))
+        return "limit", (m[1], int(m[2]), int(m[3] or 0))
+    if m := WINDOW.fullmatch(body):
+        check(int(m[3]) <= 400)
+        return "window", (m[1], *map(int, m.groups()[1:]))
+    raise Invalid
+
+
+@dataclass(slots=True)
+class Session:
+    role: str
+    run: str
+    first: int
+    last: int = 0
+    start: int = 0
+    time: int = 0
+    link: int = 0
+    records: int = 0
+    windows: int = 0
+    issues: Counter = field(default_factory=Counter)
+    skipped: Counter = field(default_factory=Counter)
+    lost_metrics: Counter = field(default_factory=Counter)
+    events: list[Event] = field(default_factory=list)
+    metrics: dict[tuple[str, str], Metric] = field(default_factory=dict)
+    names: set = field(default_factory=set)
+    positions: list[int] = field(default_factory=list)
+    sizes: int = 0
+    final: bool = False
+    link_pending: bool = False
+    opened: bool = False
+    segments: int = 0
+    unreliable: bool = False
+    pending_events: int = 0
+    pending_metrics: dict = field(default_factory=dict)
+    pending_limits: dict = field(default_factory=dict)
+    pending_span: int | None = None
+
+    def flag(self, key, n, value=1):
+        if value:
+            self.issues[key] += value
+            if len(self.positions) < 3 and n not in self.positions:
+                self.positions.append(n)
+
+    def reset(self, damaged=False):
+        self.unreliable = damaged
+        self.pending_metrics.clear()
+        self.pending_limits.clear()
+        self.pending_span, self.pending_events = None, 0
+
+    def observe(self, link, n, t, clock, b, size):
+        if n <= self.last:
+            self.flag("order", n)
+            self.unreliable = True
+            return
+        if n > self.last + 1:
+            self.flag("missing", n, n - self.last - 1)
+            self.reset(damaged=True)
+        if self.records == 0:
+            self.start = t
+        if t < self.time or link < self.link or self.final:
+            self.flag("order", n)
+            self.unreliable = True
+            return
+        self.sizes += size
+        self.records += 1
+        self.last, self.time = n, t
+        kind, data = parse_body((self.role, self.run, link, n, t), b)
+        if kind == "open":
+            self.segments += 1
+            if data == "start":
+                check(n == 1 and t == 0 and not self.opened)
+                self.opened = True
+            else:
+                check(link > self.link and (self.link_pending or self.records == 1))
+                self.link_pending = False
+        elif n == 1 or self.link and (link != self.link or self.link_pending):
+            self.unreliable = True
+            self.flag("link", n)
+            self.link_pending = False
+        self.link = link
+        if kind == "event":
+            check(self.pending_span is None and not self.pending_limits)
+            check(len(self.names) < MAX_NAMES or (data.domain, data.op) in self.names)
+            self.names.add((data.domain, data.op))
+            check(len(self.names) <= MAX_NAMES and self.pending_events < 400)
+            self.pending_events += 1
+            self.events.append(Event(data.role, data.run, link, n, t, data.domain, data.op, data.args, clock))
+        elif kind == "stats":
+            group, span, fields = data
+            check(self.pending_span in (None, span))
+            self.pending_span = span
+            for key, value in fields:
+                pair = group, key
+                check(pair not in self.pending_metrics)
+                self.pending_metrics[pair] = value
+            check(len(self.pending_metrics) <= MAX_METRICS)
+        elif kind == "limit":
+            group, skipped, metrics = data
+            check(group not in self.pending_limits)
+            self.pending_limits[group] = skipped
+            self.skipped[group] += skipped
+            self.lost_metrics[group] += metrics
+        elif kind == "window":
+            reason, span, count, skipped, invalid, failed = data
+            check(self.pending_span in (None, span))
+            self.flag("skipped", n, skipped)
+            self.flag("invalid", n, invalid)
+            self.flag("failed", n, failed)
+            if (self.unreliable or skipped != sum(self.pending_limits.values())
+                    or count != self.pending_events):
+                # Metrics in a torn block must never leak into the next block.
+                self.pending_metrics.clear()
+                self.flag("incomplete", n)
+            check(len(self.metrics.keys() | self.pending_metrics.keys()) <= MAX_METRICS)
+            for key, v in self.pending_metrics.items():
+                existing = self.metrics.get(key)
+                check(existing is None or (existing.low is None) == (v.low is None))
+            for key, v in self.pending_metrics.items():
+                self.metrics.setdefault(key, Metric()).merge(v)
+            self.windows += 1
+            self.final = reason in {"change", "stop"}
+            self.link_pending = reason == "link"
+            self.flag("clock", n, int(reason == "clock"))
+            self.reset()
+
+
+@dataclass
+class Journal:
+    runs: dict[str, Session] = field(default_factory=dict)
+    unreadable: int = 0
+    role: str | None = None
+    n_events: int = 0
+    n_rows: int = 0
+    current: str | None = None
+
+    def record(self, line, size):
+        m = PREFIX.fullmatch(line)
+        if not m or m[3] == "00000000":
+            self.unreadable += 1
+            return
+        clock, role, run, link, n, t, body = m.groups()
+        if self.role is None:
+            self.role = role
+        elif self.role != role:
+            raise Invalid
+        if run not in self.runs:
+            check(len(self.runs) < MAX_RUNS)
+            self.runs[run] = Session(role, run, int(n))
+        s = self.runs[run]
+        if run != self.current and self.current is not None:
+            previous = self.runs[self.current]
+            if not previous.final:
+                previous.flag("switch", previous.last)
+            if s.records:
+                s.flag("switch", int(n))
+                previous.flag("switch", previous.last)
+        self.current = run
+        try:
+            s.observe(int(link), int(n), int(t), clock, body, size)
+        except Invalid:
+            s.flag("malformed", int(n))
+            s.reset(damaged=True)
+        if body.startswith("event "):
+            self.n_events += 1
+            check(self.n_events <= MAX_EVENTS)
+
+    def finish(self):
+        for s in self.runs.values():
+            if s.pending_metrics or s.pending_limits or s.link_pending:
+                s.flag("incomplete", s.last)
+            if s.records == 0:
+                raise Invalid
+        return self
+
+
+def scan(stream, size, *, limits):
+    """Bind to the same file size, line and archive constraints as analyze_match."""
+    if size > limits.LOG_LIMIT:
+        raise limits.TooLarge
+    result = Journal()
+    rows = used = 0
+    while used < size:
+        rows += 1
+        if rows > limits.ROW_LIMIT:
+            raise limits.TooLarge
+        line = stream.readline(limits.LINE_LIMIT + 1)
+        if not line:
+            raise limits.Unsupported
+        used += len(line)
+        if len(line) > limits.LINE_LIMIT:
+            # Other mods can emit very long rows. They are not evidence of
+            # damage to this channel when their prefix is unrelated.
+            if b"[Coop] diag7" in line:
+                result.unreadable += 1
+            while line and not line.endswith(b"\n") and used < size:
+                line = stream.readline(limits.LINE_LIMIT + 1)
+                used += len(line)
+            continue
+        if b"[Coop] diag7" not in line:
+            continue
+        result.n_rows += 1
+        if result.n_rows > MAX_RECORDS:
+            raise limits.TooLarge
+        if len(line) > 600 or not line.endswith(b"\n"):
+            result.unreadable += 1
+            continue
+        if rows == 1:
+            line = line.removeprefix(b"\xef\xbb\xbf")
+        try:
+            text = line[:-1].removesuffix(b"\r").decode("ascii")
+        except UnicodeError:
+            result.unreadable += 1
+            continue
+        result.record(text, len(line))
+    return result.finish()

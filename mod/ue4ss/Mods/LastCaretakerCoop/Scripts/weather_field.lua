@@ -2,6 +2,7 @@
 -- instruments, wind forces, water). CurrentClimate is a short-lived result.
 -- Match the host with guest-only native volumes. Nothing is added to a preset,
 -- persistent actor or a map object. All owned volumes are dropped on stale data.
+local D=require("coop_diag")
 local Z={}
 Z.__index=Z
 local function valid(v)return v and v:IsValid()end
@@ -45,6 +46,7 @@ local function endHold(self,how)
  end
 end
 function Z:clear()
+ self.wx=nil
  endHold(self,"released")
  self:restore()
  self.lastCount,self.gain,self.command,self.still=nil,nil,nil,nil
@@ -390,12 +392,31 @@ local function gain(self,ws,where)
  local g=math.max(.76,math.min(1.30,cmd/v.SpeedInKm))
  return .32*(self.gain or 1)+.68*g
 end
-local function inspect(self,ws,where,data,send)
+-- Compare the existing native read with the preceding successful air-layer
+-- target, not with a new packet waiting for this tick. Keep primitives only.
+local function milli(v)return math.floor(v*1000+.5)end
+local function inspect(self,ws,where,data,now)
  local c,v,waves={},{},{}
  if ws:GetWeather(where,c,v,waves) and finite(c.Temperature,-150,200) and finite(c.Precipitation,0,500)
      and finite(v.Direction,-720,720) and finite(v.SpeedInKm,0,450) then
+  local temp,rain,dir,speed=c.Temperature,c.Precipitation,v.Direction,v.SpeedInKm
   self.log(("weather5 guest native query temp=%.2f rain=%.2f direction=%.2f speed=%.2f layers=%d host=%.2f/%.2f/%.2f/%.2f"):format(
-   c.Temperature,c.Precipitation,v.Direction,v.SpeedInKm,#waves,data[3],data[4],data[8],data[9]))
+   temp,rain,dir,speed,#waves,data[3],data[4],data[8],data[9]))
+  local a=self.wx
+  if self.interrupted or not a or not finite(now-a.received,0,.75)
+     or now<=a.applied or a.applied<a.received or not finite(a.seq,1,2147483647) or a.seq%1~=0 then
+   D.add("water","wx_stale")
+   return true
+  end
+  local dt,dr,dv=milli(temp-a.temp),milli(rain-a.rain),milli(speed-a.speed)
+  local bearing=math.min(speed,a.speed)>=1 and milli((dir-a.dir+180)%360-180)
+  D.sample("water","wx_temp_milli",math.abs(dt))
+  D.sample("water","wx_rain_milli",math.abs(dr))
+  D.sample("water","wx_speed_milli",math.abs(dv))
+  if bearing then D.sample("water","wx_dir_mdeg",math.abs(bearing)) end
+  D.sample("water","wx_tagged",a.tagged)
+  D.event("water","wx_native",a.seq,a.tagged,milli(now-a.received),dt,dr,bearing or 360001,dv,milli(now-a.applied))
+  return true
  end
 end
 -- Hold a complete pair of native layers during a brief pause in BOTH feeds.
@@ -462,6 +483,7 @@ function Z:linkChange(now,w,p,net,sky)
  if not self:keepsLink(now,w,p,net,true) then return false end
  -- Air and water packet sequences restart on the new connection.
  -- A repeated interruption never renews the retained pair's deadlines.
+ self.wx=nil
  self.still,self.info,self.lastSeq,self.next=nil,nil,0,0
  self.command,self.gain=nil,nil
  self.preset,self.ocean,self.refreshAt,self.oceanNext=nil,nil,0,0
@@ -519,6 +541,7 @@ local function updateField(self,now,w,p,role,online,send,sky,peer,net)
  if a and role=="C" and now>=a.air+1 and now>=a.wave+1 then
   local ok,hold=pcall(stable,self,w,p,ws,where,r,now)
   if ok and hold then
+   self.wx=nil
    if not a.held then a.held=true;self.log("weather6 retaining last complete field") end
    return
   end
@@ -529,7 +552,8 @@ local function updateField(self,now,w,p,role,online,send,sky,peer,net)
  end
  if now>=self.report and self.created.air then
   self.report=now+12
-  pcall(inspect,self,ws,where,r.v,send)
+  local ok,observed=pcall(inspect,self,ws,where,r.v,now)
+  if not ok or not observed then D.add("water","wx_missing") end
  end
  local measured,g=pcall(gain,self,ws,where)
  self.gain=measured and g or 1
@@ -539,6 +563,10 @@ local function updateField(self,now,w,p,role,online,send,sky,peer,net)
   self.log("weather5 guest fallback "..tostring(err))
   return
  end
+ local a0=self.wx or {}
+ a0.applied,a0.received,a0.seq,a0.tagged=now,r.at,r.seq,r.home and 1 or 0
+ a0.temp,a0.rain,a0.dir,a0.speed=r.v[3],r.v[4],r.v[8],r.v[9]
+ self.wx=a0
  if not pcall(homeClimate,self,w,where,r,peer,now) then release(self,"host") end
  if not self.noWaves then
   local done,why=pcall(waves,self,w,ws,where,now)

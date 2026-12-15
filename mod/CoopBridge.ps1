@@ -304,6 +304,9 @@ public static class CoopBridge {
     string ticket = transfer == null || link == 0 ? "" : "ST7 " + transfer + " " + image + " " + SaveSlot + "\nL7 " + link + "\n";
     if (on && (ticket == "" || expired)) throw new IOException("missing live transfer");
     string record = sid + " " + role + " " + (on ? "1" : "0") + "\n" + peer + "\n" + ticket;
+    // Only this terminal status has stopped attempting to reconnect. Keep
+    // a complete local transfer ticket so the game can distinguish a pause.
+    if (terminal && !on && ticket != "") record += "END7\n";
     string tmp = p + "." + sid + ".tmp";
     try {
       File.WriteAllText(tmp, record, U);

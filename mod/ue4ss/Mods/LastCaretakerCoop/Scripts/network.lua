@@ -1,6 +1,9 @@
 -- The Last Caretaker Co-op - unofficial multiplayer mod, MIT license
 -- An ONLINE bridge transports records. Only one verified load per bridge,
 -- and a live reply from that load on the other PC, admit gameplay.
+local D=require("coop_diag")
+local statusCode={LOADING=1,WAITING=2,READY=3,PAUSED=4,BLOCKED=5,BAD_SAVE=6,
+  WORLD_CHANGED=7,PEER_CHANGED=8,REUSED=9}
 local M = { connected = false, bridgeOnline = false, role = "H" }
 local sid, session, fout, fin, buf, dropping, nextCheck = nil, nil, nil, nil, "", false, 0
 local inbox, generation, reportPending = {}, 0, false
@@ -22,10 +25,13 @@ local function status()
   if not id then id,role,up=raw:match("^(%d+) ([HC]) ([01])%s*$") end
   if not id or #id>24 then return end
   local t={id=id,role=role,up=up=="1",peer=peer}
+  local ended=not t.up and tail and tail:match("END7\r?\n$")
+  if ended then tail=tail:sub(1,-#ended-1) end
   local transfer,image,digit,link=(tail or ""):match(
     "^ST7 ([0-9a-f]+) ([0-9a-f]+) ([0-9A])\r?\nL7 ([1-9]%d*)\r?\n$")
   if transfer and #transfer==32 and #image==32 and #link<=9 and (digit~="A" or role=="H") then
     t.transfer,t.image,t.digit,t.link=transfer,image,digit,tonumber(link)
+    t.terminal=ended~=nil and ended~=false
   end
   return t
 end
@@ -42,12 +48,15 @@ end
 
 local function announce(state, why)
   if M.state==state then return end
+  D.event("session","transition",statusCode[M.state] or 0,statusCode[state] or 0)
+  D.mark(state=="READY")
   M.state,reportPending=state,true
   log(state.." "..why)
   report()
 end
 
 local function disconnect()
+  if #inbox>0 then D.add("net","cleared",#inbox) end
   M.connected=false
   inbox={}
   if session then session.nonce,session.rx,session.tx=nil,nil,nil end
@@ -65,6 +74,7 @@ function M.stop(reason, state)
     fout:write("\ns7\tX\t",M.role,"\t",session.transfer,"\n")
     fout:flush()
   end
+  D.finish()
   return nil,reason
 end
 
@@ -82,6 +92,42 @@ local function sameSession(t,reference)
     and t.link>=reference.link)
 end
 
+-- The ending may already be in the inbox when OFFLINE wins the race
+-- with the game tick. Inspect only its last complete stop, never its payloads.
+local function peerStopAtEnd(s,size)
+  local count=math.min(size,96)
+  if not fin:seek("set",size-count) then return nil,"unreadable bridge inbox" end
+  local tail=fin:read(count)
+  if not tail or #tail~=count then return nil,"truncated bridge inbox" end
+  local role,transfer=("\n"..tail):match("\ns7\tX\t([HC])\t([0-9a-f]+)\r?\n$")
+  return role and role~=M.role and transfer==s.transfer
+end
+
+-- The bridge writes END7 only after it stops retrying a previous pair.
+-- A missing, truncated or ordinary offline record must still allow resume.
+local function terminal(t)
+  if t and t.terminal then
+    sid,M.role=t.id,t.role
+    M.bridgeOnline=false
+    D.bind(t.role,t.transfer,t.link)
+    D.event("session","ended")
+    M.stop("previous pair ended")
+    return true
+  end
+  -- The bridge publishes OFFLINE after finishing its input stream.
+  -- Try once per verified offline link. A read gap is not an ending.
+  local s=session
+  if s and fin and t and not t.up and t.transfer and s.offlineRead~=t.link and sameSession(t) then
+    s.offlineRead=t.link
+    local size=fin:seek("end",0)
+    if size and size>0 and peerStopAtEnd(s,size) then
+      D.bind(t.role,t.transfer,t.link)
+      M.stop("peer ended its world","PEER_CHANGED")
+      return true
+    end
+  end
+end
+
 -- Both game ticks can stall for the entire OFFLINE period. The bridge
 -- skips unsent log bytes on RESUME, so a new local link always requires a
 -- fresh challenge and snapshot. Keep the pinned world and game instances.
@@ -90,6 +136,8 @@ local function followLink(s,t)
   local hadChallenge=s.nonce~=nil
   disconnect()
   s.link=t.link
+  D.mark(false)
+  D.bind(t.role,t.transfer,t.link)
   s.probes,s.proof,s.lastProbe=nil,nil,nil
   s.clockStart,s.clockReady,s.replyAt=nil,nil,nil
   if hadChallenge then announce("PAUSED","bridge reconnected, checking the same games") end
@@ -104,7 +152,9 @@ function M.preflight()
   if planned and t and not sameSession(t,planned) then
     return M.stop("bridge changed in the menu","WORLD_CHANGED")
   end
+  if terminal(t) then return false end
   if t and t.transfer then
+    if not planned or planned.link~=t.link then D.bind(t.role,t.transfer,t.link) end
     planned=planned or t
     planned.link=t.link
     sid,M.role=planned.id,planned.role
@@ -135,7 +185,11 @@ function M.prepare(slot)
   local t=status()
   if planned and t and not sameSession(t,planned) then return M.stop("transfer changed","WORLD_CHANGED") end
   if t then sid,M.role=t.id,t.role end
+  if terminal(t) then return nil,M.blocked end
   if not t or not t.up or not t.transfer then return M.stop("missing verified save transfer") end
+  D.bind(t.role,t.transfer,t.link)
+  D.event("session","version",701)
+  D.event("session","claim",t.digit=="A" and 1 or 0)
   local previous,out=outbox(t)
   if previous==nil then return M.stop("missing bridge outbox") end
   if previous~="" then return M.stop("bridge already used by a game","REUSED") end
@@ -164,6 +218,7 @@ function M.arm(onLoad)
   if M.role=="C" and not session.admitted then return M.stop("guest travelled before host confirmation") end
   local t=status()
   if t and not sameSession(t) then return M.stop("bridge changed during load","WORLD_CHANGED") end
+  if terminal(t) then return nil,M.blocked end
   session.armed,session.onLoad=true,onLoad
   return true
 end
@@ -207,6 +262,7 @@ function M.update(now,w)
   M.bridgeOnline=t~=nil and t.up
   if M.blocked then return end
   if not s then
+    if planned and t and sameSession(t,planned) and terminal(t) then return end
     if t then sid,M.role=t.id,t.role end
     if w and M.bridgeOnline and playing() then
       if t.transfer then outbox(t) end
@@ -215,6 +271,7 @@ function M.update(now,w)
     return
   end
   if t and not sameSession(t) then return M.stop("bridge or transfer changed","WORLD_CHANGED") end
+  if terminal(t) then return end
   followLink(s,t)
   -- A read can overlap a status rewrite. Close the gate immediately,
   -- then distinguish a short write from a persistent legacy header.
@@ -257,22 +314,21 @@ function M.discard()
   -- X is terminal. Do not discard the peer's final stop during a slow
   -- load or after a pause. Leave the cursor at the sampled end.
   if size>0 and session then
-    local count=math.min(size,96)
-    if not fin:seek("set",size-count) then return M.stop("unreadable bridge inbox") end
-    local tail=fin:read(count)
-    if not tail or #tail~=count then return M.stop("truncated bridge inbox") end
-    local role,transfer=("\n"..tail):match("\ns7\tX\t([HC])\t([0-9a-f]+)\r?\n$")
-    if role and role~=M.role and transfer==session.transfer then M.stop("peer ended its world","PEER_CHANGED") end
+    local stopped,err=peerStopAtEnd(session,size)
+    if err then return M.stop(err) end
+    if stopped then M.stop("peer ended its world","PEER_CHANGED") end
   end
 end
 
 function M.send(line)
-  if not M.connected or not session or not session.tx then return end
+  if not M.connected or not session or not session.tx then D.add("net","no_link");return end
   if #line+#session.tx>65535 or line:find("[%z\r\n]") then
+    D.add("net","invalid_tx")
     if not M.skipped then log("invalid or oversized outbound record"); M.skipped=true end
     return
   end
-  if not fout:write(line,session.tx,"\n") then M.stop("could not write bridge outbox") end
+  if not fout:write(line,session.tx,"\n") then M.stop("could not write bridge outbox")
+  else D.sample("net","out_record_b",#line+#session.tx+1) end
 end
 function M.flush()
   if fout and not fout:flush() then M.stop("could not flush bridge outbox") end
@@ -285,6 +341,8 @@ local function readLines(cb)
   local d,err = fin:read(262144)
   if err then return M.stop("bridge read failed") end
   if not d or d == "" then return end
+  D.sample("net","in_chunk_b",#d)
+  if #d==262144 then D.add("net","read_limit") end
   local stream=buf..d
   local pos=1
   while true do
@@ -292,13 +350,15 @@ local function readLines(cb)
     if not e then break end
     if not dropping and e-pos<=65537 then
       local line=stream:sub(pos,e-1):gsub("\r$","")
-      if #line<=65536 and not line:find("[%z\r]") then cb(line) end
-    end
+      if #line<=65536 and not line:find("[%z\r]") then cb(line)
+      else D.add("net","invalid_rx") end
+    else D.add("net","discarded_rx") end
     dropping=false
     pos=e+1
   end
   if #stream-pos+1>65537 then dropping=true end
   buf=dropping and "" or stream:sub(pos)
+  if #buf>0 then D.sample("net","fragment_b",#buf) end
 end
 
 -- Only the host samples its advancing game clock. The pre-travel
@@ -370,6 +430,7 @@ local function current(s)
   if s.travel then return M.stop("guest world changed before import","WORLD_CHANGED") end
   local t=status()
   if t and not sameSession(t) then return M.stop("bridge changed while waiting for host","WORLD_CHANGED") end
+  if terminal(t) then return false end
   followLink(s,t)
   if not t or not t.transfer or not t.up then
     M.pauseGuest()
@@ -449,6 +510,7 @@ local function readyLink(s)
   if s.checkedLink then return true end
   local t=status()
   if t and not sameSession(t) then return M.stop("bridge or transfer changed","WORLD_CHANGED") end
+  if terminal(t) then return end
   if t and t.up and t.transfer and t.link==s.link then
     s.checkedLink=true
     return true
@@ -524,16 +586,18 @@ local function exchange(now)
     if l:sub(1,3)=="s7\t" then control(s,l,now)
     elseif M.connected and #l>#s.rx and l:sub(-#s.rx)==s.rx then
       inbox[#inbox+1]=l:sub(1,-#s.rx-1)
-    end
+    elseif #l>0 then D.add("net",M.connected and "old_link" or "not_ready") end
   end)
 end
 
 function M.receive(cb)
   local batch=inbox
   inbox={}
-  for _,line in ipairs(batch) do
-    if not M.connected then break end
+  if #batch>0 then D.sample("net","queued",#batch) end
+  for index,line in ipairs(batch) do
+    if not M.connected then D.add("net","cut_batch",#batch-index+1);break end
     local good,why=pcall(cb,line)
+    if not good then D.add("net","callback_error");D.fault(3,why) end
     if not good and (not M.badAt or os.clock()-M.badAt>5) then
       M.badAt=os.clock()
       print("[Coop] skipped record "..tostring(why):sub(1,160).."\n")

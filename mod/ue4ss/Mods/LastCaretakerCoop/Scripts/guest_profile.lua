@@ -3,6 +3,7 @@
 -- Files are local, immutable and outside SaveGames. This is a continuity
 -- check for trusted peers, not a password, a MAC or an anti-cheat system.
 local Boxes=require("boxes")
+local D=require("coop_diag")
 local P={}
 P.__index=P
 local queued
@@ -11,6 +12,30 @@ local MAX=64*1024*1024
 -- allowing 80 ms per slice plus startup slack. A 64 MiB image takes 512 ticks.
 local SLICE=128*1024
 local OFFER_MS=50000
+
+-- Correlate only the existing protocol receipt number, never an image,
+-- player, native slot name, local path or the contents of the private bag.
+local function ref(t)return t and D.ref(t.token) or 0 end
+local function ms(t)
+  return type(t)=="number" and t>=0 and math.floor(math.min(t*1000+.5,2147483647)) or -1
+end
+local function kind(slot)
+  if type(slot)~="string" then return 0 end
+  local user,other,suffix=slot:match("^(%d+)/(%d+)_(.+)$")
+  if not user or #user~=17 or user~=other then return 0 end
+  if suffix=="AutoSave_0" then return 2 end
+  if suffix:match("^AutoSave_%d$") then return 3 end
+  return suffix:match("^%d$") and 1 or 0
+end
+local function saving(self,code,now,age)
+  D.event("save","h_check",self.diagSave or 0,kind(self.slot),code,ms(age),
+    self.bag and 1 or 0,self.stable and ms(now-self.stable) or -1)
+end
+local function drop(self,cause)
+  if self.job or self.offer or self.pending then
+    D.event("save","cut",cause,self.diagSave or 0,self.job and 1 or 0,ref(self.offer),ref(self.pending))
+  end
+end
 
 -- Two integer accumulators over the exact bytes sent by the bridge.
 -- Use 8-byte words for large saves. Include length and the partial tail.
@@ -98,15 +123,19 @@ local function write(user,save,expected,bag)
   local name=location(user,save)
   local v=body(user,save,expected,bag)
   local prior=read(name)
-  if prior then return prior==v end
+  if prior then return prior==v,prior==v and 2 or 8 end
   local tmp=name..".tmp"
-  if read(tmp) then return false end
+  if read(tmp) then return false,9 end
   local f=io.open(tmp,"wb")
-  if not f then return false end
+  if not f then return false,10 end
   local ok=f:write(v)
   local closed=f:close()
-  if not ok or not closed or read(tmp)~=v or read(name) then return false end
-  return os.rename(tmp,name) and read(name)==v or false
+  if not ok or not closed then return false,11 end
+  if read(tmp)~=v then return false,12 end
+  if read(name) then return false,13 end
+  if not os.rename(tmp,name) then return false,14 end
+  if read(name)~=v then return false,15 end
+  return true,1
 end
 
 -- On a Russian Windows installation Unreal can return a UTF-8 FString
@@ -154,6 +183,7 @@ end
 function P.arm(ticket)
   queued=ticket
   if queued then queued.time=os.time() end
+  D.event("save","armed",queued and 1 or 0)
 end
 local function valid(o)return o and o:IsValid()end
 local function game(self)
@@ -181,6 +211,9 @@ function P.new(api)
   return setmetatable({api=api,ticket=t,next=0,earlyAt=0,watch=watch},P)
 end
 local function note(self,s)self.api.log("profile6 "..s)end
+local function restore(self,code)
+  D.event("save","restore",code)
+end
 
 -- Only the native import code can arm a restoration. A network packet
 -- cannot select a local file or trigger any inventory write.
@@ -190,35 +223,37 @@ function P:early(now,role,connected)
   self.earlyAt=now+.15
   self.first=self.first or now
   if now-self.first>7 or os.time()-t.time>120 then
-    self.ticket=nil;note(self,"restore window expired");return
+    self.ticket=nil;restore(self,2);note(self,"restore window expired");return
   end
-  if not connected then return end
-  if role~="C" then self.ticket=nil;return end
+  if not connected then D.add("save","await_world");return end
+  if role~="C" then restore(self,3);self.ticket=nil;return end
   local slot=state(self)
-  if not slot then return end
-  if t.slot~=slot then self.ticket=nil;note(self,"different imported slot");return end
+  if not slot then D.add("save","await_slot");return end
+  if t.slot~=slot then self.ticket=nil;restore(self,4);note(self,"different imported slot");return end
   if not t.data then
     t.data=read(location(t.user,t.save))
     if not t.data then
-      self.ticket=nil;note(self,"no checkpoint for this image, cannot restore guest bag, kept imported contents");return
+      self.ticket=nil;restore(self,5);note(self,"no checkpoint for this image, cannot restore guest bag, kept imported contents");return
     end
     t.items,t.expected=decode(t.data,t.user,t.save)
-    if not t.items then self.ticket=nil;note(self,"invalid checkpoint");return end
+    if not t.items then self.ticket=nil;restore(self,6);note(self,"invalid checkpoint");return end
   end
   local current=encode(self.api.bag())
-  if not current then return end
+  if not current then D.add("save","await_bag");return end
   if t.current and t.current~=current then
-    self.ticket=nil;note(self,"inventory changed during load");return
+    self.ticket=nil;restore(self,7);note(self,"inventory changed during load");return
   end
   if not t.current then t.current=current;return end
   self.ticket=nil
-  if digest(current)~=t.expected then note(self,"imported bag differs, left intact");return end
+  if digest(current)~=t.expected then restore(self,8);note(self,"imported bag differs, left intact");return end
   local good,ok=pcall(self.api.replace,current,t.items)
-  if good and ok and encode(self.api.bag())==encode(t.items) then note(self,"restored verified guest bag")
-  else note(self,"restore failed, inspect the local checkpoint") end
+  if good and ok and encode(self.api.bag())==encode(t.items) then restore(self,1);note(self,"restored verified guest bag")
+  else restore(self,9);note(self,"restore failed, inspect the local checkpoint") end
 end
 
 function P:link()
+  drop(self,1)
+  self.diagGuestStamp,self.diagAuto=nil,nil
   self.slot,self.stamp,self.job,self.pending,self.offer=nil,nil,nil,nil,nil
   self.stable,self.bag,self.next,self.user,self.result=nil,nil,0,nil,nil
   if self.watch then self.watch.due,self.watch.misses=nil,0 end
@@ -244,6 +279,7 @@ local function observeSlot(self,now,role,slot)
   w.misses=ok and present==false and w.misses+1 or 0
   if w.misses>=3 then
     self.watch=nil
+    D.event("save","slot_missing",w.misses)
     self.api.log("slot7 warning, imported guest slot unavailable. Keep backups and check the slot after closing both games.")
   end
 end
@@ -252,16 +288,25 @@ local function settled(self,now,span)
 end
 local function offer(self,o,now)
   local age=math.ceil(1000*(now-o.at))
-  if age<0 or age>OFFER_MS then self.offer=nil;return end
+  if age<0 or age>OFFER_MS then
+    D.event("save","h_expired",self.diagSave or 0,ref(o),o.diagSends or 0,ms(now-o.at))
+    self.offer=nil;return
+  end
   self.api.send("p6\tS\t"..o.save.."\t"..o.expected.."\t"..age.."\t"..o.token)
   o.due=now+1.5
+  o.diagSends=(o.diagSends or 0)+1
+  if o.diagSends<=2 then
+    D.event("save","h_send",self.diagSave or 0,ref(o),o.diagSends,age)
+  else D.add("save","h_repeat") end
 end
 function P:receive(line,role,now)
-  if type(line)~="string" or #line>95 then return false end
+  if type(line)~="string" or #line>95 then D.add("save","bad_packet");return false end
   if role=="H" then
     local id,token,answer=line:match("^p6\tA\t(%x+)\t(%x+)\t([a-z]+)$")
     if not self.offer or id~=self.offer.save or token~=self.offer.token
-        or (answer~="ok" and answer~="skip") then return false end
+        or (answer~="ok" and answer~="skip") then D.add("save","h_ack_rejected");return false end
+    D.event("save","h_reply",self.diagSave or 0,ref(self.offer),answer=="ok" and 1 or 2,
+      kind(self.slot),self.offer.diagSends or 0,ms(now and self.offer.at and now-self.offer.at))
     self.offer=nil
     local slot=self.slot and (self.slot:match("^%d+/%d+_(%d)$") or self.slot:match("^%d+/%d+_(AutoSave_0)$"))
     local suffix=slot and " for slot "..slot or ""
@@ -270,17 +315,31 @@ function P:receive(line,role,now)
   end
   local id,expected,age,token=line:match("^p6\tS\t(%x+)\t(%x+)\t(%d+)\t([a-f0-9]+)$")
   if role~="C" or not self.user or not key(id) or not key(expected) or #token~=16
-      or #age>5 or tonumber(age)>OFFER_MS then return false end
-  if self.result and self.result.save==id and self.result.token==token then
-    if self.result.expected~=expected then return false end
-    self.api.send(self.result.line);return true
+      or #age>5 or tonumber(age)>OFFER_MS then
+    if role=="C" and not self.user then D.add("save","c_unbound") else D.add("save","bad_packet") end
+    return false
   end
-  if self.pending or now<(self.acceptAt or 0) then return false end
+  if self.result and self.result.save==id and self.result.token==token then
+    if self.result.expected~=expected then D.add("save","c_conflict");return false end
+    self.api.send(self.result.line)
+    D.add("save","c_replay")
+    if not self.result.diagReplay then
+      self.result.diagReplay=true
+      D.event("save","c_repeat",D.ref(token),tonumber(age))
+    end
+    return true
+  end
+  if self.pending or now<(self.acceptAt or 0) then
+    if self.pending then D.add("save","c_busy") else D.add("save","c_cooldown") end
+    return false
+  end
   self.pending={user=self.user,save=id,token=token,expected=expected,at=now,need=1.25+tonumber(age)/1000,bag=self.bag}
   self.acceptAt=now+1.5
+  D.event("save","c_wait",D.ref(token),tonumber(age),ms(self.pending.need),
+    self.bag and 1 or 0,self.stable and ms(now-self.stable) or -1)
   return true
 end
-local function guest(self,now,slot)
+local function guest(self,now,slot,stamp)
   -- After the first automatic save, the running game changes its last
   -- slot. A matching autosave can continue an already observed identity.
   -- It cannot establish one or arm a restoration.
@@ -291,37 +350,64 @@ local function guest(self,now,slot)
     user=self.identity
   end
   if self.user~=user then
+    drop(self,3)
     self.pending,self.result,self.bag,self.stable=nil,nil,nil,nil
+    self.diagGuestStamp,self.diagAuto=nil,nil
+  end
+  -- Local guest saves have a separate clock. Trust the existing identity
+  -- check and establish a fresh baseline after every link or user change.
+  if user and stamp~=self.diagGuestStamp then
+    local auto=slot:match("_AutoSave_(%d)$")
+    if auto then
+      D.event("save","c_auto",self.diagGuestStamp and 1 or 0,
+        self.diagAuto and (auto==self.diagAuto and 1 or 2) or 0)
+    end
+    self.diagGuestStamp,self.diagAuto=stamp,auto
   end
   self.user=user
   local r=self.pending
   if not user or not r or now<r.at+.55 then return end
   self.pending=nil
-  local ok=r.user==user and now-r.at<2 and r.bag==self.bag and settled(self,r.at,r.need)
-    and not self.ticket and write(user,r.save,r.expected,self.bag)
+  local ready=r.user==user and now-r.at<2 and r.bag==self.bag and settled(self,r.at,r.need)
+    and not self.ticket
+  local ok,code
+  if ready then ok,code=write(user,r.save,r.expected,self.bag)
+  else
+    code=r.user~=user and 3 or now-r.at>=2 and 4 or r.bag~=self.bag and 5
+      or (not self.bag or not self.stable or r.at<self.stable+r.need) and 6 or 7
+  end
+  D.event("save","c_store",ref(r),code,ms(now-r.at),self.stable and ms(r.at-self.stable) or -1,ms(r.need))
   local line="p6\tA\t"..r.save.."\t"..r.token.."\t"..(ok and "ok" or "skip")
   self.result={save=r.save,token=r.token,expected=r.expected,line=line}
   self.api.send(line)
+  D.event("save","c_reply",ref(r),ok and 1 or 2)
   note(self,ok and "saved local checkpoint" or "skipped unstable or conflicting checkpoint")
 end
 local function host(self,now,slot,stamp,last,age)
-  if not self.stamp then self.stamp,self.slot=stamp,slot;return end
+  if not self.stamp then
+    self.stamp,self.slot=stamp,slot
+    D.event("save","h_base",kind(slot))
+    return
+  end
   if self.stamp~=stamp or self.slot~=slot then
+    drop(self,2)
+    self.diagSave=(self.diagSave or 0)%2147483647+1
     self.stamp,self.slot,self.job,self.offer=stamp,slot,nil,nil
     -- Only the launcher's selectable host saves can produce receipts.
     -- Rotation never reuses a receipt by slot: the exact image must match.
-    if not profile(slot,slot:match("_AutoSave_0$")) then return end
+    if not profile(slot,slot:match("_AutoSave_0$")) then saving(self,2,now,age);return end
     if type(age)~="number" or not (age>=0 and age<=2) or not settled(self,now,age+1.25) then
-      note(self,"skipped busy save");return
+      saving(self,3,now,age);note(self,"skipped busy save");return
     end
     local path=last:GetFullSaveGamePath(slot):ToString():gsub("\\","/")
     local ending="/"..slot..".sav"
     if not path:match("^%a:/") or path:sub(-#ending)~=ending or path:find("..",1,true) then
-      note(self,"unavailable save path");return
+      saving(self,4,now,age);note(self,"unavailable save path");return
     end
     path=hostPath(path,slot)
-    if not path then note(self,"ambiguous save path");return end
+    if not path then saving(self,5,now,age);note(self,"ambiguous save path");return end
     self.job={at=now-age,bag=self.bag,due=now+.35,path=path}
+    saving(self,1,now,age)
   end
   local o=self.offer
   if o and now>=o.due then offer(self,o,now) end
@@ -330,20 +416,21 @@ local function work(self,now)
   local job=self.job
   if not job or now<job.due then return end
   if now-job.at>7+.08*math.ceil((job.size or 0)/SLICE) then
-    self.job=nil;note(self,"save image timed out");return
+    self.job=nil;saving(self,6,now,now-job.at);note(self,"save image timed out");return
   end
   if job.bag~=self.bag or not settled(self,job.at,1) then
-    self.job=nil;note(self,"host changed during save");return
+    self.job=nil;saving(self,7,now,now-job.at);note(self,"host changed during save");return
   end
   local id=image(job.path,job)
   if id==false then return end
   self.job=nil
   local slot,stamp=state(self)
   if not key(id) or stamp~=self.stamp or slot~=self.slot then
-    note(self,"save image unavailable");return
+    saving(self,8,now,now-job.at);note(self,"save image unavailable");return
   end
   -- Identical bytes can recur. Only retry an ACK for the same save event.
   self.offer={save=id,expected=digest(job.bag),at=job.at,token=digest(slot..":"..stamp):sub(1,16)}
+  D.sample("save","h_image_ms",ms(now-job.at))
   offer(self,self.offer,now)
   note(self,"checkpoint offered")
 end
@@ -352,11 +439,14 @@ function P:tick(now,role,chests)
     self.next=now+.25
     local slot,stamp,last,age=state(self)
     if self.watch then observeSlot(self,now,role,slot) end
-    if not slot then return end
+    if not slot then
+      if self.pending or self.job or self.offer then D.add("save","state_wait") end
+      return
+    end
     local bag=not self.ticket and chests:quiet() and encode(self.api.bag()) or nil
     if bag~=self.bag then self.stable,self.bag=now,bag end
     if role=="H" then self.identity=nil;host(self,now,slot,stamp,last,age)
-    elseif role=="C" then guest(self,now,slot) end
+    elseif role=="C" then guest(self,now,slot,stamp) end
   end
   if role=="H" then work(self,now) end
 end

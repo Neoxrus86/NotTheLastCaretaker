@@ -1,7 +1,18 @@
 -- Read-only event bridge. Native post hooks receive the return value
 -- immediately after context. Capture the inputs in pre, keep only scalar
 -- values and Lua state, and never replay a native inventory operation.
+local D=require("coop_diag")
 local O={}
+local function observed(n)
+  return type(n)=="number" and n>=0 and n<=2147483647 and math.tointeger(n) or -1
+end
+local function interrupt(r,reason)
+  local t=r.drop
+  if t and t.diagBatch and not t.diagDiscard then
+    D.event("recycle","out_discard",D.ref(t.key),t.diagBatch,reason,observed(t.count),-1,-1)
+  end
+  r.drop=nil
+end
 local function addr(a)if a and a:IsValid() then return a:GetAddress() end end
 local function name(a)return a:GetFName():ToString()end
 local function owner(r,component,field)
@@ -22,15 +33,21 @@ local function removing(r,ctx,item,quantity)
   local n=quantity:get()
   local asset=item:get()
   if type(n)~="number" or n%1~=0 or n<1 or n>9999 or not addr(asset) then
-    r.drop=nil
+    D.event("recycle","out_debit_refused",D.ref(reg.mover),0,observed(n),-1,1)
+    interrupt(r,13)
     r:notice("release not attributed, inventory debit unverified")
     return
   end
   return {reg=reg,inv=addr(inv),path=r.api.path(asset),n=math.tointeger(n)}
 end
 local function removed(r,t,ctx,result)
-  if addr(ctx:get())~=t.inv or result:get()~=t.n then
-    r.drop=nil
+  local same=addr(ctx:get())==t.inv
+  local actual
+  if same then actual=result:get() end
+  if not same or actual~=t.n then
+    D.event("recycle","out_debit_refused",D.ref(t.reg.mover),type(t.path)=="string" and D.item(t.path) or 0,
+      t.n,observed(actual),same and 3 or 2)
+    interrupt(r,14)
     r:notice("release not attributed, inventory debit unverified")
     return
   end
@@ -40,7 +57,12 @@ local function spawning(r,_,where,_,_,data)
   local drop=r.drop
   if not drop or drop.ambiguous then return end
   local w=addr(where:get())
-  if not w or w~=r.api.world() or data:get().ItemCount~=drop.count then
+  local same=w and w==r.api.world()
+  local n
+  if same then n=data:get().ItemCount end
+  if not same or n~=drop.count then
+    D.event("recycle","out_spawn_refused",D.ref(drop.key),drop.diagBatch or 0,same and 2 or 1,
+      drop.count,observed(n))
     drop.ambiguous=true
     r:notice("release not attributed, spawned quantity unverified")
     return
@@ -51,6 +73,7 @@ local function spawned(r,drop,_,result)
   if drop~=r.drop or drop.ambiguous then return end
   local list=result:get()
   if not list or #list<1 or #list>8 then
+    D.event("recycle","out_spawn_refused",D.ref(drop.key),drop.diagBatch or 0,3,drop.count,-1)
     drop.ambiguous=true
     r:notice("release not attributed, spawned count unverified")
     return
@@ -61,6 +84,7 @@ local function spawned(r,drop,_,result)
     if type(a)=="userdata" and (a:type()=="RemoteUnrealParam" or a:type()=="LocalUnrealParam") then a=a:get() end
     local entry=addr(a) and r.api.body(a)
     if not entry then
+      D.event("recycle","out_spawn_refused",D.ref(drop.key),drop.diagBatch or 0,4,drop.count,i)
       drop.ambiguous=true
       r:notice("release not attributed, spawned identity unverified")
       return
@@ -78,7 +102,8 @@ function O.install(current,log)
   local function run(f,r,...)
     local pass,value=pcall(f,r,...)
     if pass then return value end
-    r.drop=nil
+    D.add("recycle","out_error")
+    interrupt(r,15)
     if not r.warned then
       log("recycler7 output observer unavailable, no machine attribution")
       r.warned=true
@@ -90,7 +115,7 @@ function O.install(current,log)
       depth=depth+1
       local r=current()
       if not r then return end
-      if depth>8 then r.drop=nil;return end
+      if depth>8 then D.add("recycle","out_error");interrupt(r,16);return end
       local entry=run(pre,r,...)
       if entry then stack[depth]={r,entry} end
     end

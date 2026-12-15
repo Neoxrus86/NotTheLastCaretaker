@@ -21,6 +21,7 @@
 --   y7 L/A/D/V/F                     recheck a missing final mooring removal
 --   Q                                ask for the current situation
 local Cargo = require("cargo")
+local D = require("coop_diag")
 local Restore = require("restore_ids")
 local MooringLength = require("mooring_length")
 local MooringRecovery = require("mooring_recovery")
@@ -144,6 +145,9 @@ function C:itemBegin(pid, h, isNew, policy)
     if policy=="block" or self.api.privateLoot and self.api.privateLoot(h) then
       self.cargo.blocked[pid]=policy=="block" and "reserved output" or "private loot"
     elseif policy=="defer" then self.cargo.deferred[pid]=h end
+    if self.cargo.blocked[pid] then D.add("cargo","birth_blocked")
+    elseif self.cargo.deferred[pid] then D.add("cargo","birth_deferred")
+    else D.add("cargo","birth_ready") end
   end
   if not self.cargo.blocked[pid] and (self.l2n[pid] or self.seen[pid] and not self.localBirth[pid])
       and self:tombMatch(pid, h, self:net(pid)) then
@@ -160,6 +164,13 @@ function C:itemEnd(pid, reason, label)
   local owned=self.items[pid] and not self.tomb[self:net(pid)]
     and self.cargo:known(self,pid,self:net(pid)) and not self.cargo.yielding[pid]
   local proof=owned and reason==0 and not self.quietDestroy[pid] and self.cargo:removalProof(self,pid,label)
+  local hand=self.cargo.turns[pid] or self.cargo.incoming[pid]
+  if hand or self.quietDestroy[pid] or reason==0 and owned and not self.newQ[pid] then
+    local item,n=Cargo.traceItem(hand and hand.sig or label)
+    local why=type(reason)=="number" and reason>=0 and reason<=255 and math.tointeger(reason) or -1
+    D.event("cargo","endplay",D.ref(self.l2n[pid] or pid),D.ref(pid),hand and D.ref(hand.mark) or 0,
+      why,self.quietDestroy[pid] and 1 or self.newQ[pid] and 2 or owned and 3 or 0,item,n,proof and 1 or 0)
+  else D.add("cargo","end_other") end
   self.cargo:forget(self, pid)
   self.newTries[pid]=nil
   self.items[pid] = nil
@@ -193,6 +204,7 @@ function C:flushItems(now)
   end
   for _, pid in ipairs(due) do self.endQ[pid] = nil end
   if #due > BURST then
+    D.add("cargo","mass_ignored",#due)
     self.api.log("ignored " .. #due .. " mass removals (loading?)")
   else
     for _, pid in ipairs(due) do
@@ -213,6 +225,7 @@ function C:flushItems(now)
         local w=self.api.cargoWorld and self.api.cargoWorld()
         local tracked=self.cargo:watchDelete(self,pid,n,entry,entry.t-DESTROY_DELAY,now)
         if uncertain then
+          D.event("cargo","delete",D.ref(n),D.ref(pid),0,11,0)
           if not tracked then self.cargo:deleteConflict(self,pid) end
         elseif not self.api.cargoWorld or w and (not entry.w or entry.w==w) and (n~=pid or stamp) then
           self.cargo:sendRemoval(self,pid,n,entry.label,stamp,entry.proof)
@@ -238,6 +251,7 @@ function C:flushItems(now)
       if rec and self.api.privateDrop and not self.cargo:occupied(self,pid,h) and not self.cargo.touched[pid]
           and self.api.privateDrop(h,rec,now) then
         self.cargo.blocked[pid]="private drop"
+        D.add("cargo","birth_private")
       elseif rec and rawequal(self.items[pid],h) and not self.l2n[pid]
           and not self.tomb[self.tag..pid] and not self.n2l[self.tag..pid] then
         local n = self.tag .. pid
@@ -295,6 +309,11 @@ function C:trySpawn(n, r)
     end
     local handled=Restore.item(self,n,r)
     if handled~=nil then
+      if handled then
+        local item,qty=Cargo.traceItem(r.payload)
+        D.event("cargo","map",D.ref(n),D.ref(r.source),self.n2l[n]==r.source and 3 or 4,item,qty,
+          self.connected and 1 or 0)
+      end
       if handled then self.cargo:ackSpawn(self,n) end
       return handled
     end
@@ -311,7 +330,10 @@ function C:trySpawn(n, r)
     if r.tries < 6 then return false end
     self.cargo:notice(self,"replica assets unavailable",n)
   end
-  if not pid then return true end
+  if not pid then
+    if Cargo.validId(n,true) then D.event("cargo","map",D.ref(n),0,5,0,0,self.connected and 1 or 0) end
+    return true
+  end
   if self.items[pid] or self.l2n[pid] or self.endQ[pid] or self.n2l[n] or self.tomb[n] then
     self.cargo:notice(self,"replica identity conflict",n)
     return true
@@ -322,6 +344,8 @@ function C:trySpawn(n, r)
   self.items[pid] = h
   self.newQ[pid] = nil
   self.spawned[n] = pid
+  local item,qty=Cargo.traceItem(r.payload)
+  D.event("cargo","map",D.ref(n),D.ref(pid),2,item,qty,self.connected and 1 or 0)
   self.cargo.deck:birth(self,n,pid,h,r,false)
   self.cargo:ackSpawn(self,n)
   return true
@@ -632,6 +656,10 @@ function C.mooring(key)
   local side = key and key:match("BP_MooringCable_Socket_(%a+)_C")
   if side == "Male" or side == "Female" then return side end
 end
+local function moorResult(stage, m, target)
+  D.event("cable", "finish", stage, D.ref(m.key), D.ref(m.prior), D.ref(target),
+    m.direct and 1 or 0, m.receipt and 1 or 0, m.recovery and 1 or 0)
+end
 function C:waitMooring(key, item)
   self.moor = nil
   local a = self.socks[key]
@@ -644,6 +672,7 @@ function C:waitMooring(key, item)
     if not id then return end
   elseif prior ~= "-" or self.api.hasCable(a.h) ~= false then return end
   self.moor = { key = key, prior = id and prior, id = id }
+  moorResult(1, self.moor)
   self.api.log("cable7 mooring waiting for final sockets")
 end
 -- Breaking at the boat can reel in immediately, without a hand event.
@@ -676,22 +705,24 @@ function C:reelMooring(key, state)
   end
   if m.empty and seen[m.key] == "gone" and seen[m.prior] == "gone" then
     m.removed, m.ended = now, now
+    moorResult(2, m)
     self.api.log("cable7 mooring both ends removed")
   end
 end
 function C:finishMooring(target)
   local m = self.moor
   self.moor = nil
-  if not m or m.ended and self.api.now() - m.ended > 5 then return end
+  if not m or m.ended and self.api.now() - m.ended > 5 then if m then moorResult(3, m) end; return end
   local a, b = self.socks[m.key], m.prior and self.socks[m.prior]
   local to = target and self.socks[target]
   if not a or m.prior and not b or target and (not to or not C.mooring(target)
-      or C.mooring(m.key) == C.mooring(target)) then return end
+      or C.mooring(m.key) == C.mooring(target)) then moorResult(4, m); return end
   if not target and m.receipt then
     m.recovery = self.mooringRecovery:authorise(self, m)
-    if not m.recovery then return end
+    if not m.recovery then moorResult(5, m); return end
   end
   if not self.api.finishMooring(a.h, b and b.h, to and to.h, m.id, m.recovery) then
+    moorResult(6, m, target)
     self.api.log("cable7 mooring final sockets not confirmed")
     return
   end
@@ -711,6 +742,7 @@ function C:finishMooring(target)
   self.links[m.key] = target or "-"
   self.berth:returned(self, m, target)
   local result = not target and "removed" or target == m.prior and "unchanged" or "connected"
+  moorResult(not target and 7 or target == m.prior and 8 or 9, m, target)
   self.api.log("cable7 mooring final " .. result)
 end
 function C:tickMooring(now)
@@ -718,12 +750,12 @@ function C:tickMooring(now)
   self.mooringRecovery:tick(self, now)
   local m = self.moor
   if not m then return end
-  if m.direct and now - m.started > 2 then self.moor = nil; return end
+  if m.direct and now - m.started > 2 then moorResult(10, m); self.moor = nil; return end
   if not m.ended then
     if m.removed and now - m.removed > 5 then m.removed = nil end
     return
   end
-  if now - m.ended > 5 then self.moor = nil
+  if now - m.ended > 5 then moorResult(3, m); self.moor = nil
   elseif m.removed and now >= math.max(m.removed, m.ended) + 0.2 then self:finishMooring(nil) end
 end
 function C:touch(key)
@@ -935,6 +967,10 @@ end
 
 function C:setConnected(on, token)
   if on == self.connected then return end
+  if not on and self.held and self.items[self.held] then
+    local t=self.cargo.turns[self.held]
+    D.event("cargo","interrupted",D.ref(self.l2n[self.held] or self.held),D.ref(self.held),t and D.ref(t.mark) or 0)
+  end
   if not on then
     -- syncStart can clear temporary grip state several times per link.
     -- Count the actual connected -> disconnected edge exactly once.
@@ -1045,12 +1081,15 @@ function C:receive(line)
     -- A raw saved ID cannot target a tagged body or a fresh local
     -- allocation. Ignore repeated deletes, including while EndPlay is
     -- pending. A later registration still checks its original tombstone.
-    if self.tomb[id] or self.quietDestroy[pid] then return end
+    if self.tomb[id] or self.quietDestroy[pid] then D.add("cargo","delete_repeat");return end
     local pending=self.remoteQ[id]
     if not self.cargo:known(self,pid,id) and not pending then return end
     local label = f[3] and f[3] ~= "" and f[3] or true
     local h0 = self.items[pid]
-    if recycler and not self.cargo:receiveRemoval(self,pid,id,label,f[5],f[6],f[7]) then return end
+    if recycler and not self.cargo:receiveRemoval(self,pid,id,label,f[5],f[6],f[7]) then
+      if not self.cargo.removal or self.cargo.removal.pid~=pid then D.add("cargo","intake_denied") end
+      return
+    end
     if h0 and (self.cargo:occupied(self,pid,h0) or self.cargo.yielding[pid]
         or self.api.itemCurrent and not self.api.itemCurrent(h0,pid)) then
       if not recycler and self.api.cargoWorld and self.cargo:occupied(self,pid,h0)
@@ -1068,6 +1107,7 @@ function C:receive(line)
       end
     end
     self.tomb[id] = label
+    D.event("cargo","delete",D.ref(id),D.ref(pid),recycler and D.ref(f[6]) or 0,h0 and 7 or 8,0)
     if self.api.cargoWorld then
       self.tombIds[id]={pid=pid,stamp=self.cargo.identity[pid],w=self.api.cargoWorld()}
     end
@@ -1258,7 +1298,7 @@ function C:receive(line)
   elseif t == "N" then
     local r = pose(f, 4)
     if not r or not path(f[3]) or self.tomb[id] or self.uncertainSpawn[id] then return end
-    if self.n2l[id] then self.cargo:ackSpawn(self,id);return end
+    if self.n2l[id] then D.add("cargo","spawn_repeat");self.cargo:ackSpawn(self,id);return end
     r.class, r.items = f[3], {}
     for p, n in (f[10] or ""):gmatch("([^=;]+)=(%d+)") do
       if path(p) and #r.items < 64 then r.items[#r.items + 1] = { path = p, n = math.min(math.tointeger(tonumber(n)) or 1, 9999) } end

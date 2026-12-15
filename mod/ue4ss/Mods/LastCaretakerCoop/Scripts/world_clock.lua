@@ -2,6 +2,7 @@
 -- h wt   seq WorldTime TimeOffset|-
 -- h wack seq observedWorldTime TimeOffset|-   (measured after a later tick)
 -- Only the guest may update WorldTime. Offset, overrides and dilation stay local.
+local Observer = require("water_diag")
 local Clock = {}
 Clock.__index = Clock
 local function safe(fn, ...)
@@ -44,7 +45,7 @@ local function sky(a)
   end
 end
 function Clock.new(log, eligible)
-  return setmetatable({log=log, eligible=eligible, seq=0, nextFind=0, nextLog=0,
+  return setmetatable({log=log, eligible=eligible, diag=Observer.new(), seq=0, nextFind=0, nextLog=0,
     nextSet=0, nextAck=0, lastAck=0, primary=false}, Clock)
 end
 function Clock:receive(f, role)
@@ -117,6 +118,7 @@ local function goal(self,now,raw,p,localRealTime,lead)
 end
 function Clock:tick(now, w, role, send, lead)
   if self.actor and not safe(valid,self.actor,w,self.eligible) then
+    self.diag:rawCut()
     self.actor,self.last,self.at,self.pending,self.ack,self.remote=nil,nil,nil,nil,nil,nil
     self.lastMove,self.nextFind,self.fine,self.rewindAt=nil,0,nil,nil
   end
@@ -139,6 +141,7 @@ function Clock:tick(now, w, role, send, lead)
   self.primary=a~=nil or (role=="C" and self.remote and now-self.remote.at<3) or false
   local active=not forced and (advancing or (role=="C" and self.lastMove and now-self.lastMove<1.25))
   local off=a and offset(a)
+  self.diag:sim(now,advancing and not forced and raw or nil,off,role)
   local report=now>=self.nextLog
   if report then
     self.nextLog=now+10
@@ -173,7 +176,9 @@ function Clock:tick(now, w, role, send, lead)
     if fine then self.nextFine=now+15 end
     local ok=pcall(function() a.WorldTime=requested end)
     local after=value(a)
+    self.diag:rawCut()
     changed=ok and after and math.abs(after-requested)<(fine and .01 or .1)
+    self.diag:step(now,fine and 5 or 6,raw,after,changed)
     self.log("clock guest "..(changed and "corrected" or "write failed").." seq="..p.seq.." before="..fmt(raw)
       .." requested="..fmt(requested).." read="..fmt(after).." offset="..fmt(off).." hostOffset="..fmt(p.off)
       .." fine="..tostring(fine).." lead="..fmt(lead))

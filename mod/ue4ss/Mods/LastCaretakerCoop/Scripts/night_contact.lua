@@ -2,6 +2,7 @@
 -- death only for the same particle that was targeting them on the host.
 -- All checks are local. Neither engine addresses nor slot indices go on the wire.
 local C={}
+local Diag=require("night_diag")
 local function valid(a) return a and a:IsValid() end
 local function id(a) if valid(a) then return a:GetAddress() end end
 local function own(c,a)
@@ -112,7 +113,11 @@ function C.hurt(w,e,ctx,victim,amount,source)
  if next(list) then
   local q=e.contacts
   for i=#q,1,-1 do if now-q[i].t>.115 then table.remove(q,i) end end
-  if #q<12 then q[#q+1]={t=now,set=list,where=location} end
+  if #q<12 then
+   q[#q+1]={t=now,set=list,where=location}
+   Diag.hurt(e,list,amount,1)
+  else Diag.hurt(e,list,amount,2) end
+ else Diag.hurt(e,list,amount,0)
  end
 end
 function C.verify(e,id,link,now)
@@ -121,6 +126,7 @@ function C.verify(e,id,link,now)
   local x=e.contacts[i]
   if now>=x.t and now-x.t<=.115 and x.set[id]==link.stamp then
    table.remove(e.contacts,i)
+   Diag.damage(e,id,nil,nil,3,now-x.t)
    return true,x.where and x.where[id]
   end
  end

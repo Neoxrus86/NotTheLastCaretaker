@@ -4,6 +4,7 @@ M.__index = M
 local CAP, TTL = 96, 8
 local Runtime=require("runtime_actor")
 local Deck=require("cargo_deck")
+local D=require("coop_diag")
 
 local function small(t)
   local n=0
@@ -21,6 +22,88 @@ function M.validId(id,tagged)
   return n and n~=0 and tostring(n)==key
 end
 
+-- Diagnostics consume existing scalar witnesses only. Never retain an
+-- actor or guess an asset from a class, inventory slot or nearby body.
+function M.traceItem(raw)
+  if type(raw)~="string" or #raw>4000 then return 0,0 end
+  local payload=raw:match("^[^|]+|([^|]+)|[^|]*$") or raw
+  if payload:find(";",1,true) then return 0,-1 end
+  local path,n=payload:match("^([^=]+)=([1-9]%d?%d?%d?)$")
+  path=path or payload
+  if Runtime.data(path) then return D.item(path),tonumber(n) or 0 end
+  return 0,0
+end
+local function elapsed(now,at)
+  if not now or not at or now<at then return 0 end
+  return math.floor(math.min(2147483647,(now-at)*1000+.5))
+end
+local function claim(id,pid,mark,side,basis,sig,loose)
+  local item,n=M.traceItem(sig)
+  D.event("cargo","claim",D.ref(id),D.ref(pid),D.ref(mark),side,basis=="N" and 1 or 2,item,n,loose=="L" and 1 or 0)
+end
+
+-- A turn can emit hundreds of positions. Only the first request for
+-- each new phase matters here. Cap chatter from an oscillating support.
+local motion=setmetatable({},{__mode="k"})
+local function phase(h,id,pid,r,held,side)
+  local frame=r.f=="BP_Boat_Barge_C" and 1 or r.f and 2 or 0
+  local bind=r.binding=="L" and 1 or r.binding=="V" and 2 or 0
+  local mode=held and 1 or 2
+  local code=mode+bind*4+frame*16+(r.weld and 64 or 0)
+  local old=motion[h] or 0
+  if old>=6*128 or old%128==code then return end
+  motion[h]=(old//128+1)*128+code
+  D.event("cargo","motion",D.ref(id),D.ref(pid),D.ref(h.mark),side,mode,frame,bind,
+    (r.weld and 1 or 0)+(h.deferred and 2 or 0)+(old==0 and not held and 4 or 0))
+end
+local issues={
+  ["duplicate native ID"]=1,["reused native ID"]=2,["registered in hand"]=3,
+  ["grab unregistered"]=4,["grab unregistered, native ID missing"]=5,
+  ["grab unregistered, persistence not verified"]=6,["grab conflicting ID"]=7,
+  ["grab native identity changed"]=8,["grab registration refused"]=9,["grab local spawn pending"]=10,
+  ["grab replica pending"]=11,["grab ending or tombstoned"]=12,["grab unmapped ID, birth not published"]=13,
+  ["grab private loot"]=14,["grab private drop"]=15,["grab reserved output"]=16,
+  ["grab duplicate native ID"]=17,["grab reused native ID"]=18,["grab not movable"]=19,
+  ["early grip expired or world changed"]=20,["early actor changed"]=21,["new item in hand"]=22,
+  ["grab identity unavailable"]=23,["grab awaiting peer"]=24,["grab request rate"]=25,
+  ["peer actor not registered"]=26,["peer identity mismatch"]=27,["too many grips"]=28,
+  ["expired movement, actor or deck unavailable"]=29,["new item cannot be described"]=30,
+  ["N retry stopped"]=31,["replica assets unavailable"]=32,["replica identity conflict"]=33,
+  ["saved item changed"]=34,["saved item identity mismatch"]=35,["late saved item changed"]=36,
+  ["waiting for saved item release"]=37,["saved item still held"]=38,["late verified"]=39,
+  ["static release changed"]=40,["static release refused"]=41,["static release expired"]=42,
+  ["static release not verified"]=43,["static release not confirmed"]=44,["deck registration budget"]=45,
+  ["deck weld changed"]=46,["deck weld not confirmed"]=47,["deck body or range changed"]=48,
+  ["different existing deck weld"]=49,["deck weld readback failed"]=50,["deck fit refused"]=51,
+  ["delete replay busy or changed"]=52,["delete cancelled, registration changed"]=53,
+  ["delete identity mismatch"]=54,["delete busy or changed"]=55,["delete label mismatch"]=56,
+  ["recent deletion checks full"]=57,["recycler removal cancelled"]=58,["grab not cargo"]=59
+}
+local stateCode={blocked=1,ending=2,tomb=3,queued=4,mapped=5,deferred=6,["local"]=7,
+  verified=8,scanned=9,late=10,unregistered=11}
+-- The human warning uses the last six digits. Two adjacent identical
+-- items can share that suffix. Keep their full-key diagnostics separate
+-- without changing the original warning budget or doing extra lookups.
+local issued=setmetatable({},{__mode="k"})
+local function traceNotice(self,c,t,reason,id,pid,kind,state,mark,sig)
+  local code=issues[reason]
+  if not code then return end
+  local bucket=issued[t]
+  if not bucket then bucket={count=0};issued[t]=bucket end
+  if bucket.count>=12 then return end
+  local turn=not mark and (self.turns[pid] or self.incoming[pid])
+  mark=mark or turn and turn.mark
+  local net=c.l2n[pid] or id
+  if not M.validId(net) then net=nil end
+  local key=code.."/"..(net or "-").."/"..(mark or "-")
+  if bucket[key] then return end
+  bucket[key],bucket.count=true,bucket.count+1
+  local item,n=M.traceItem(sig or turn and turn.sig)
+  D.event("cargo","notice",net and D.ref(net) or 0,M.validId(pid) and not pid:match("^[HC]") and D.ref(pid) or 0,
+    mark and D.ref(mark) or 0,code,stateCode[state] or 0,
+    kind=="BP_DynamicMeshActor_C" and 1 or kind=="BP_PartsBox_C" and 2 or 0,item,n)
+end
+
 function M.new()
   return setmetatable({ waiting = {}, follow = {}, count = 0, touched = {}, grips = {}, localUntil = {}, anchor = {}, sent = {}, nextTry = 0,
     blocked={}, deferred={}, late={}, offers={}, turns={}, incoming={}, previous={}, yielding={}, serial=0,
@@ -29,7 +112,7 @@ end
 
 -- Keep item diagnostics useful in a long hold and bounded under rapid
 -- changes of target. No network line, asset path or full ID in the log.
-function M:notice(c,reason,id,kind)
+function M:notice(c,reason,id,kind,mark,sig)
   if not c.connected or not c.api.log then return end
   local now=c.api.now()
   if not self.logs or now>=self.logs.reset then self.logs={reset=now+6,count=0} end
@@ -43,9 +126,10 @@ function M:notice(c,reason,id,kind)
     or self.late[pid] and "verified" or c.seen[pid] and "scanned"
     or c.items[pid] and "late" or "unregistered") or "unregistered"
   local key=reason..short
-  if t.count>=8 or t[key] then return end
+  if t.count>=8 or t[key] then traceNotice(self,c,t,reason,id,pid,kind,state,mark,sig);return end
   t.count,t[key]=t.count+1,true
   if not kind and pid and c.items[pid] and c.api.cargoClass then kind=c.api.cargoClass(c.items[pid]) end
+  traceNotice(self,c,t,reason,id,pid,kind,state,mark,sig)
   c.api.log(("cargo7 %s id=%s state=%s class=%s"):format(reason,short,state,
     type(kind)=="string" and kind:match("([%w_]+)$") and kind:match("([%w_]+)$"):sub(1,80) or "?"))
 end
@@ -92,6 +176,7 @@ end
 -- not prove which player, if any, received an item. In particular X is
 -- never passed to receive(D) or used to manufacture a tombstone.
 function M:deleteConflict(c,pid)
+  D.event("cargo","delete",D.ref(c.l2n[pid] or pid),D.ref(pid),0,9,0)
   self:notice(c,"delete unconfirmed — предмет мог остаться у одного игрока. Не подбирайте повторно. Сверьте сумки и наличие предмета у хоста.",pid)
 end
 local CHECK_TTL=60
@@ -117,6 +202,7 @@ local function checkDeletes(self,c,now)
       self.deleted[id]=nil
     elseif w and c.itemBreaks==v.link+1 and sent<4 then
       self.deleted[id],sent=nil,sent+1
+      D.event("cargo","delete",D.ref(id),D.ref(pid),0,10,0)
       c:send("m7","X",w,id,id==pid and e.stamp or "N",v.label)
     end
   end
@@ -178,14 +264,17 @@ function M:sendRemoval(c,pid,id,label,stamp,e)
     local ok,consumed=pcall(c.api.itemConsumed,pid,id,e.mark,e.ticket)
     if ok and consumed==true then
       if e.mark:sub(1,1)=="C" then
+        D.event("cargo","delete",D.ref(id),D.ref(pid),D.ref(e.mark),2,0)
         c:send("D",id,label,stamp or "",e.w,e.mark,e.sig)
         return
       end
       -- An ordinary D still handles a free peer. Y alone never deletes
       -- anything, and applies only to an uninterrupted losing grip.
+      D.event("cargo","intake",D.ref(id),D.ref(pid),D.ref(e.mark),1)
       c:send("m7","Y",e.w,e.mark,id,e.sig)
     end
   end
+  D.event("cargo","delete",D.ref(id),D.ref(pid),0,1,0)
   c:send("D",id,label,stamp)
 end
 local function stillSame(self,c,e)
@@ -226,6 +315,7 @@ function M:contestedRemoval(c,pid,id,label)
   -- cancels deletion. Never replay its queued pose onto changed contents.
   h.intakeClosed=true
   self:drop(id)
+  D.event("cargo","delete",D.ref(id),D.ref(pid),D.ref(h.mark),3,0)
   self:notice(c,"contested intake waiting for release",pid)
   return true
 end
@@ -241,6 +331,7 @@ function M:receiveRemoval(c,pid,id,label,w,mark,sig)
   if t.released or c.held~=pid or state~="same" and state~="free" or self.removal then return end
   e.dropped=state=="free"
   t.attemptedD,self.removal=true,e
+  D.event("cargo","delete",D.ref(id),D.ref(pid),D.ref(mark),4,0)
   self:notice(c,"recycler removal waiting for release",pid)
 end
 function M:retryRemoval(c,now)
@@ -253,6 +344,8 @@ function M:retryRemoval(c,now)
   if state=="same" and not e.dropped and not e.turn.released and c.held==pid then return end
   if state=="free" and not e.turn.released and c.held==pid then e.dropped=true;return end
   self.removal=nil
+  D.event("cargo","delete",D.ref(e.id),D.ref(pid),D.ref(e.mark),
+    state=="free" and e.turn.released and not c.held and 5 or 6,elapsed(now,e.at))
   if state=="free" and e.turn.released and not c.held then
     -- Dispatch through the ordinary deletion checks, including label,
     -- current native handle, occupancy, stamp and lifecycle state.
@@ -309,6 +402,9 @@ end
 local function yieldToHost(self,c,pid,mark)
   if c.tag~="C" then return end
   if self:occupied(c,pid,c.items[pid]) then self.yielding[pid]=mark or self.yielding[pid] or true end
+  local t=self.turns[pid]
+  D.event("cargo","priority",D.ref(c.l2n[pid] or pid),D.ref(pid),mark and D.ref(mark) or 0,
+    t and D.ref(t.mark) or 0,mark and 4 or 5)
   clearMotion(self,c,pid)
   self.turns[pid]=nil
   self:notice(c,"simultaneous grip, host wins",pid)
@@ -322,6 +418,13 @@ function M:unheld(c,pid)
   local turn=self.turns[pid]
   if turn then turn.released=true end
   local mark=self.yielding[pid]
+  if turn or mark then
+    local ms=turn and elapsed(turn.last,turn.started) or 0
+    D.event("cargo","release",D.ref(c.l2n[pid] or pid),D.ref(pid),turn and D.ref(turn.mark)
+      or type(mark)=="string" and D.ref(mark) or 0,mark and 2 or turn.ack and 1 or 0,
+      turn and turn.observed and 1 or 0,ms)
+    if turn then D.sample("cargo","grip_ms",ms) end
+  end
   self.yielding[pid]=nil
   local w=worldId(c)
   if w and type(mark)=="string" then
@@ -348,6 +451,8 @@ function M:publish(c,pid,h,id,rec,now)
     self.offers[id]={pid=pid,a=h,sig=signature(rec),w=w,at=now+.8,limit=w and now+35 or nil,n=0}
   end
   self.deck:birth(c,id,pid,h,rec,true)
+  local item,n=M.traceItem(rec.items)
+  D.event("cargo","map",D.ref(id),D.ref(pid),1,item,n,c.connected and 1 or 0)
   c:sendSpawn(id,rec)
   if c.connected and c.api.itemPublished then c.api.itemPublished(pid,h,id,rec) end
 end
@@ -377,6 +482,7 @@ function M:retryOffers(c,now)
       local r=current(c,e.pid,e.a) and c.api.describe(e.a)
       if r and e.sig and signature(r)==e.sig then
         if first then self.deck:birth(c,id,e.pid,e.a,r,true) end
+        D.add("cargo","spawn_retry")
         c:sendSpawn(id,r)
         if first and c.api.itemPublished then c.api.itemPublished(e.pid,e.a,id,r) end
       end
@@ -449,6 +555,7 @@ function M:grab(c, pid, now, observed)
     if peerLive(e,now) then
       if c.tag=="C" then yieldToHost(self,c,pid,e.mark);return end
       if worldId(c)==e.w then c:send("m7","B",e.w,e.mark,e.id) end
+      D.event("cargo","priority",D.ref(e.id),D.ref(pid),D.ref(e.mark),0,3)
       self:notice(c,"simultaneous grip, host wins",pid)
     end
     self.incoming[pid]=nil
@@ -458,6 +565,8 @@ function M:grab(c, pid, now, observed)
       self.serial=self.serial+1
       t={a=c.items[pid],mark=c.tag..self.serial,at=now,started=now,observed=observed}
       self.turns[pid]=t
+      D.event("cargo","grip",D.ref(c.l2n[pid] or pid),D.ref(pid),D.ref(t.mark),
+        observed and 1 or 0,c.newQ[pid] and 1 or c.l2n[pid] and 2 or c.seen[pid] and 3 or 0)
     end
     t.last=now
     if c.newQ[pid] and not t.observed then
@@ -482,6 +591,7 @@ local function authorize(self,c,pid,r,now,held)
     -- A verified save replay may have linked this exact actor to an N.
     -- The old raw claim cannot authorize the new key.
     self.serial=self.serial+1
+    D.event("cargo","rekey",D.ref(id),D.ref(pid),D.ref(c.tag..self.serial),D.ref(t.id),D.ref(t.mark))
     t.observed=t.observed or t.loose=="L"
     t.mark,t.ack,t.id,t.sig,t.at,t.tries=c.tag..self.serial,nil,nil,nil,now,0
   end
@@ -495,9 +605,11 @@ local function authorize(self,c,pid,r,now,held)
   if not t.id then
     t.w,t.id,t.sig,t.basis=w,id,sig,basis
     t.loose=(t.observed or held and r.binding=="L") and "L" or "-"
+    claim(id,pid,t.mark,1,basis,sig,t.loose)
   end
   if t.basis~=basis then return end
   if t.tries==4 then self:notice(c,"grab awaiting peer",pid,sig:match("^([^|]+)")) end
+  if t.tries>1 then D.add("cargo","grant_retry") end
   c:send("m7","G",w,t.mark,id,basis,sig,t.loose)
 end
 
@@ -598,6 +710,8 @@ local function inspectSupport(self,c,e,now)
     -- Only close corrections belonging to this exact release. Do not
     -- touch the body, cancel the native grip or block the next pickup.
     h.supportConflict,h.pierDone=true,true
+    D.event("cargo","support",D.ref(h.id),D.ref(pid),D.ref(h.mark),3,
+      q.support=="V" and 2 or 1,e.peer=="V" and 2 or 1)
     if e.source then clearMotion(self,c,pid) end
     self.deck:forget(pid)
     if not self.supportNote or now>=self.supportNote then
@@ -662,6 +776,7 @@ local function offerPier(self,c,pid,h,r,now,late)
   end
   h.pierCount=(h.pierCount or 0)+1
   h.pierSent=now
+  if h.pierCount==1 then D.event("cargo","support",D.ref(pid),D.ref(pid),D.ref(h.mark),4,1,late and 1 or 0) end
   if late then send(c,pid,r,false,"release",h.mark) end
   c:send("m7","P",h.w,h.mark,pid,h.pierCount,q.flags)
 end
@@ -703,6 +818,7 @@ local function pierControl(self,c,pid,id,w,mark,op,f,now)
       if sample and sample.fixture and M.pierMatch(sample,t.pierSource) and sample.fixture==t.pierSource.fixture
           and sample.body==t.pierSource.body and flags==sample.flags and flags==t.pierSource.flags then
         t.pierDone,t.supportEnded=true,true
+        D.event("cargo","support",D.ref(id),D.ref(pid),D.ref(mark),6,1,n)
         self:notice(c,"static release confirmed",id)
       end
     end
@@ -778,6 +894,7 @@ local function settlePier(self,c,pid,h,check,now)
   if q.fixture~=check.before.fixture then return refuse() end
   if M.pierMatch(q,goal) then
     h.pierDone,h.supportEnded=true,true
+    D.event("cargo","support",D.ref(h.id),D.ref(pid),D.ref(h.mark),5,1,h.pierCount or 0)
     c:send("m7","T",h.w,h.mark,pid,h.pierCount,q.flags)
     self:notice(c,"static release verified",pid)
   elseif not check.placed and M.pierMatch(q,check.before) then
@@ -803,7 +920,10 @@ function M:control(c,f)
   if op=="N" then
     local e=self.offers[mark]
     if #f==4 then
-      if e and e.w==w and self:known(c,e.pid,mark) then self.offers[mark]=nil end
+      if e and e.w==w and self:known(c,e.pid,mark) then
+        self.offers[mark]=nil
+        D.event("cargo","mapped",D.ref(mark),D.ref(e.pid),e.n)
+      end
       self.deck:ready(c,mark,w)
     end
     return
@@ -816,6 +936,7 @@ function M:control(c,f)
         and not h.intakeAt and h.id==id and h.w==w and h.mark==mark and h.sig==f[6]
         and self.yielding[pid]==mark and h.seenLoose and now>=h.seenLoose and now-h.seenLoose<2 then
       h.intakeAt=now
+      D.event("cargo","intake",D.ref(id),D.ref(pid),D.ref(mark),2)
     end
     return
   end
@@ -825,7 +946,7 @@ function M:control(c,f)
   if op=="G" then
     if #f~=8 or mark:sub(1,1)==c.tag or #f[6]>21 or #f[7]>3800 or (f[8]~="L" and f[8]~="-") then return end
     if not self.intake or now>=self.intake.untilT then self.intake={n=0,untilT=now+.25} end
-    if self.intake.n>=10 then self:notice(c,"grab request rate",pid);return end
+    if self.intake.n>=10 then self:notice(c,"grab request rate",pid,nil,mark);return end
     self.intake.n=self.intake.n+1
     if not a and pid==id and c.api.lookupItem and id:match("^%-?%d+$") then
       c.api.lookupItem(pid)
@@ -834,7 +955,7 @@ function M:control(c,f)
     if not a or c:net(pid)~=id then
       local kind=f[7]:match("%.([%w_]+)|")
       if kind~="BP_DynamicMeshActor_C" and kind~="BP_PartsBox_C" then kind=nil end
-      self:notice(c,"peer actor not registered",id,kind)
+      self:notice(c,"peer actor not registered",id,kind,mark)
       return
     end
     local seq=tonumber(mark:sub(2))
@@ -843,14 +964,15 @@ function M:control(c,f)
       if old and old.mark==mark and old.id==id and old.w==w and old.sig==f[7] and old.peer==f[6]
           and old.loose==f[8] and not old.moved and current(c,pid,old.a) and now>=old.retry then
         old.at,old.retry=now,now+.2
+        D.add("cargo","grant_replay")
         c:send("m7","A",w,mark,id,old.basis,old.sig)
       end
       return
     end
-    if not old and not small(self.incoming) then self:notice(c,"too many grips",pid);return end
+    if not old and not small(self.incoming) then self:notice(c,"too many grips",pid,nil,mark);return end
     local basis,sig=proof(self,c,pid,id,a)
     if not compatible(basis,f[6]) or sig~=f[7] then
-      self:notice(c,"peer identity mismatch",pid,sig and sig:match("^([^|]+)"))
+      self:notice(c,"peer identity mismatch",pid,sig and sig:match("^([^|]+)"),mark,sig)
       return
     end
     local busy=self:occupied(c,pid,a)
@@ -868,6 +990,7 @@ function M:control(c,f)
       and self.localUntil[pid] and now>=t.last and now-t.last<=TTL
       and (not t.id and now-t.last<=.5 or t.id==id and t.w==w and t.basis==basis and t.sig==sig)
     if c.tag=="H" and (busy or crossed) then
+      D.event("cargo","priority",D.ref(id),D.ref(pid),D.ref(mark),t and D.ref(t.mark) or 0,busy and 1 or 2)
       c:send("m7","B",w,mark,id)
       self:notice(c,"simultaneous grip, host wins",pid)
       return
@@ -877,6 +1000,7 @@ function M:control(c,f)
     self:drop(id)
     verified(self,c,pid,a,basis)
     self.incoming[pid]={mark=mark,w=w,id=id,a=a,at=now,retry=now+.2,basis=basis,peer=f[6],sig=sig,loose=f[8]}
+    claim(id,pid,mark,2,basis,sig,f[8])
     c:send("m7","A",w,mark,id,basis,sig)
     return
   end
@@ -886,6 +1010,7 @@ function M:control(c,f)
   if op=="R" and #f==5 and c.tag=="H" and t.ack and not t.requested
       and now>=t.started and now-t.started<=180 and self:known(c,pid,id) then
     t.requested=true
+    D.event("cargo","resample",D.ref(id),D.ref(pid),D.ref(mark))
     local basis,sig=proof(self,c,pid,id,t.a)
     if not basis or basis~=t.basis or sig~=t.sig or self:occupied(c,pid,t.a) then return end
     local r=c.api.pose(t.a)
@@ -906,6 +1031,9 @@ function M:control(c,f)
   if basis~=t.basis or t.sig~=sig then return end
   verified(self,c,pid,t.a,basis)
   t.ack=true
+  local ms=elapsed(now,t.started)
+  D.event("cargo","grant",D.ref(id),D.ref(pid),D.ref(mark),t.released and 1 or 0,math.min(t.tries or 0,2147483647),ms)
+  D.sample("cargo","grant_ms",ms)
 end
 
 -- Keep a local ordinal for the ordered, reliable hand stream. Both sides
@@ -998,6 +1126,11 @@ function M:transmit(c, pid, r, now)
   if not manual and not held and prev and now - prev.t < 0.22 and near(r, prev) then return end
   self.sent[pid] = { t=now, f=r.f, binding=r.binding, x=r.x, y=r.y, z=r.z, p=r.p, w=r.w, r=r.r }
   send(c, c:net(pid), r, held, manual and not held and "release" or nil,mark)
+  if mark then
+    D.add("cargo","motion_tx")
+    local h=self.turns[pid]
+    if h and h.mark==mark then phase(h,h.id,pid,r,held,1) end
+  end
   if mark and held and r.binding=="L" then self.turns[pid].sentLoose=now end
   if manual and not held then
     if mark then watchSupport(self,c,pid,self.turns[pid],r,true,now) end
@@ -1142,6 +1275,10 @@ local function apply(self, c, id, r, now)
   c.remoteT = c.remoteT or {}
   c.remoteT[pid] = now
   c.api.move(it, target)
+  if lease then
+    D.add("cargo","motion_apply")
+    phase(lease,id,pid,r,r.held,2)
+  end
   return true
 end
 
@@ -1154,7 +1291,10 @@ function M:receive(c, id, r, kind)
     local h=self.incoming[pid]
     if h and h.intakeClosed and h.id==id then return end
     if r.held or kind=="release" then
-      if not r.mark or not h or h.mark~=r.mark or h.id~=id or r.held and h.done then return end
+      if not r.mark or not h or h.mark~=r.mark or h.id~=id or r.held and h.done then
+        D.add("cargo","motion_stale")
+        return
+      end
     elseif r.mark or id:match("^%-?%d+$") and not r.stamp
         or r.stamp and (not id:match("^%-?%d+$") or not M.validId(r.stamp:sub(2))) then return end
   end
@@ -1190,6 +1330,9 @@ function M:receive(c, id, r, kind)
   if not self.waiting[id] then
     if self.count >= CAP then return end
     self.count = self.count + 1
+    if r.mark then
+      D.event("cargo","buffer",D.ref(id),D.ref(c.n2l[id] or id),D.ref(r.mark),r.held and 1 or 2,self.count)
+    end
   end
   self.waiting[id] = { pose = r, untilT = now + TTL, at = now }
 end

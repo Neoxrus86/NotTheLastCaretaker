@@ -1,6 +1,17 @@
 -- A guest returning the shore end can leave the boat attached to a much
 -- shorter line than the host's. Recover only the former agreed length, never
 -- a length supplied by the peer. A new berth, reel-in or reset cancels it.
+local D = require("coop_diag")
+local function whole(n)
+  return type(n) == "number" and n >= 0 and n <= 2147483647 and math.tointeger(n) or 0
+end
+local function length(stage, p, serial, observed)
+  local a, b = p and p.a, p and p.b
+  D.event("cable", "length", stage, D.ref(a and a.key), whole(serial), whole(a and a.n),
+    whole(a and a.size), whole(b and b.n), whole(b and b.size), whole(observed and observed.a and observed.a.n))
+end
+local failure = {["initial pair"]=1, ["guest grip"]=2, ["host return"]=3, ["host pair"]=4,
+  ["host recheck"]=5, session=6, expired=7, hand=8, reply=9, ["guest geometry"]=10, unstable=11}
 local L = {}
 L.__index = L
 
@@ -112,6 +123,8 @@ function L:stamp(p, serial)
 end
 
 function L:warn(c, why)
+  D.event("cable", "length_fail", failure[why] or 0, D.ref(self.base and self.base.a and self.base.a.key),
+    whole(self.x and (c.tag == "H" and self.last or self.serial)))
   self:clear()
   c.api.log("cable7 length unconfirmed, left unchanged (" .. why .. ")")
 end
@@ -132,6 +145,7 @@ function L:hand(c, key, item)
       or not sameLine(grip.b, p.b) or grip.b.n ~= p.b.n then return self:warn(c, "guest grip") end
   self.serial, self.base = self.serial + 1, p
   self.x = {stamp = self:stamp(p, self.serial), start = c.api.now()}
+  length(1, p, self.serial)
   c:send("b7", "B", self.x.stamp)
 end
 
@@ -141,31 +155,38 @@ function L:returned(c, m, target)
   if not self:ready(c) or target ~= m.prior or not m.ended or m.removed
       or c.handKey or not L.same(self.base, read(c, self.base)) then return self:warn(c, "host return") end
   x.moor, x.ended = nil, c.api.now()
+  length(3, self.base, self.last)
 end
 
 function L:receive(c, f)
   if #f ~= 14 or not self:ready(c) or f[3] ~= self.world or #f[6] > 9
-      or not f[6]:match("^[1-9]%d*$") then return end
+      or not f[6]:match("^[1-9]%d*$") then D.add("cable", "length_gate"); return end
   local stamp, now, x = table.concat(f, "\t", 3), c.api.now(), self.x
   if f[2] == "B" and c.tag == "H" then
     local n, m = tonumber(f[6]), c.moor
     if n <= self.last or x or not m or not m.id or m.ended or m.direct or m.key ~= c.handKey
-        or m.key ~= f[7] or m.prior ~= f[8] or f[4] ~= self.peer or f[5] ~= self.token then return end
+        or m.key ~= f[7] or m.prior ~= f[8] or f[4] ~= self.peer or f[5] ~= self.token then D.add("cable", "length_begin"); return end
     local p = orient(self:capture(c), m.key)
     if not p or m.id ~= p.a.id or self:stamp(p, n) ~= stamp then return self:warn(c, "host pair") end
     self.base, self.last, self.x = p, n, {stamp = stamp, start = now, moor = m}
+    length(2, p, n)
     return
   end
   if not x or x.stamp ~= stamp or not x.ended or now - x.ended > 5 or now - x.start > 60
-      or c.moor or c.handKey or c.remoteHand or c.hand and c.hand ~= "-" then return end
+      or c.moor or c.handKey or c.remoteHand or c.hand and c.hand ~= "-" then D.add("cable", "length_state"); return end
   if f[2] == "Q" and c.tag == "H" and now >= x.ended + 0.25 then
     if not L.same(self.base, read(c, self.base)) then return self:warn(c, "host recheck") end
+    length(6, self.base, self.last)
     self:clear()
     c:send("b7", "A", stamp)
     c.api.log("cable7 length host confirmed original pair")
   elseif f[2] == "A" and c.tag == "C" and x.sent and now - x.sent <= 1 then
+    if not x.accepted then
+      length(7, self.base, self.serial, x.short)
+      D.sample("cable", "reply_ms", whole(math.floor((now - x.sent) * 1000 + .5)))
+    end
     x.accepted = true
-  end
+  else D.add("cable", "length_timing") end
 end
 
 function L:tick(c, now)
@@ -179,6 +200,7 @@ function L:tick(c, now)
     if not c.moor and not c.handKey and (not c.hand or c.hand == "-") then
       self.next = now + 5
       self.base = self:capture(c)
+      D.sample("cable", "capture", self.base and 1 or 0)
     end
     return
   end
@@ -192,6 +214,7 @@ function L:tick(c, now)
     if x.accepted then
       self:clear()
       local confirmed = c.api.restoreBerthLength(p, x.short)
+      length(confirmed and 8 or 9, p, self.serial, x.short)
       c.api.log(confirmed and ("cable7 length restored "..x.short.a.n*x.short.a.size.." -> "..p.a.n*p.a.size)
         or "cable7 length final readback unconfirmed, no retry")
     end
@@ -199,12 +222,20 @@ function L:tick(c, now)
   end
   if x.at and now - x.at < 0.4 then return end
   local current = read(c, p)
-  if L.same(p, current) then return self:clear() end
-  if not L.extension(p, current) then return self:warn(c, "guest geometry") end
+  if current and current.a and type(current.a.span) == "number" then
+    D.sample("cable", "span_mm", whole(math.floor(current.a.span * 10 + .5)))
+  end
+  if L.same(p, current) then length(10, p, self.serial, current); return self:clear() end
+  if not L.extension(p, current) then
+    length(11, p, self.serial, current)
+    return self:warn(c, "guest geometry")
+  end
   if not x.short then
     x.at, x.short = now, current
+    length(4, p, self.serial, current)
   elseif L.same(x.short, current) then
     x.sent = now
+    length(5, p, self.serial, current)
     c:send("b7", "Q", x.stamp)
   else self:warn(c, "unstable") end
 end

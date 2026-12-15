@@ -17,9 +17,12 @@ local byAddr, class, queue, scanned, scanned2 = {}, {}, {}, false, false
 local function log(s) print("[Coop] " .. s .. "\n") end
 local function ok(o) return o ~= nil and o:IsValid() end
 local errAt = {}
+local D=require("coop_diag")
 local function try(f, ...)
   local good, a, b = pcall(f, ...)
   if good then return a, b end
+  D.add("perf","adapter_error")
+  D.fault(2,a)
   local e, now = tostring(a), os.clock()
   if not errAt[e] or now - errAt[e] > 30 then
     errAt[e] = now
@@ -439,8 +442,12 @@ local function register(a, isNew)
     if scanned2 and core.build and (not far or core.build.b.born[addr]) then
       -- Retry the same queued actor for at most two seconds while its
       -- runtime ID, persistence and VehicleMesh attachment become visible.
-      if not id or not ok(root) then return false end
+      if not id or not ok(root) then
+        if core.build.b.trace then core.build.b.trace(core.build.b.born[addr],id and 9 or 8,id) end
+        return false
+      end
       if core.seen[id] and core.build.b.born[addr] then
+        if core.build.b.trace then core.build.b.trace(core.build.b.born[addr],15,id) end
         log("build7 refused saved result id="..id:sub(-6))
         core.build.b.born[addr]=nil
         return true
@@ -553,7 +560,9 @@ local function register(a, isNew)
       add("#mod", { a = a, t = "mod", m = m })
       add("#fix", { a = a, t = "fix", m = m })
       reg.power = key
-      power:add(key, m, a:GetClass():GetFName():ToString())
+      local kind=a:GetClass():GetFName():ToString()
+      power:add(key, m, kind)
+      if power.meter then pcall(power.meter.track,power.meter,addr,kind) end
       if not k.door then
         if core:modBegin(key, a) then return true end
         reg.mover = key
@@ -1212,6 +1221,8 @@ function api.pose(a)
         r.x, r.y, r.z, r.w, r.f = string.format("%.2f", x), string.format("%.2f", y), string.format("%.2f", z), string.format("%.2f", yaw), key or "BP_Boat_Barge_C"
       end
     end
+    local view=core and core.build and core.build.b
+    if view and view.binding then view.binding(a,r.binding) end
     return r
   end))
 end
@@ -3153,6 +3164,8 @@ function W.fabEvent(a, fn)
     if match and match:GetAddress()==a:GetAddress() then
       W.send("a\t" .. key .. "\t" .. fn)
     end
+  elseif core.build and core.build.b.phase then
+    core.build.b.phase(a,fn)
   end
 end
 
@@ -3880,6 +3893,8 @@ function W.observeCargo(now)
   t.count=t.count+1
   t.items[slot]={pid=id,addr=addr,pc=pc:GetAddress(),stable=W.cargoStable(pc),
     world=world:GetAddress(),role=Net.role,w=Net.worldId,last=now,sig=sig,kind=kind}
+  local item,n=require("cargo").traceItem(sig)
+  D.event("cargo","early",D.ref(id),D.ref(t.items[slot].stable),item,n,1)
 end
 function api.cargoPending(a,pid,sig,now)
   local early=W.earlyCargo
@@ -3921,6 +3936,8 @@ function W.resumeCargo(now)
           if not (ok(owner) and owner:GetAddress()==e.addr) and not core.cargo.turns[pid]
               and not core.cargo.incoming[pid] and not (core.remoteT and core.remoteT[pid]) then
             if core.cargo:grab(core,pid,now,true) then
+              local item,n=require("cargo").traceItem(e.sig)
+              D.event("cargo","early",D.ref(pid),D.ref(e.stable),item,n,2)
               core.cargo:unheld(core,pid)
               core.cargo:notice(core,"early release queued",pid,e.kind)
             end
@@ -4094,7 +4111,10 @@ function W.start()
   RegisterEndPlayPreHook(function(ctx, reason)
     if not core then return end
     local addr = ctx:get():GetAddress()
-    if core.build then core.build.b.born[addr]=nil end
+    if core.build then
+      if core.build.b.trace then core.build.b.trace(core.build.b.born[addr],16) end
+      core.build.b.born[addr]=nil
+    end
     local reg = byAddr[addr]
     local why = reason:get()
     if allCables[addr] or inHand and (inHand.ca == addr or inHand.aa == addr)
@@ -4131,6 +4151,7 @@ function W.start()
     if reg.mover then
       core:moverRemove(reg.mover)
       core:modEnd(reg.mover, why)
+      if core.build and core.build.b.retire then core.build.b.retire(reg.mover,why==0) end
     end
     modKey[addr] = nil
     for _, s in ipairs(reg.socks or {}) do
@@ -4163,11 +4184,12 @@ function W.start()
           if W.buildNotice and not fabEcho and core and core.connected then
             local completed = try(function() return item:get() end)
             try(W.buildNotice, nil, completed)
+            if core.build and core.build.b.notify then core.build.b.notify(completed~=nil) end
           end
           return
         end
         if paired and core and core.connected and Net.connected and Net.role=="C" and W.inputs6 then
-          try(W.inputs6.prime,W.inputs6,ctx:get(),pawn,world,os.clock())
+          try(W.inputs6.prime,W.inputs6,ctx:get(),pawn,world,os.clock(),fn)
         end
         if fabLog2 >= 30 then return end
         fabLog2 = fabLog2 + 1
@@ -4384,6 +4406,8 @@ function W.tick(p, w, onPeer, vehicle)
     W.recycler7=require("recycler").new(core,xa.recyclerApi())
     boats = Boats.new(ba)
     power = Power.new(pa)
+    local loaded,meter=pcall(function() return require("power_meter").new() end)
+    if loaded then power.meter=meter else D.event("build","meter_guard",4) end
   end
   core.tag = Net.role
   mobs.host = Net.role == "H"
@@ -4576,6 +4600,9 @@ function W.tick(p, w, onPeer, vehicle)
     try(boxes.tick, boxes, now)
     try(boats.tick, boats, os.clock())
     try(power.tick, power, os.clock())
+    if power.meter and Net.connected and not W.profile6.ticket then
+      pcall(power.meter.tick,power.meter,now,world,moduleClass,boats.boats.BP_Boat_Barge_C,byAddr,power.mods)
+    end
   end
   if core.connected and ok(pawn) then
     try(Gear.scan, pawn, now, Net.send)

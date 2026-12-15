@@ -322,7 +322,8 @@ namespace NotTheLastCaretaker
             F<Button>("CopyCode").Click += (s, e) => { try { Clipboard.SetText(F<TextBlock>("InviteCode").Text); F<Button>("CopyCode").Content = "Copied"; } catch (Exception) { } };
             F<Button>("RefreshSaves").Click += (s, e) => LoadSaves();
             F<Hyperlink>("LogsLink").Click += (s, e) => SaveLogs();
-            F<Hyperlink>("BugLink").Click += (s, e) => Open(Site + "/blob/main/docs/sync/README.md");
+            F<Hyperlink>("DiagLink").Click += (s, e) => SaveDiagnostics(true);
+            F<Hyperlink>("BugLink").Click += (s, e) => Open(Site + "/blob/codex/sync-test-7/docs/sync/README.md");
             F<Hyperlink>("SiteLink").Click += (s, e) => Open(Site);
             F<Hyperlink>("FolderLink").Click += (s, e) => Open(dir);
             F<TextBox>("JoinAddress").KeyDown += (s, e) => { if (e.Key == Key.Enter) JoinTyped(); };
@@ -500,10 +501,10 @@ namespace NotTheLastCaretaker
 
         void RefreshWorld()
         {
-            if (!online || restartRequired || bridgeSession == 0) return;
+            if (restartRequired || bridgeSession == 0) return;
             long now = DateTime.UtcNow.Ticks;
             // A frozen game may leave a perfectly valid READY file behind.
-            if (lastWorld == "READY" && (now < readyTime || now - readyTime > ReadyExpiry))
+            if (online && lastWorld == "READY" && (now < readyTime || now - readyTime > ReadyExpiry))
             {
                 lastWorld = "PAUSED";
                 Log("[world] PAUSED (no recent confirmation)");
@@ -516,6 +517,16 @@ namespace NotTheLastCaretaker
                 var result = Regex.Match(File.ReadAllText(f.FullName), @"\A" + bridgeSession + " " + role +
                     @" (LOADING|WAITING|READY|PAUSED|BLOCKED|BAD_SAVE|REUSED|WORLD_CHANGED|PEER_CHANGED)\n\z");
                 if (!result.Success) return;
+                // A final peer stop may already be in the local inbox when
+                // OFFLINE arrives. Never promote a stale READY while offline.
+                if (!online)
+                {
+                    string state = result.Groups[1].Value;
+                    if (state != "BLOCKED" && state != "BAD_SAVE" && state != "REUSED" &&
+                        state != "WORLD_CHANGED" && state != "PEER_CHANGED") return;
+                    long ended = f.LastWriteTimeUtc.Ticks;
+                    if (ended < receiptTime || ended > now) return;
+                }
                 if (result.Groups[1].Value == "READY")
                 {
                     long written = f.LastWriteTimeUtc.Ticks;
@@ -646,6 +657,7 @@ namespace NotTheLastCaretaker
         {
             if (role != "" && (restartRequired || startedGame)) { Log("Stop and reconnect before starting a new game."); return; }
             if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(GameExe)).Length > 0) { Log("The game is already open."); startedGame = true; return; }
+            SaveDiagnostics(false);
             try
             {
                 PrepareAutoload();
@@ -906,9 +918,184 @@ namespace NotTheLastCaretaker
             Join(p.Ip, p.Port, F<TextBox>("Password").Text.Trim());
         }
 
+        // Save only the bounded diagnostic tail before UE4SS opens the next log.
+        // This is independent of Save local logs and never reads a wire, save or settings file.
+        static class Diagnostics
+        {
+            const int Tail = 8 * 1024 * 1024, Limit = 1024 * 1024, Slots = 3;
+            const string Group = @"(?:session|save|chest|cargo|recycle|xp|night|water|boat|cable|build|net|avatar|phone|quest|perf)";
+            const string Key = @"[a-z][a-z0-9_]{0,19}";
+            const string Clock = @"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{3}";
+            const string Body = @"(?:open (?:start|resume)|event " + Group + " " + Key + @"(?: -?[0-9]{1,10}){0,8}" +
+                @"|stats " + Group + @" span=[0-9]{1,12}(?: " + Key + @"=(?:[0-9]{1,16}|[0-9]{1,8}/-?[0-9]{1,16}/-?[0-9]{1,10}/-?[0-9]{1,10})){1,72}" +
+                @"|limit " + Group + @" skipped=[0-9]{1,12}(?: metrics=[0-9]{1,12})?|window (?:change|link|clock|period|stop)" +
+                @" span=[0-9]{1,12} events=[0-9]{1,12} skipped=[0-9]{1,12} invalid=[0-9]{1,12} failed=[0-9]{1,12})";
+            const string Data = @"\[Coop\] diag7 v=1 role=(?<role>[HC]) run=(?<run>[0-7][0-9a-f]{7})" +
+                @" link=[1-9][0-9]{0,8} n=(?<number>[1-9][0-9]{0,11}) t=[0-9]{1,12} " + Body;
+            static readonly Regex Raw = new Regex(@"\A\[[0-9]{4}-[0-9]{2}-[0-9]{2} (?<time>" + Clock +
+                @")[0-9]{0,4}\] \[Lua\] (?<data>" + Data + @")\z", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+            static readonly Regex Saved = new Regex(@"\A\[" + Clock + @"\] " + Data + @"\z", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+            static readonly Regex LongNumber = new Regex(@"[0-9]{17}");
+
+            static string LastRun(string game, out string role)
+            {
+                role = null;
+                var folder = new DirectoryInfo(Path.Combine(game, "ue4ss"));
+                if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+                var file = new FileInfo(Path.Combine(folder.FullName, "UE4SS.log"));
+                if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+                byte[] data;
+                bool cut;
+                using (var f = File.Open(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    var end = f.Length;
+                    data = new byte[(int)Math.Min(end, Tail)];
+                    f.Position = end - data.Length;
+                    cut = f.Position != 0;
+                    for (int i = 0, n; i < data.Length; i += n)
+                    {
+                        n = f.Read(data, i, data.Length - i);
+                        if (n == 0) return null;
+                    }
+                }
+                // Require a completed line, even when a crash cut off the last write.
+                var lines = new List<string>();
+                string run = null;
+                long number = long.MaxValue;
+                int total = 0;
+                for (int end = Array.LastIndexOf(data, (byte)10), start; end > 0; end = start)
+                {
+                    start = end - 1;
+                    while (start >= 0 && data[start] != 10) start--;
+                    if (start < 0 && cut) break;
+                    int p = start + 1, last = data[end-1] == 13 ? end-1 : end;
+                    if (p == 0 && last >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191) p += 3;
+                    if (last - p < 80 || last - p > 512 || data[p] != '[') continue;
+                    // With three to seven fractional digits, "[Coop]" starts at byte 32..36.
+                    // Reject ordinary lines before allocating a string for them.
+                    if (Array.IndexOf(data, (byte)'[', p + 32, 5) < 0) continue;
+                    string raw = Encoding.ASCII.GetString(data, p, last - p);
+                    var m = Raw.Match(raw);
+                    if (!m.Success || LongNumber.IsMatch(raw)) continue;
+                    string who = m.Groups["role"].Value, id = m.Groups["run"].Value;
+                    long seq = long.Parse(m.Groups["number"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                    if (run != null && (who != role || id != run || seq >= number)) break;
+                    string clean = "[" + m.Groups["time"].Value + "] " + m.Groups["data"].Value;
+                    total += clean.Length + 1;
+                    if (total > Limit) break;
+                    role = who; run = id; number = seq;
+                    lines.Add(clean);
+                    if (raw.EndsWith(" open start", StringComparison.Ordinal)) break;
+                }
+                if (lines.Count == 0) return null;
+                lines.Reverse();
+                return string.Join("\n", lines) + "\n";
+            }
+
+            static bool OurSlot(FileInfo file, string role)
+            {
+                try
+                {
+                    using (var input = file.Open(FileMode.Open, FileAccess.Read, FileShare.None))
+                    using (var reader = new StreamReader(input))
+                    {
+                        if (input.Length == 0 || input.Length > Limit) return false;
+                        bool found = false;
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
+                        {
+                            if (line.Length > 512 || Saved.Match(line).Groups["role"].Value != role) return false;
+                            found = true;
+                        }
+                        return found;
+                    }
+                }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+            }
+
+            public static string Capture(string game, string dest)
+            {
+                string role;
+                string text = LastRun(game, out role);
+                if (text == null) return null;
+                var folder = Directory.CreateDirectory(dest);
+                if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException();
+                var slots = new List<FileInfo>();
+                for (int i = 1; i <= Slots; i++)
+                {
+                    var file = new FileInfo(Path.Combine(folder.FullName, "diag7-" + role + "-" + i + ".log"));
+                    if (File.Exists(file.FullName + ".pending") || Directory.Exists(file.FullName)) continue;
+                    if (file.Exists)
+                    {
+                        if ((file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) != 0 || file.Length > Limit) continue;
+                        try { if (file.Length == text.Length && File.ReadAllText(file.FullName) == text) return file.FullName; }
+                        catch (IOException) { continue; }
+                        catch (UnauthorizedAccessException) { continue; }
+                    }
+                    slots.Add(file);
+                }
+                // Only replace our own snapshots. A damaged or interrupted slot is left untouched.
+                string temp = null;
+                foreach (var slot in slots.OrderBy(f => f.Exists).ThenBy(f => f.LastWriteTimeUtc))
+                {
+                    if (slot.Exists && !OurSlot(slot, role)) continue;
+                    if (temp == null)
+                    {
+                        temp = slot.FullName + ".pending";
+                        using (var f = File.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            var bytes = Encoding.ASCII.GetBytes(text);
+                            f.Write(bytes, 0, bytes.Length);
+                            f.Flush(true);
+                        }
+                    }
+                    try
+                    {
+                        if (slot.Exists) File.Replace(temp, slot.FullName, null);
+                        else File.Move(temp, slot.FullName);
+                        return slot.FullName;
+                    }
+                    catch (IOException) { if (!File.Exists(temp)) throw; }
+                }
+                // A competing reader can lock a slot between checking and replacing it.
+                // Keep the fully written pending snapshot instead of removing any older file.
+                if (temp != null) return temp;
+                throw new IOException();
+            }
+        }
+
+        void SaveDiagnostics(bool show)
+        {
+            try
+            {
+                var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrEmpty(local)) throw new IOException();
+                var folder = Path.Combine(local, "NTLC-Diag7");
+                var path = Diagnostics.Capture(dir, folder);
+                if (!show) return;
+                if (path != null)
+                {
+                    try { Process.Start("explorer.exe", "/select,\"" + path + "\""); }
+                    catch (Exception) { Open(folder); }
+                }
+                else if (Directory.Exists(folder) && (File.GetAttributes(folder) & FileAttributes.ReparsePoint) == 0) Open(folder);
+                MessageBox.Show(win, (path == null ? "No complete co-op diagnostics in the latest log tail." :
+                    "Saved " + Path.GetFileName(path) + " in Local AppData\\NTLC-Diag7.") +
+                    "\n\nKeep these files private. To keep a particular run, copy the file elsewhere. The launcher keeps the last three snapshots per role.",
+                    "Not the Last Caretaker");
+            }
+            catch (Exception)
+            {
+                if (show) MessageBox.Show(win, "Could not save the diagnostics. Use Save local logs before starting the game again. Keep the ZIP private.", "Not the Last Caretaker");
+                else Log("Co-op diagnostics could not be saved.");
+            }
+        }
+
         // ---------------------------------------------------------------- local logs
         void SaveLogs()
         {
+            SaveDiagnostics(false);
             try
             {
                 var info = string.Format("Mod Sync Test ({0})\r\nGame {1}\r\nLauncher {2}\r\nWindows {3}\r\n", modVersion, GameName(gameBuild), LauncherVersion, Environment.OSVersion.VersionString);
@@ -953,12 +1140,27 @@ namespace NotTheLastCaretaker
                         while ((line = reader.ReadLine()) != null)
                         {
                             if (!wire) { w.WriteLine(scrub(line)); continue; }
-                            if (line.StartsWith("s7\t", StringComparison.Ordinal))
+                            if (line.StartsWith("s7\t", StringComparison.Ordinal) ||
+                                line.StartsWith("b7\t", StringComparison.Ordinal) ||
+                                line.StartsWith("y7\t", StringComparison.Ordinal))
                             {
-                                string op = line.Length >= 5 && line[4] == '\t' && "BGHRX".IndexOf(line[3]) >= 0
+                                // Berth and recovery messages also carry the world and both handshake tokens.
+                                string allowed = line[0] == 's' ? "BGHRX" : line[0] == 'b' ? "BQA" : "LADVF";
+                                string op = line.Length >= 5 && line[4] == '\t' && allowed.IndexOf(line[3]) >= 0
                                     ? line[3].ToString() : "?";
-                                w.WriteLine("s7\t" + op + "\t<session>");
+                                w.WriteLine(line.Substring(0, 2) + "\t" + op + "\t<session>");
                                 continue;
+                            }
+                            // Only the tagged removal carries two y7 tokens. Keep ordinary R records intact.
+                            if (line.StartsWith("R\t", StringComparison.Ordinal))
+                            {
+                                int tag = line.IndexOf('\t', 2);
+                                if (tag >= 0 && (line.IndexOf("\ty7\t", 2, StringComparison.Ordinal) == tag ||
+                                    (line.Length == tag + 3 && line.EndsWith("\ty7", StringComparison.Ordinal))))
+                                {
+                                    w.WriteLine("R\ty7\t<session>");
+                                    continue;
+                                }
                             }
                             int pos = line.LastIndexOf("\t@7", StringComparison.Ordinal);
                             if (pos >= 0 && line.Length - pos <= 19) line = line.Substring(0, pos);

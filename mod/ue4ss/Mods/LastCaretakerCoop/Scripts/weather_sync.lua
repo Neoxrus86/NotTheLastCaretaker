@@ -3,6 +3,7 @@
 -- h  ack  sequence  levelHours|-  subsystemHours|-  localClimate,wind|-
 -- The ack is a new measurement BEFORE the next correction, not an echo.
 local PersistentClock = require("world_clock")
+local D = require("coop_diag")
 local S = {}
 S.__index = S
 local CLIMATE = { "MaxTemp", "MinTemp", "Temperature", "Precipitation", "Thunder", "CloudCoverage", "FogDensity" }
@@ -94,12 +95,24 @@ local function observedDefault(v)
   for i=1,#v do if math.abs(v[i] - default[i]) > .0001 then return false end end
   return true
 end
+-- Ack numbers are short-lived climate packet serials, never object IDs.
+-- Use the four-decimal wire values on both sides of an existing ack.
+local function fixed(x) return math.floor(x*10000+.5) end
+local function readback(seq, v)
+  if not v or not v[9] or observedDefault(v) or seq>2147483647 then
+    D.add("water","wx_ack_gap")
+    return
+  end
+  D.event("water","wx_ack",seq,fixed(v[3]),fixed(v[4]),fixed(v[8]),fixed(v[9]),
+    fixed(v[6]),fixed(v[7]),fixed(v[5]))
+end
 function S.new(log)
   local self = setmetatable({ log = log }, S)
   self:reset()
   return self
 end
 function S:reset()
+  self.wxAt, self.wxNext = nil, 0
   self.timer = PersistentClock.new(self.log, eligible)
   self.level, self.ws, self.worldId, self.role = nil, nil, nil, nil
   self.levelTry, self.weatherTry, self.nextPoll = 0, 0, 0
@@ -150,6 +163,7 @@ local function atPeer(ws,now,peer)
   if v and v[9] and not observedDefault(v) then return v end
 end
 function S:host(now, data, send, peer)
+  self.wxAt = now
   local level = moving(self, "l", data.l, now)
   local sub = moving(self, "s", data.s, now)
   local t, sunset, source
@@ -175,7 +189,13 @@ function S:host(now, data, send, peer)
     if home then packet[6]=csv(home) end
     send(table.concat(packet,"\t"))
   end
+  if v and v[9] then D.sample("water","wx_peer",remote and 1 or 0)
+  else D.add("water","wx_no_target") end
   if now >= self.nextLog then
+    if v and v[9] and self.seq<=2147483647 then
+      D.event("water","wx_target",self.seq,remote and 1 or 0,fixed(v[3]),fixed(v[4]),
+        fixed(v[8]),fixed(v[9]),fixed(v[6]),fixed(v[7]))
+    end
     self.nextLog = now + 15
     self.log("sky host seq=" .. self.seq .. " level=" .. fmt(data.l) .. " sub=" .. fmt(data.s)
       .. " sent=" .. fmt(t) .. " " .. summary(v) .. (remote and " source=peer-point" or " source=local"))
@@ -193,6 +213,10 @@ function S:receive(f, role)
         local l,s,v = hour(tonumber(f[3])),hour(tonumber(f[4])),decode(f[5])
         if (f[3] ~= "-" and not l) or (f[4] ~= "-" and not s) or (f[5] ~= "-" and not v) then return end
         self.lastAck = seq
+        if self.wxAt and self.wxAt>=self.wxNext then
+          self.wxNext=self.wxAt+5
+          readback(seq,v)
+        end
         self.log("sky guest readback seq=" .. seq .. " level=" .. fmt(l) ..
           " sub=" .. fmt(s) .. " " .. summary(v))
       end
@@ -232,7 +256,9 @@ function S:guest(now, data, send)
   local subLive = moving(self, "s", data.s, now)
   if self.ack and now >= self.ack.due then
     if now - self.ack.due < 2 then
-      send(table.concat({"h","ack",tostring(self.ack.seq),fmt(data.l),fmt(data.s),csv(data.direct)}, "\t"))
+      local serial, values=self.ack.seq,csv(data.direct)
+      send(table.concat({"h","ack",tostring(serial),fmt(data.l),fmt(data.s),values}, "\t"))
+      readback(serial,decode(values))
     end
     self.ack = nil
     self.nextAck = now + 10

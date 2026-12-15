@@ -3,6 +3,11 @@
 -- Message: b key x y z yaw vx vy turn driven [throttle steering]
 -- Whoever drives decides where the boat is; with nobody at the helm the host decides. Waves stay local: only the
 -- horizontal position and the heading travel, so the boat always floats on the water each player sees.
+local D = require("coop_diag")
+-- Aggregates only. Saturate exceptional numeric inputs before passing them to diagnostics.
+local function amount(n)
+  return n >= 0 and n < 2147483647 and math.floor(n + 0.5) or 2147483647
+end
 local B = {}
 B.__index = B
 local KEEP = 3 -- seconds of authority after leaving the helm (the boat is still coasting)
@@ -71,6 +76,9 @@ function B:tick(now)
         if now >= b.mine then b.send = 0 end
         b.mine = now + KEEP
       end
+      if s.driven and not b.since or not s.driven and b.since then
+        D.event("boat", "helm", D.ref(key), s.driven and 1 or 0, self.host and 1 or 0)
+      end
       if not s.driven then b.since = nil elseif not b.since then b.since = now end
       if self.api.lock then
         local busy = b.r ~= nil and b.r.helm and now - b.got < ALIVE
@@ -87,6 +95,7 @@ function B:tick(now)
             -- Never steer, jump or announce a second owner while waiting
             -- for the native controller to release the seat.
             if not self.api.eject(b.h) then goto nextBoat end
+            D.event("boat", "ejected", D.ref(key), self.host and 1 or 0)
             s.driven = false
           end
         end
@@ -144,28 +153,50 @@ function B:follow(b, s, now)
   local x, y = r.x + r.vx * age, r.y + r.vy * age
   local dx, dy, dw = x - s.x, y - s.y, wrap(r.w + r.turn * age - s.w)
   local d = math.sqrt(dx * dx + dy * dy)
-  if dt>.55 and (r.driven or math.abs(r.vx)+math.abs(r.vy)>40 or d>3000) then return end
+  D.sample("boat", "age_ms", amount(dt * 1000))
+  D.sample("boat", "lead_ms", amount(lead * 1000))
+  D.sample("boat", "error_mm", amount(d * 10))
+  D.sample("boat", "yaw_mdeg", amount(math.abs(dw) * 1000))
+  if dt>.55 and (r.driven or math.abs(r.vx)+math.abs(r.vy)>40 or d>3000) then D.add("boat", "reject_old"); return end
   if d > 3000 then
     -- An outlier or failed native move must not teleport the barge and
     -- everyone on deck once per frame. Require two plausible fresh poses.
     local prev=b.far
     if prev and prev.r==r then return end
+    D.add("boat", "far_seen")
     b.far={r=r,at=b.got}
     if prev and b.got>prev.at and b.got-prev.at<=2.8 and dt<.35 and now>=(b.nextJump or 0)
         and (prev.r.x-r.x)^2+(prev.r.y-r.y)^2<(400+2500*(b.got-prev.at))^2 then
       b.nextJump=now+2
+      D.event("boat", "jump", amount(d), amount(dt * 1000), amount((b.got - prev.at) * 1000))
       self.api.jump(b.h,x,y,r.z,r.w)
     end
     return
   end
   b.far=nil
+  if dt < .45 and type(s.z) == "number" and type(r.z) == "number" then
+    D.sample("boat", "fresh_z_mm", amount(math.abs(r.z - s.z) * 10))
+  end
   local moving = dt<.45 and (math.abs(r.vx)+math.abs(r.vy)>40 or r.drift)
   -- at rest small differences are left to the water: pushing a moored boat would only make it shake
-  if not moving and d < 9 and math.abs(dw) < .6 then return end
+  if not moving and d < 9 and math.abs(dw) < .6 then D.add("boat", "quiet"); return end
   local vx, vy, turn = 0, 0, 0
   if dt<.45 then vx, vy, turn = r.vx, r.vy, r.turn end
   local function cap(v, m) return math.max(-m, math.min(m, v)) end
-  self.api.steer(b.h, vx + cap(dx * 2, 800), vy + cap(dy * 2, 800), turn + cap(dw * 2, 40))
+  local ux, uy, uw = vx + cap(dx * 2, 800), vy + cap(dy * 2, 800), turn + cap(dw * 2, 40)
+  self.api.steer(b.h, ux, uy, uw)
+  if moving then D.add("boat", "steer_move")
+  elseif dt < .45 then D.add("boat", "steer_rest")
+  else
+    D.add("boat", "steer_late")
+    -- A past velocity can move the projected target outside the rest thresholds.
+    if (r.x - s.x)^2 + (r.y - s.y)^2 < 81 and math.abs(wrap(r.w - s.w)) < .6 then
+      D.add("boat", "project_only")
+    end
+  end
+  if math.abs(dx) > 400 or math.abs(dy) > 400 or math.abs(dw) > 20 then D.add("boat", "clipped") end
+  D.sample("boat", "demand_cms", amount(math.sqrt(ux * ux + uy * uy)))
+  D.sample("boat", "demand_mdps", amount(math.abs(uw) * 1000))
 end
 local function num(s, m)
   local n = tonumber(s)
@@ -186,6 +217,10 @@ function B:receive(f)
   local now=self.api.now()
   if b.r and now>=b.got and now-b.got<.65 then
     r.drift=(r.x-b.r.x)^2+(r.y-b.r.y)^2>2^2
+  end
+  if b.r and now >= b.got then D.sample("boat", "recv_gap_ms", amount((now - b.got) * 1000)) end
+  if r.helm and not (b.r and b.r.helm) or not r.helm and b.r and b.r.helm then
+    D.event("boat", "peer_helm", D.ref(key), r.helm and 1 or 0)
   end
   b.r,b.got=r,now
 end

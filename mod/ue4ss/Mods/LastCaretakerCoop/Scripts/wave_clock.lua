@@ -7,6 +7,7 @@
 -- Bound the first adjustment even for a very late join. Larger corrections
 -- would also jump unrelated level-time cooldowns.
 local Recovery=require("water_debt")
+local Observer=require("water_diag")
 local MAX_FORWARD=300
 local function proved(fn,...)
  local ok,result=pcall(fn,...)
@@ -37,7 +38,7 @@ local function system(w)
  return m
 end
 function T.new(log,meter)
- local x=setmetatable({log=log,serial=0,meter=meter},T)
+ local x=setmetatable({log=log,serial=0,meter=meter,diag=Observer.new()},T)
  x:reset()
  return x
 end
@@ -46,6 +47,7 @@ function T:offline(now,w,p,net)
  if d and (not d.held or not proved(d.read,d,now,w,p,net,d.handoff,true,false)) then self.debt=nil end
 end
 function T:reset(net,w,p,now)
+ self.diag:cut(1,now)
  local d=self.debt
  if not (d and net and proved(d.transition,d,self,now,w,p,net)) then self.debt=nil end
  self.slowSeq=nil
@@ -130,7 +132,10 @@ function T:receive(f,role,now)
   local v,r,rtt=decimal(f[3]),decimal(f[4]),decimal(f[5])
   if v and r and rtt and rtt<.65 then
    self.lastAck=seq
-   if seq==self.replySeq and now>=self.replyAt and now-self.replyAt<.65 then sample(self,now,rtt) end
+   if seq==self.replySeq and now>=self.replyAt and now-self.replyAt<.65 then
+    sample(self,now,rtt)
+    self.diag:phase(v-r,rtt)
+   end
    if now>=self.logAt then
     self.logAt=now+10
     self.log(("water5 guest seq=%d level=%.3f hostEstimate=%.3f difference=%.3fs rtt=%.3fs"):format(seq,v,r,v-r,rtt))
@@ -142,9 +147,15 @@ end
 local function discard(self)
  self.debt,self.history,self.last=nil,{},nil
 end
-local function accept(self,x,now,w,p,seconds,send,net)
+local function accept(self,x,now,w,p,seconds,send,net,why)
  local host=x.value+x.rtt*.5+(now-x.t)
  local err=host-seconds
+ local diag=self.diag
+ diag:phase(-err,x.rtt)
+ local read=self.debt
+ if self.guarded and not self.skip and read and read.at==now and not read.held then
+  diag:pair(now,read.level,seconds,x.seq)
+ else diag:cut(why or 2,now) end
  local prev=self.last
  -- A single fast reply can inherit the bias of up to four slower ones.
  -- Keep useful samples on links fluctuating around 250 ms, but do not
@@ -159,12 +170,16 @@ local function accept(self,x,now,w,p,seconds,send,net)
   self.output=now+8
   self.log(("water5 guest level=%.3f hostEstimate=%.3f difference=%.3fs rtt=%.3fs"):format(seconds,host,-err,x.rtt))
  end
- if seconds<3 or self.skip then return end
+ if seconds<3 or self.skip then
+  if self.skip and math.abs(err)>=.075 then diag:reject(now,20,-err,x.rtt) end
+  return
+ end
  -- Keep ACK/RTT flowing, but never collect an alignment or trim window
  -- while the game, link or save subsystem is unavailable.
  local d=self.debt
- if self.guarded and (not d or d.at~=now) then discard(self);return end
+ if self.guarded and (not d or d.at~=now) then diag:reject(now,why or 2,-err,x.rtt);discard(self);return end
  if self.guarded and not x.approved then
+  diag:reject(now,x.denied and 9 or 10,-err,x.rtt)
   if x.denied and self.locked and self.verified==self.wid and proved(d.withhold,d,now) then
    self.history,self.last={},nil
   else
@@ -174,10 +189,14 @@ local function accept(self,x,now,w,p,seconds,send,net)
  end
  local extra=d and self.locked and self.verified==self.wid and proved(d.evaluate,d,now,seconds,x)
  local extended,wide=false,false
- if not self.locked and (self.adjusted==self.wid or now-(self.initialAt or self.start)>35 or seconds>95) then return end
+ if not self.locked and (self.adjusted==self.wid or now-(self.initialAt or self.start)>35 or seconds>95) then
+  if math.abs(err)>=.075 then diag:reject(now,11,-err,x.rtt) end
+  return
+ end
  if not prev or x.seq~=prev.seq+1 or x.value<=prev.value or seconds<=prev.own or now-prev.at>2.5 or now-prev.at<.2
      or math.abs(x.value-prev.value-(now-prev.at))>.18 or math.abs(seconds-prev.own-(now-prev.at))>.18 then
   self.history={}
+  if prev and math.abs(err)>=.075 then diag:reject(now,12,-err,x.rtt) end
   return
  end
  local t=self.history
@@ -187,48 +206,74 @@ local function accept(self,x,now,w,p,seconds,send,net)
  local sorted={table.unpack(t)}
  table.sort(sorted)
  local shift=sorted[3]
- if sorted[5]-sorted[1]>.12 or math.abs(shift-err)>.075 then return end
+ if sorted[5]-sorted[1]>.12 or math.abs(shift-err)>.075 then
+  if math.abs(err)>=.075 then diag:reject(now,12,-err,x.rtt) end
+  return
+ end
  if self.locked then
+  if shift<=-.075 and err<0 then diag:reject(now,19,-err,x.rtt) end
   -- A slow host frame can erase the deficit seen in the previous probes.
   -- The newest measurement must still support this forward-only step.
   if x.rtt>.25 then
    wide=self.guarded and x.wide and x.rtt<=.45 and type(extra)=="number" and extra>=.012 and extra<=.045
        and d and d.wide and d.wide.pass==now
-   if not wide then return end
+   if not wide then
+    if shift>=.040 then diag:reject(now,14,-err,x.rtt) end
+    return
+   end
   end
   extended=not wide and shift>.85
-  if shift<.040 or (extended and extra~=.045) or now<self.throttle or err<=.025 then return end
+  if shift<.040 or (extended and extra~=.045) or now<self.throttle or err<=.025 then
+   if shift>=.040 then
+    local whyNot=extended and extra~=.045 and (d and d.reason=="mismatch" and 15 or 13)
+       or now<self.throttle and 16 or 18
+    diag:reject(now,whyNot,-err,x.rtt)
+   end
+   return
+  end
   while self.trims[1] and now-self.trims[1]>=60 do table.remove(self.trims,1) end
-  if #self.trims>=8 then return end
+  if #self.trims>=8 then diag:reject(now,17,-err,x.rtt);return end
   shift=math.min(shift-.013,err-.010,wide and extra or .045)
  elseif math.abs(shift)<.075 then
   self.adjusted,self.locked,self.history=self.wid,true,{}
   self.verified=self.wid
   return
  elseif shift<0 or shift>MAX_FORWARD then
+  diag:reject(now,shift<0 and 19 or 21,-err,x.rtt)
   if not self.skip then self.log(("water5 kept local clock, difference=%.3f"):format(shift));self.skip=true end
   return
  elseif x.value<=seconds then
+  diag:reject(now,18,-err,x.rtt)
   -- For the one large alignment, the raw host sample must already lead.
   -- A slow outbound path alone can make half the RTT look like a deficit.
   return
  end
- if not valid(p) or addr(p:GetWorld())~=self.wid or p:IsActorBeingDestroyed() or not p:IsAlive() then return end
+ if not valid(p) or addr(p:GetWorld())~=self.wid or p:IsActorBeingDestroyed() or not p:IsAlive() then
+  diag:cut(7,now);diag:reject(now,7,-err,x.rtt);return
+ end
  local c=p:GetController()
- if not valid(c) or not c:IsLocalController() or addr(c.Pawn)~=addr(p) then return end
+ if not valid(c) or not c:IsLocalController() or addr(c.Pawn)~=addr(p) then
+  diag:cut(7,now);diag:reject(now,7,-err,x.rtt);return
+ end
  local g=FindFirstOf("VoyageGameInstance")
- if not valid(g) or g:GetCurrentState():ToString()~="Playing" then return end
+ if not valid(g) or g:GetCurrentState():ToString()~="Playing" then
+  diag:cut(4,now);diag:reject(now,4,-err,x.rtt);return
+ end
  local lib=self.lib
  local t0=lib:GetWorldTimeSeconds(w)
- if not time(t0) or math.abs(t0-seconds)>.065 or shift<0 or shift>MAX_FORWARD then return end
+ if not time(t0) or math.abs(t0-seconds)>.065 or shift<0 or shift>MAX_FORWARD then
+  diag:cut(8,now);diag:reject(now,8,-err,x.rtt);return
+ end
  local mixed=self.locked and self.slowSeq and x.seq-self.slowSeq<5
  if wide or mixed then
   shift=math.min(shift,x.value-t0-.012)
-  if shift<.012 then return end
+  if shift<.012 then diag:reject(now,18,-err,x.rtt);return end
  end
  -- Recheck immediately before every write, including ordinary trims
  -- after an extended step and the initial one-time alignment.
  if self.guarded and not (d and proved(d.current,d,now,w,p,net,t0,seconds,extended,wide)) then
+  local denied=d and d.diagWhy or 22
+  diag:cut(denied,now);diag:reject(now,denied,-err,x.rtt)
   discard(self);return
  end
  local trim=self.locked
@@ -238,10 +283,14 @@ local function accept(self,x,now,w,p,seconds,send,net)
  self.verified,self.skip=nil,true
  lib:SetWorldTimeSeconds(w,t0+shift)
  local after=lib:GetWorldTimeSeconds(w)
+ diag:cut()
+ local kind=not trim and 1 or wide and 4 or extended and 3 or 2
  if not time(after) or after<=t0 or math.abs(after-(t0+shift))>math.min(.035,shift*.25) then
+  diag:step(now,kind,t0,after,false)
   self.skip=true
   self.log("water5 guest level change not verified, further corrections disabled")
  else
+  diag:step(now,kind,t0,after,true)
   self.verified,self.skip=self.wid,nil
   if not trim and d and self.guarded and (self:lead(now) or 0)>.125 and x.rtt<=.45 then
    proved(d.anchor,d,now,after)
@@ -283,27 +332,32 @@ function T:tick(now,w,p,role,online,send,net)
  if role=="C" and not self.locked and self.verified==self.wid and self.adjusted==self.wid then
   self.locked=true
  end
+ local why
  if self.guarded and role=="C" and not self.skip and self.lib then
   local d=self.debt or Recovery.new(.50,true)
   local epoch=d.epoch
   if not proved(d.read,d,now,w,p,net,self.lib,false,self.reply~=nil) then
+   why=d.diagWhy or 2
+   self.diag:cut(why,now)
    discard(self)
   else
+   if d.epoch~=epoch then self.diag:cut(24,now) end
    if d.epoch~=epoch then self.history,self.last={},nil end
    self.debt=d
   end
  end
  if role=="H" and not self.asked or role=="C" and not self.reply and now<self.next then return end
  if not valid(self.water) or not valid(self.lib) then
+  self.diag:cut(2,now)
   if now<self.find then return end
   self.find=now+5
   self.water=system(w)
   self.lib=StaticFindObject("/Script/Voyage.Default__VoyageMiscBlueprintFunctionLibrary")
   if not valid(self.water) or not valid(self.lib) then return end
  end
- if addr(self.water:GetWorld())~=self.wid then self.water=nil;return end
+ if addr(self.water:GetWorld())~=self.wid then self.diag:cut(2,now);self.water=nil;return end
  local t=self.water:GetWaterTimeSeconds()
- if not time(t) or t<1 then return end
+ if not time(t) or t<1 then self.diag:cut(2,now);return end
  if role=="H" then
   local q=self.asked
   self.asked=nil
@@ -320,6 +374,12 @@ function T:tick(now,w,p,role,online,send,net)
     -- Missing state never authorizes a write. Still return timing to
     -- consumers of waterA/lead on both sides.
     reply[5]=q.approved and "1" or "0"
+    if q.approved then
+     self.diag:pair(now,d.diagLevel,t,q.seq)
+    else
+     self.diag:cut(d.diagWhy or 2,now)
+     self.diag:reject(now,d.diagWhy or 2)
+    end
     if not q.approved then self.debt=nil end
    end
    send(table.concat(reply,"\t"))
@@ -329,7 +389,8 @@ function T:tick(now,w,p,role,online,send,net)
  end
  local x=self.reply
  self.reply=nil
- if x and now>=x.t and now-x.t<.12 then accept(self,x,now,w,p,t,send,net)end
+ if x and now>=x.t and now-x.t<.12 then accept(self,x,now,w,p,t,send,net,why)
+ elseif x then self.diag:cut(24,now) end
  if now>=self.next then
   self.serial=self.serial+1
   self.probe={t=now,seq=self.serial}

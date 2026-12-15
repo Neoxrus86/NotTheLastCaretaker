@@ -1,9 +1,13 @@
 -- Daily calls use the game's own telephone, not the temporary sound mirror.
 -- All object and gameplay checks run here on the game thread. The wire
 -- module can agree on one transition, but cannot select an actor or entry.
+local D=require("coop_diag")
 local Net=require("phone_exchange")
 local J=require("phone_journal")
 local N={}
+local cancelCode={callback=1,["unpaired-input"]=2,["other-fragment"]=3,context=4,
+  ["unstable-answer"]=5,answer=6,["unexpected-callback"]=7,call=8,["prior-owner"]=9,
+  busy=10,spent=11,controller=12,check=13,peer=14,wire=15,state=16,conflict=17}
 N.__index=N
 local function id(v)
   if v and v:IsValid() then
@@ -17,11 +21,11 @@ local function validPlayer(r,pawn,w,pc,session)
     or not id(pc) or not id(pawn) or not id(w) or id(w)~=r.wid
     or id(pc:GetWorld())~=id(w) or pc:IsLocalController()~=true or id(pc.Pawn)~=id(pawn)
     or id(pawn:GetController())~=id(pc) or id(pawn:GetWorld())~=id(w)
-    or pawn:IsAlive()~=true or id(r.a["My Character"])~=id(pawn) then return end
+    or pawn:IsAlive()~=true or id(r.a["My Character"])~=id(pawn) then D.add("phone","day_player");return end
   local stat=StaticFindObject("/Script/Engine.Default__GameplayStatics")
-  if not id(stat) or stat:IsGamePaused(w)~=false then return end
+  if not id(stat) or stat:IsGamePaused(w)~=false then D.add("phone","day_pause");return end
   local save=FindFirstOf("VoyageGameStateSubsystem")
-  if not id(save) or save:HasPendingSaveGame()~=false then return end
+  if not id(save) or save:HasPendingSaveGame()~=false then D.add("phone","day_save");return end
   return id(pc)
 end
 local function same(a,b)
@@ -37,6 +41,9 @@ end
 -- One attempt for the observed local call. Only an observed end and
 -- a new call may reopen the entry after local action or ambiguous results.
 function N:cancel(why)
+  local e=self.e
+  if e then D.event("phone","day_cancel",cancelCode[why] or 0,e.report.event,e.j.index,
+    e.stamp and 1 or 0,e.action and 1 or 0,e.callback and 1 or 0) end
   if self.e and (self.e.stamp or why=="conflict") then self.log("phone7 daily cancelled reason="..why) end
   self.sync:reset()
   self.e=nil
@@ -47,7 +54,7 @@ function N:reset()
   self.e,self.block,self.audit=nil,nil,nil
 end
 function N:receive(line,now)
-  if not self.e then return false end
+  if not self.e then D.add("phone","n_no_call");return false end
   local accepted=self.sync:receive(line,now)
   if not self.sync.call then self:cancel(self.sync.reason or "wire") end
   return accepted
@@ -64,12 +71,14 @@ function N:event(r,answer,now,pc,src,d,index)
       return
     end
     e.action=now
+    D.event("phone","day_input",1,e.report.event,e.j.index)
     self.log("phone7 daily answer observed index="..e.j.index)
   elseif not pc or id(pc:get())~=e.j.controller or id(src:get())~=e.j.source
     or id(d:get())~=e.j.data or index:get()~=e.j.index or e.callback then
     self:cancel("other-fragment")
   else
     e.callback=now
+    D.event("phone","day_input",2,e.report.event,e.j.index)
   end
 end
 local CLASS="/Game/Blueprints/Modules/Utility/BP_Module_Boat_Phone.BP_Module_Boat_Phone_C"
@@ -119,18 +128,21 @@ end
 local function begin(self,p,r,s,w,pawn,pc,transfer,now)
   -- Both players need an organically registered call on their own fully
   -- powered handsets. A reflected sound alone has no IsBound transition.
-  if not p.inputBound or s.wave or not s.on or not s.ring or r.a.IsBound~=true
-    or not p.peer or p.peer.role==p.role or not recent(now,p.peer.at,2.8) or p.call and (p.call.remote or p.call.j)
-    or p.ready or p.audit or p.ended
-    or type(s.day)~="number" or s.day<1 or s.day>31 or s.day~=tonumber(os.date("%d"))
-    or not validPlayer(r,pawn,w,pc,transfer) then return end
+  if not p.inputBound or s.wave or not s.on or not s.ring then D.add("phone","day_state");return end
+  if r.a.IsBound~=true then D.add("phone","day_unbound");return end
+  if not p.peer or p.peer.role==p.role or not recent(now,p.peer.at,2.8) then D.add("phone","day_peer");return end
+  if p.call and (p.call.remote or p.call.j) or p.ready or p.audit or p.ended then D.add("phone","day_occupied");return end
+  if type(s.day)~="number" or s.day<1 or s.day>31 or s.day~=tonumber(os.date("%d")) then D.add("phone","day_date");return end
+  if not validPlayer(r,pawn,w,pc,transfer) then return end
   local j,why=J.observeNatural(r,pawn,pc)
   if not j or j.prior~="e" or p.spent & (1<<j.index)~=0 or not same(j,J.observeNatural(r,pawn,pc)) then
+    D.event("phone","day_denied",J.diagReason(why or "baseline"),j and j.index or -1)
     self.log("phone7 daily unavailable reason="..(why or "baseline"));self.block=true;return
   end
   local mark=stopDeclaration(r)
-  if not mark then self.block=true;return end
+  if not mark then D.event("phone","day_denied",31,j.index);self.block=true;return end
   self.serial=self.serial+1
+  D.event("phone","day_start",self.serial,j.index,s.day,s.play,j.before)
   local report={localSession=p.me,peerSession=p.peer.from,role=p.role,actorKey=r.key,event=self.serial,
     play=s.play,base=j.base,status="ringing"}
   self.e={actor=r.aid,report=report,day=s.day,transfer=transfer,j=j,at=now,mark=mark}
@@ -184,10 +196,12 @@ local function audit(self,p,r,pawn,pc,s,now)
   local e=a.e
   local ok=e.actor==r.aid and e.j.pawn==id(pawn) and s.play==e.report.play and s.day==e.day
     and not s.ring and not s.audio and s.wave==a.wave and J.checkNatural(r,pawn,pc,e.j,true)
+  D.event("phone","day_audit",e.report.event,e.j.index,ok and 1 or 0,now-a.at>=3 and 2 or 1,s.play)
   self.log("phone7 daily readback index="..e.j.index.." matched="..tostring(ok==true))
   if ok and a.receipt and p.me==e.report.localSession and p.peer and p.peer.from==e.report.peerSession
     and p.transfer==e.transfer and recent(now,a.at,1.1) then
     p.send(a.receipt)
+    D.event("phone","day_ack",e.report.event,e.j.index,2)
     a.receipt=nil
   end
   if now-a.at>=3 or not ok then self.audit=nil else a.due=a.at+3 end
@@ -198,6 +212,10 @@ function N:tick(p,now,s,w,pawn,pc,transfer,read)
   -- Focusing the handset can switch the visible owner. That is enough to
   -- witness a real answer, never to attempt a grant on such a receiver.
   if s.ring and r.a.IsBound==true and id(r.a["My Character"])~=id(pawn) then
+    if not self.foreign or self.foreign.wid~=r.wid or self.foreign.aid~=r.aid or self.foreign.day~=s.day then
+      D.event("phone","day_not_local",s.play)
+    end
+    D.add("phone","day_wrong_owner")
     self.foreign={wid=r.wid,aid=r.aid,day=s.day}
   end
   audit(self,p,r,pawn,pc,s,now)
@@ -213,6 +231,7 @@ function N:tick(p,now,s,w,pawn,pc,transfer,read)
     if result then
       if e.observed and result~=e.observed then return self:cancel("unstable-answer") end
       if not e.observed then
+        D.event("phone","day_entry",e.report.event,e.j.index,s.play-e.report.play,s.play,s.wave and 1 or 0)
         self.log("phone7 daily journal index="..e.j.index.." playbackDelta="..(s.play-e.report.play))
         self.closed={wid=r.wid,aid=r.aid,day=s.day}
       end
@@ -227,12 +246,15 @@ function N:tick(p,now,s,w,pawn,pc,transfer,read)
   local line,stamp,done=self.sync:tick(report,now)
   if done then
     self.e,self.block=nil,true
+    D.event("phone","day_ack",e.report.event,e.j.index,3)
+    if recent(now,e.action,5.2) then D.sample("phone","day_ack_ms",math.floor((now-e.action)*1000+.5)) end
     self.log("phone7 daily receipt index="..e.j.index)
     return
   end
   if line then p.send(line) end
   if not self.sync.call then return self:cancel(self.sync.reason or "state") end
   if stamp and not e.stamp then
+    D.event("phone","day_paired",e.report.event,e.j.index,self.sync.call.other or 0)
     self.log("phone7 daily paired index="..e.j.index)
     e.stamp=stamp
   end
@@ -245,7 +267,7 @@ function N:tick(p,now,s,w,pawn,pc,transfer,read)
     if not e.quiet then return self:cancel("busy") end
     -- Never spend a grant while native audio is playing. A brief silence
     -- can still be checked within the existing final receipt window.
-    if s.audio then return end
+    if s.audio then D.add("phone","day_wait_audio");return end
   end
   local i,receipt=self.sync:take(stamp,report,now)
   if not i then return end
@@ -255,11 +277,13 @@ function N:tick(p,now,s,w,pawn,pc,transfer,read)
   self.e,self.block=nil,true
   p.spent=p.spent | (1<<i)
   self.closed={wid=r.wid,aid=r.aid,day=s.day}
+  D.event("phone","day_attempt",e.report.event,i,s.play)
   local ok,result,wave=pcall(grant,p,e,r,w,pawn,pc,transfer,read)
+  D.event("phone","day_result",e.report.event,i,ok and J.diagReason(result) or 0,ok and wave and 1 or 0)
   self.log("phone7 daily index="..i.." "..(ok and result or "uncertain").." no retry")
   if ok and wave then
     self.audit={e=e,at=now,due=now+.5,wave=wave,receipt=receipt}
-    if receipt then p.send(receipt) end
+    if receipt then p.send(receipt);D.event("phone","day_ack",e.report.event,i,1) end
   end
 end
 function N:closedHere(r,s)

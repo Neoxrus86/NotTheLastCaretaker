@@ -1,4 +1,5 @@
 -- Compression-independent guest import. Only native game functions decode saves.
+local D = require('coop_diag')
 local M = {}
 local PENDING = 'coop_import.txt'
 
@@ -78,12 +79,20 @@ end
 function M.complete(slot, gs, pendingFile, identify, role, expected)
     pendingFile = pendingFile or PENDING
     local raw, code = read(pendingFile)
-    if role == 'C' and not raw then return false, 'guest import record missing or unreadable' end
-    if role == 'H' and raw then return false, 'unresolved guest import on host' end
-    if expected and role == 'H' and code ~= 2 then return false, 'cannot rule out pending guest import' end
+    -- No names, transfer keys, save hashes or error details enter the diagnostic stream.
+    local stage, publishedState, receiptState = 0, 0, 0
+    local function report(ok)
+        D.event('save', 'import_end', ok and 1 or 0, stage, publishedState, receiptState,
+            role == 'C' and 1 or role == 'H' and 2 or 0, expected and 1 or 0)
+    end
+    if role == 'C' and not raw then report(false); return false, 'guest import record missing or unreadable' end
+    if role == 'H' and raw then report(false); return false, 'unresolved guest import on host' end
+    if expected and role == 'H' and code ~= 2 then report(false); return false, 'cannot rule out pending guest import' end
     if not raw then return true end
+    D.event('save', 'import_begin', expected and 1 or 0)
     local ticket, verified
     local good, result = pcall(function()
+        stage = 1
         local p = fields(raw)
         assert(p.version == '1', 'unsupported import record')
         assert(p.slot == slot, 'pending import belongs to another slot')
@@ -97,6 +106,7 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
         assert(p.source == id .. '/coop_incoming_' .. p.transfer, 'invalid import source')
         assert(p.root and p.root:match('^%a:/') and not p.root:find('..', 1, true), 'invalid save root')
         assert(p.backup ~= nil, 'missing backup field')
+        stage = 2
         local root, mode = selectPath(p.root:gsub('/+$', ''), p.rootansi, '/'..p.source..'.sav')
         root = root .. '/'
         if p.rootansi or p.backupansi then
@@ -114,16 +124,19 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
         local temporary = id .. '/coop_native_' .. p.transfer
         local temporaryFile = root .. temporary .. '.sav'
         local rollback = root .. id .. '/coop_rollback_' .. p.transfer .. '.sav'
+        stage = 3
         assert(not exists(temporaryFile, expected) and not exists(rollback, expected),
             'previous import attempt needs inspection')
         assert(gs:DoesSaveGameExist(p.source, 0), 'received save is missing')
         -- A cloud client can replace the source during the native read.
         -- Check both sides of that read before touching any guest slot.
+        stage = 4
         if expected then
             ticket = identify(sourceFile, slot)
             assert(ticket and ticket.slot == slot and ticket.save == expected.image,
                 'received image differs from bridge transfer')
         end
+        stage = 5
         local sg = gs:LoadGameFromSlot(p.source, 0)
         assert(valid(sg), 'game could not decode the received save')
         if expected then
@@ -131,17 +144,20 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
             assert(current and current.slot == slot and current.save == expected.image,
                 'received image changed during native read')
         end
+        stage = 6
         sg:SetSlotName(slot)
         assert(text(sg:GetSlotName()) == slot, 'native slot rename failed')
         if expected and expected.beforeCommit then
             assert(expected.beforeCommit(false), 'startup confirmation lost before native staging')
         end
         -- Serialize to a new file first; never write over a real slot during validation.
+        stage = 7
         assert(gs:SaveGameToSlot(sg, temporary, 0), 'native save failed')
         local check = gs:LoadGameFromSlot(temporary, 0)
         assert(valid(check) and text(check:GetSlotName()) == slot, 'native save read-back failed')
         assert(exists(temporaryFile), 'native save was written to an unexpected folder')
         local native
+        stage = 8
         if p.receipt == '1' and identify then
             local known, value = pcall(identify, temporaryFile, slot)
             if known then native = value end
@@ -150,6 +166,7 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
             assert(native and native.slot == slot and type(native.save) == 'string' and #native.save == 32
                 and native.save:match('^[0-9a-f]+$'), 'cannot verify native guest image')
         end
+        stage = 9
         if p.backup == '' then
             assert(not exists(targetFile, expected), 'target slot appeared after receiving the save')
         else
@@ -160,25 +177,32 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
         if expected and expected.beforeCommit then
             assert(expected.beforeCommit(true), 'startup confirmation lost before slot replacement')
         end
+        stage = 10
         local movedOld = false
         if p.backup ~= '' then
             assert(os.rename(targetFile, rollback), 'could not preserve the previous guest save')
+            publishedState = 5
             local saved = read(rollback)
             if not saved or saved ~= read(p.backup) then
                 assert(os.rename(rollback, targetFile), 'target changed, recover previous save from ' .. rollback)
+                publishedState = 4
                 error('target changed during publication')
             end
             movedOld = true
         end
+        stage = 11
         local moved, why = os.rename(temporaryFile, targetFile)
         if not moved then
             if movedOld then
                 local restored = os.rename(rollback, targetFile)
                 assert(restored, 'publish and rollback failed; recover previous save from ' .. rollback)
+                publishedState = 4
             end
             error('could not publish imported save: ' .. tostring(why))
         end
         -- Confirm the exact published file, not just the temporary native output.
+        publishedState = 1
+        stage = 12
         local published = gs:LoadGameFromSlot(slot, 0)
         local function sameImage(file)
             local ok, value = pcall(identify, file, slot)
@@ -189,13 +213,17 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
             -- Preserve the actual file before considering a rollback.
             assert(os.rename(targetFile, temporaryFile), 'failed read-back, could not preserve published slot')
             if native and not sameImage(temporaryFile) then
+            publishedState = 2
                 assert(os.rename(temporaryFile, targetFile), 'changed slot retained in ' .. temporaryFile)
+                publishedState = 3
                 error('failed read-back, changed slot preserved')
             end
             if movedOld then assert(os.rename(rollback, targetFile), 'read-back failed; restore from ' .. rollback) end
+            if movedOld then publishedState = 4 end
             if native then os.remove(temporaryFile) end
             error('published guest save failed read-back')
         end
+        stage = 13
         if native then assert(sameImage(targetFile), 'published guest save changed during import') end
         if expected then verified = published end
         -- Keep both copies through the entire commit. On an interrupted
@@ -204,6 +232,7 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
             local prior = read(rollback)
             assert(prior and prior == read(p.backup), 'previous backup changed, preserved rollback')
         end
+        stage = 14
         -- Bind a private guest profile to the received image, before the
         -- native slot rename can change any of its serialized bytes.
         if identify and not ticket then
@@ -212,11 +241,16 @@ function M.complete(slot, gs, pendingFile, identify, role, expected)
         end
         if expected then assert(read(pendingFile) == raw, 'import record changed during publication') end
         assert(os.remove(pendingFile), 'import complete, but pending record could not be removed')
-        if native then pcall(receipt, pendingFile, p.transfer, slot, native) end
+        if native then
+            local called, wrote = pcall(receipt, pendingFile, p.transfer, slot, native)
+            receiptState = not called and 3 or wrote and 1 or 2
+        end
+        stage = 15
         os.remove(sourceFile)
         if movedOld then os.remove(rollback) end
         return true
     end)
+    report(good and result)
     if not good then return false, tostring(result) end
     if expected then return result, nil, ticket, verified end
     return result, nil, ticket

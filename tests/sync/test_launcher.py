@@ -37,11 +37,12 @@ def run(folder, *args):
     return result.stdout.decode("ascii", "replace").strip()
 
 
-def network_state(source, session):
+def network_state(source, session, diag):
     """Use the actual Lua session reader with only a synthetic session available."""
     lua = LuaRuntime(register_eval=False, register_builtins=False)
     return lua.execute(r"""
-        local code,after=...
+        local code,after,diag=...
+        package.preload.coop_diag=assert(load(diag,"coop_diag.lua","t"))
         local state="37 H 1\nfixture only\n"
         io={open=function(path)
             if path=="coop_session.txt" then
@@ -57,7 +58,7 @@ def network_state(source, session):
         net.update(0.6)
         net.update(15)
         return net.bridgeOnline
-    """, source, session)
+    """, source, session, diag)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows .NET Framework and PowerShell required")
@@ -188,7 +189,11 @@ Write-Output "PASS profile guards"
             with zipfile.ZipFile(archive) as z:
                 self.assertEqual(set(z.namelist()), {"launcher.txt", "UE4SS.log", "coop_in.log", "coop_out.log"})
                 for direction in ("in", "out"):
-                    expected = (f"s7\tB\t<session>\nP\t{direction}\n"
+                    labels = "".join(f"b7\t{op}\t<session>\n" for op in "BQA")
+                    labels += "".join(f"y7\t{op}\t<session>\n" for op in "LADVF")
+                    labels += "b7\t?\t<session>\ny7\t?\t<session>\n" * 2
+                    labels += "R\ty7\t<session>\n" * 2 + "R\tordinary\nR\ty7\n"
+                    expected = (f"s7\tB\t<session>\nP\t{direction}\n{labels}"
                                 "m7\tW\t<session>\titem\tmark\n"
                                 "i7\tB\t<session>\tmachine\n"
                                 "D\tid\tlabel\tstamp\t<session>\tmark\tsig\n"
@@ -200,8 +205,9 @@ Write-Output "PASS profile guards"
                     self.assertIn(b"<account>", z.read(name))
                     self.assertNotIn(b"8"*17, z.read(name))
             lua = (scripts / "network.lua").read_text("utf-8-sig")
-            self.assertTrue(network_state(lua, (win / "duplicate.txt").read_text("ascii")))
-            self.assertFalse(network_state(lua, (win / "coop_session.txt").read_text("ascii")))
+            diag = (scripts / "coop_diag.lua").read_text("utf-8-sig")
+            self.assertTrue(network_state(lua, (win / "duplicate.txt").read_text("ascii"), diag))
+            self.assertFalse(network_state(lua, (win / "coop_session.txt").read_text("ascii"), diag))
 
 
 if __name__ == "__main__":

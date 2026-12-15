@@ -2,7 +2,7 @@
 
 **Windows preview for one host and one guest.** Both players need their own copy of The Last Caretaker and the same game version, scripts and bridge. The local two-process tests used Steam **0.11.0.655540**, build **27024100**. A full two-PC session over the internet is still pending.
 
-[По-русски](docs/sync/README.md) · [Test results](docs/sync/test-7.md) · [Log analysis in Russian](docs/sync/analyze-match-ru.md) · [Previous release](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [Original mod](https://github.com/MrSkelee/NotTheLastCaretaker) · [Original README](docs/sync/upstream.md) · [MIT](LICENSE)
+[По-русски](docs/sync/README.md) · [Test results](docs/sync/test-7.md) · [Local diagnostics in Russian](docs/sync/diagnostics/README.md) · [Full log analysis](docs/sync/analyze-match-ru.md) · [Previous release](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [Original mod](https://github.com/MrSkelee/NotTheLastCaretaker) · [Original README](docs/sync/upstream.md) · [MIT](LICENSE)
 
 ## Protect your world
 
@@ -14,8 +14,8 @@ The guest imports a copy of the host world. The two local slot numbers may diffe
 
 | Archive | SHA-256 |
 |---|---|
-| `NTLC-Sync-Test-7-C523951E.zip` for both players | `02286f91f16b987a770e0a2f176d73cc20d740382d40cb3c5a7ff063bfffa323` |
-| `NTLC-Sync-Test-7-Launcher-C523951E-F4A3AA0A.zip` with optional launcher 1.1.0-sync7 | `b228f4de1eb7e8be403f991bfb535270adde1eef99d50d6d473c6aec84453d06` |
+| `NTLC-Sync-Test-7-3CE42813.zip` for both players | `65a48b4dd0e0ce25d5fc97f11fbb2591b561653b8cfbc4be88b687ce879996a0` |
+| `NTLC-Sync-Test-7-Launcher-3CE42813-E020A9EA.zip` with optional launcher 1.1.0-sync7 | `4e6646767cb9dcd78fef7accdfbcc172586a723805473951f2d4e8a2e80bdda5` |
 
 These checksums refer to the tested packages. The [packager](tools/package.py) builds from the Git index. Reproducing the [launcher archive](tools/package_launcher.py) requires the same executable. Recompiling the Windows application can change its checksum.
 

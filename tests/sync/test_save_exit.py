@@ -21,7 +21,8 @@ TOKEN = "def0123456789abc" * 2
 # Use the real network module for claims, challenges and the first stamped
 # payload. Only the clock, gameplay objects and local file relay are fixtures.
 PEER = r"""
-local source,role,slot=...
+local source,role,slot,diag=...
+package.preload.coop_diag=assert(load(diag,"coop_diag.lua","t"))
 local raw=io.open
 io.open=function(path,mode) return raw(role.."/"..path,mode) end
 print=function() end
@@ -74,10 +75,12 @@ def write_play_logs(folder):
         os.chdir(folder)
         Path("wire.sav").write_bytes(WIRE)
         image = LuaRuntime().execute("""
-            local src,slot=...
+            local src,slot,diag=...
+            package.preload.coop_diag=assert(load(diag,"coop_diag.lua","t"))
             package.preload["boxes"]=function()return {} end
             return assert(assert(load(src))().incoming("wire.sav",slot)).save
-        """, (SCRIPTS / "guest_profile.lua").read_bytes(), f"{OWNER}/{OWNER}_0")
+        """, (SCRIPTS / "guest_profile.lua").read_bytes(), f"{OWNER}/{OWNER}_0",
+            (SCRIPTS / "coop_diag.lua").read_bytes())
         clocks = {}
         logs = {}
         for role, code, label in [("H", "A", "AutoSave_0"), ("C", "0", "0")]:
@@ -89,7 +92,8 @@ def write_play_logs(folder):
                 (p / f"coop_{stream}_{SID}.log").touch()
             logs[role] = p / f"coop_out_{SID}.log"
             clocks[role] = LuaRuntime().execute(
-                PEER, (SCRIPTS / "network.lua").read_bytes(), role, f"{OWNER}/{OWNER}_{label}")
+                PEER, (SCRIPTS / "network.lua").read_bytes(), role, f"{OWNER}/{OWNER}_{label}",
+                (SCRIPTS / "coop_diag.lua").read_bytes())
         cursor = dict(H=0, C=0)
         for step in range(1, 55):
             ready = []

@@ -38,12 +38,26 @@ substitute in-memory Unreal objects. The real-game native import and a
 two-player gameplay session require separate game testing.
 Never commit personal saves, credentials or runtime logs.
 
+## Local diagnostics
+
+Run from the repository root. The report uses the Python standard library.
+The collector probe also needs the Windows .NET Framework toolchain.
+
+    python -m unittest discover -s tests/sync -p "test_diag7_*.py"
+    python tests/sync/test_diag7_collector.py
+    python tools/analyze_diagnostics.py --help
+
+The report tests cover malformed and truncated records, independent local
+clocks, reconnections, ambiguous objects, missing confirmations and event
+limits. The collector probe uses synthetic files and exercises the actual
+launcher sources. Keep real journals and saves out of Git.
+
 ## Sync Test 7 candidate checks
 
 Use Python 3 and Lua 5.4 through Lupa. From the repository root, the following
 commands select the release and run individual regressions or the entire set.
 
-    python tests/sync/run.py --expect C523951E
+    python tests/sync/run.py --expect 3CE42813
     python tests/sync/run.py --suite startup_chest_spec.lua
     python tests/sync/run.py --suite cargo7_spec.lua
     python tests/sync/run.py --suite night_sparse_spec.lua
@@ -67,8 +81,8 @@ clean checkout. Use Windows PowerShell 5.1 and PowerShell 7 for the last two che
 To verify the main archive against the Git index, place the ZIP and its
 `.sha256` file in a separate folder, then run these commands with your paths.
 
-    python tools/package.py --out PATH_TO_ARCHIVES --expect C523951E --verify
-    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect C523951E
+    python tools/package.py --out PATH_TO_ARCHIVES --expect 3CE42813 --verify
+    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 3CE42813
 
 The wider check starts two hidden WPF windows and two loopback-only
 bridge processes. It simulates game state in Lua. A successful result

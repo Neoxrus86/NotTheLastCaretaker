@@ -2,7 +2,9 @@
 -- Require the same network identity and a verified common machine frame.
 -- A record by itself can never create an object, start a job or pick a
 -- target by proximity. All calls occur on the game thread.
+local D=require("coop_diag")
 local Rot=require("rot")
+local function route(via,mark)return mark and 4 or via=="box" and 3 or via=="hull" and 2 or 1 end
 local M={}
 M.__index=M
 local function id(o) if o and o:IsValid() then return o:GetAddress() end end
@@ -221,6 +223,7 @@ local function place(self,t,before,v)
   end
   -- One synchronous native detach/move/reattach, with a checked fallback.
   -- Never teleport a child if the native weld is still present.
+  D.event("build","print_move",D.ref(t.net),D.item(t.k),route(t.via,t.mark),t.mixed and 1 or 0)
   local ok,done=pcall(function()
     sub:DetachActor(a,false)
     return set(t,sub,to) and close(pose(t.root),v) and sub:IsPersistentActor(a)
@@ -237,6 +240,7 @@ local function place(self,t,before,v)
     end
     return set(t,sub,back) and close(pose(t.root),before)
   end)
+  D.event("build","print_restore",D.ref(t.net),ok and 1 or 0,restored and changed==true and 1 or 0)
   self.log("printer6 move refused, restored="..tostring(restored and changed==true))
   return false
 end
@@ -261,16 +265,16 @@ function M:receive(line,now)
   local rest=#f==14 and f[13]=="rest" and #f[14]<=10 and f[14]:match("^[HC][1-9]%d*$")
   if (#f~=12 and not rest and not (#f==13 and (f[13]=="hull" or f[13]=="box"))) or f[1]~="f6" or f[2]~=self.epoch or #f[3]>10 or not f[3]:match("^%d+$")
       or not validKey(f[4]) or not self.core.spawned[f[4]] or #f[5]>20 or not f[5]:match("^%-?%d+$")
-      or #f[6]>120 or not f[6]:match("^DA_[%w_]+$") then return false end
+      or #f[6]>120 or not f[6]:match("^DA_[%w_]+$") then D.add("build","print_invalid");return false end
   local seq=tonumber(f[3])
-  if seq<=self.last or seq>2147483647 then return false end
+  if seq<=self.last or seq>2147483647 then D.add("build","print_stale");return false end
   local v={}
   for i,k in ipairs({"x","y","z","p","w","r"})do
     local n=f[6+i]
-    if #n>7 or not n:match("^%-?%d+$") then return false end
+    if #n>7 or not n:match("^%-?%d+$") then D.add("build","print_invalid");return false end
     v[k]=tonumber(n)*.01
   end
-  if not allowed(v) or f[13] and not beside(v) then return false end
+  if not allowed(v) or f[13] and not beside(v) then D.add("build","print_invalid");return false end
   self.last=seq
   local c,net=self.core,f[4]
   local pid=c.spawned[net]
@@ -279,14 +283,18 @@ function M:receive(line,now)
   if idle(c,net,pid,now) and mark==f[14] then
     self.pending[net]={at=now,pid=pid,remote=c.remoteT and c.remoteT[pid],a=c.items[pid],
       owner=f[5],k=f[6],v=v,via=not rest and f[13] or nil,mark=mark}
-  end
+    D.add("build","print_pending")
+  else D.add("build","print_busy") end
   return true
 end
 local function host(self,now,net)
   local s=self.sent[net]
   if s and now<s.at then return end
   local v,t=observed(self,net,now)
-  if not v or t.mark and not beside(v) then self.sent[net]={at=now+1.15};return end
+  if not v or t.mark and not beside(v) then
+    if s and s.v then D.event("build","print_lost",D.ref(net),route(s.via,s.mark)) end
+    self.sent[net]={at=now+1.15};return
+  end
   if not s or s.owner~=t.owner or s.k~=t.k or s.via~=t.via or s.mark~=t.mark or not close(s.v,v) then
     self.sent[net]={v=v,at=now+.3,owner=t.owner,k=t.k,via=t.via,mark=t.mark,count=0}
     return
@@ -298,36 +306,46 @@ local function host(self,now,net)
   local fields={"f6",self.epoch,self.sequence,net,t.owner,t.k,n(v.x),n(v.y),n(v.z),n(v.p),n(v.w),n(v.r),t.via}
   if t.mark then fields[13],fields[14]="rest",t.mark end
   self.core:send(table.unpack(fields))
+  D.add("build","print_sent")
+  if s.count==1 then D.event("build","print_tx",D.ref(net),D.item(t.k),D.ref(t.owner),route(t.via,t.mark)) end
 end
 local function guest(self,now,net)
   local s=self.pending[net]
   if not s then return end
   local c=self.core
   if now<s.at or now-s.at>1.25 or c.spawned[net]~=s.pid or c.items[s.pid]~=s.a
-      or (c.remoteT and c.remoteT[s.pid])~=s.remote then self.pending[net]=nil;return end
+      or (c.remoteT and c.remoteT[s.pid])~=s.remote then D.add("build","print_expired");self.pending[net]=nil;return end
   local v,t=observed(self,net,now)
-  if not v then self.pending[net]=nil;return end
+  if not v then D.add("build","print_unseen");self.pending[net]=nil;return end
   -- If proximity deferred a correction, never carry it to a replacement
   -- parent, mesh or child with a recycled persistent ID.
   if s.up and (s.up~=id(t.up) or s.part~=id(t.part) or s.frame~=id(t.frame)
-      or s.root~=id(t.root) or s.actor~=id(t.a)) then self.pending[net]=nil;return end
+      or s.root~=id(t.root) or s.actor~=id(t.a)) then
+    D.event("build","print_changed",D.ref(net))
+    self.pending[net]=nil;return
+  end
   s.up,s.part,s.frame,s.root,s.actor=id(t.up),id(t.part),id(t.frame),id(t.root),id(t.a)
   if s.mark~=t.mark or t.mark and (s.via or t.via or not beside(v) or distance(v,s.v)>70^2)
      or s.owner~=t.owner or s.k~=t.k or distance(v,s.v)>700^2
-      or close(v,s.v) or self.failed[net]==(s.mark or true) then self.pending[net]=nil;return end
+      or close(v,s.v) or self.failed[net]==(s.mark or true) then
+    if s.owner~=t.owner or s.k~=t.k then D.add("build","print_mismatch")
+    else D.add("build","print_skip") end
+    self.pending[net]=nil;return
+  end
   if (t.via or s.via) and (not beside(v) or not beside(s.v) or t.via=="hull" and s.via=="hull") then
+    D.add("build","print_route")
     self.pending[net]=nil;return
   end
   local goal=s.v
   if t.via then goal=convert(t.frame,t.part,s.v) end
-  if not goal or not allowed(goal) then self.pending[net]=nil;return end
+  if not goal or not allowed(goal) then D.add("build","print_goal");self.pending[net]=nil;return end
   -- The same station can block TeleportTo for an adjustment of just a few
   -- centimetres. Allow its checked retry for a small, confirmed direct rest.
   t.mixed=t.via or s.via or (t.mark and distance(v,s.v)>25^2)
   local done=place(self,t,t.before,goal)
-  if done==nil then return end
+  if done==nil then D.add("build","print_deferred");return end
   self.pending[net]=nil
-  if done then self.log("printer6 verified output on matching fabricator")
+  if done then D.event("build","print_verified",D.ref(net));self.log("printer6 verified output on matching fabricator")
   else self.failed[net]=s.mark or true end
 end
 function M:tick(now,epoch,world)
@@ -354,6 +372,7 @@ function M:tick(now,epoch,world)
     local k=keys[self.cursor]
     local ok,err=pcall(isHost and host or guest,self,now,k)
     if not ok then
+      D.add("build","print_error")
       self.pending[k]=nil
       if isHost then self.sent[k]={at=now+1.15} end
       if now>=self.warnAt then

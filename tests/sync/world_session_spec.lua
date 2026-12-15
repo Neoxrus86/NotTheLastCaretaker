@@ -600,4 +600,92 @@ do
   print=output
   assert(not callbackError,callbackError)
 end
+-- The same verified ticket may go temporarily offline. Only an exact,
+-- complete END7 on an offline ticket denotes a permanent stop.
+for _,which in ipairs({"H","C"}) do
+  for _,suffix in ipairs({"", "END7", "END7\nextra\n", "END7\n", "END7\r\n"}) do
+    local h,c,t=pair()
+    local a=which=="H" and h or c
+    local b=a.b
+    local body=b:header(false)
+    if suffix=="END7\r\n" then body=body:gsub("\n","\r\n") end
+    write(b.status,body..suffix)
+    a:step(t+.65)
+    if suffix=="END7\n" or suffix=="END7\r\n" then
+      a:blocked("BLOCKED")
+      b:online(true)
+      a:step(t+1.3)
+      a:blocked("BLOCKED")
+    else
+      assert(not a.n.blocked and not a.n.connected and a.n.state=="PAUSED")
+    end
+  end
+  local b=bridge(which)
+  local a=game(b)
+  write(b.status,b:header(false).."END7\n")
+  assert(not a.n.preflight())
+  a:blocked("BLOCKED")
+  local b2=bridge(which)
+  local a2=game(b2)
+  write(b2.status,b2:header(true).."END7\n")
+  assert(not a2.n.prepare(b2.slot) and not a2.n.worldId)
+end
+do
+  local b=bridge("C")
+  local a=game(b)
+  a:start()
+  write(b.status,b:header(false).."END7\n")
+  a:step(2)
+  a:blocked("BLOCKED")
+end
+do
+  local b=bridge("H")
+  local a=game(b)
+  assert(a.n.prepare(b.slot))
+  write(b.status,b:header(false).."END7\n")
+  assert(not a.n.arm())
+  a:blocked("BLOCKED")
+end
+-- The input reader has flushed X before OFFLINE, but the game did not
+-- get a tick between the final message and the change of bridge status.
+for _,who in ipairs({"H","C"}) do
+  local h,c,t=pair()
+  local a,b=h,c
+  if who=="C" then a,b=c,h end
+  a:send("P\tunused")
+  a.n.leave()
+  a.b:forward(b.b)
+  b.b:online(false)
+  b:step(t+1)
+  b:blocked("PEER_CHANGED")
+  b.b:online(true)
+  b:step(t+2)
+  b:blocked("PEER_CHANGED")
+end
+
+-- No inference from a partial, unrelated or non-final marker. Never run
+-- a stale payload while inspecting a pause.
+for _,line in ipairs({
+  "s7\tX\tH\t"..transfer, "s7\tX\tC\t"..transfer.."\n",
+  "s7\tX\tH\t"..image.."\n", "xxs7\tX\tH\t"..transfer.."\n",
+  "s7\tX\tH\t"..transfer.."\nother\n", "END7\n", ""
+}) do
+  local h,c,t=pair()
+  local n=#c.received
+  h:send("P\tunused")
+  h.b:forward(c.b)
+  c.b:inputBytes("\n"..line)
+  c.b:online(false)
+  for _,dt in ipairs({1,2,20}) do
+    c:step(t+dt)
+    assert(not c.n.blocked and not c.n.connected and c.n.state=="PAUSED")
+    assert(#c.received==n)
+  end
+  h.b:online(false)
+  h.b:online(true)
+  c.b:online(true)
+  linked(h,c,t+21)
+  assert(#c.received==n)
+end
+
 print("PASS ST7 verified load, delayed peer, stream limits, pause, reconnect, stale data and unilateral restarts")

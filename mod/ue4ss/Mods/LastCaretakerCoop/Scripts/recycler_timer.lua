@@ -1,8 +1,13 @@
 -- Own only the named overlap timer of a verified guest machine. The
 -- manager never starts or clears timers, and cannot borrow a paused one.
+local D=require("coop_diag")
 local T={}
 T.__index=T
 local FN="CheckOverlaps"
+local function gate(reg,code,x)
+  D.event("recycle","gate",type(reg)=="table" and D.ref(reg.mover) or 0,code,
+    x.confirmed and 1 or 0,x.attempt and 1 or 0)
+end
 local function same(x)
   local a=x.actor
   return a and a:IsValid() and a:GetAddress()==x.addr and not a:IsActorBeingDestroyed()
@@ -40,10 +45,11 @@ function T:release(reg)
   local ok,done=pcall(resume,x)
   if ok and done then
     self.held[reg]=nil
+    if x.attempt or x.warn then gate(reg,2,x) end
     if x.confirmed then self.log("recycler7 guest intake watch released") end
     return true
   end
-  if not x.warn then x.warn=true;self.log("recycler7 guest intake restore pending") end
+  if not x.warn then x.warn=true;gate(reg,3,x);self.log("recycler7 guest intake restore pending") end
   return false
 end
 function T:reset()
@@ -52,6 +58,7 @@ end
 local function watch(self)
   local now=self.clock()
   for reg,x in pairs(self.held) do
+    if not x.retiring and (now<x.beat or now>x.beat+1) then gate(reg,4,x) end
     if x.retiring or now<x.beat or now>x.beat+1 then self:release(reg) end
   end
   if not next(self.held) then self.running=nil;return true end
@@ -63,7 +70,7 @@ local function launch(self)
   self.running=true
   local success,handle=pcall(self.schedule,250,function()
     local ok,done=pcall(watch,self)
-    if not ok then pcall(self.reset,self);return false end
+    if not ok then D.add("recycle","gate_error");pcall(self.reset,self);return false end
     return done
   end)
   if not success or handle==false then self.running=nil;return false end
@@ -86,6 +93,7 @@ local function pause(self,reg,a,now)
   if type(frozen)~="number" or frozen<0 or frozen>=.25 then return end
   x.frozen=frozen
   x.confirmed=true
+  gate(reg,1,x)
   self.log("recycler7 guest CheckOverlaps paused")
   return true
 end
@@ -99,9 +107,12 @@ function T:keep(reg,a,now)
   if self.held[reg] then
     local ok,ours=pcall(self.owns,self,reg,a)
     if ok and ours then self.held[reg].beat=now;return true end
+    local x=self.held[reg]
+    if x and x.confirmed and not x.retiring then gate(reg,5,x) end
     if not self:release(reg) or not ok then return end
   end
   local good,owned=pcall(pause,self,reg,a,now)
+  if not good then D.add("recycle","gate_error") end
   if not good or not owned then self:release(reg);return end
   return true
 end

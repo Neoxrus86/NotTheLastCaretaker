@@ -12,7 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = "mod/ue4ss/Mods/LastCaretakerCoop/Scripts/"
 BRIDGE = "mod/CoopBridge.ps1"
-BRIDGE_SHA = "b9f005ce8bd95b6a0a2c349eed5ae226983cf3a6b51450ed672da1e0da8d644f"
+BRIDGE_SHA = "7bbe4c82bffed504e9333609007c2be8ea1423a24dc9ccf06de4b8d806aa7297"
 DOCS = ("docs/sync/INSTALL-RU.txt", "docs/sync/CODEX-RU.txt")
 CHECK = "tools/Check-Coop.ps1"
 CHECK_SHA = "bc1d250dc2b6f0914480a3c2a4f836bc63bd4ceb3bc9684611d842b9c7718cf6"
@@ -21,7 +21,8 @@ REQUIRED = {"main.lua", "world_sync.lua", "guest_profile.lua", "network.lua",
             "save_import.lua", "autoload.lua", "cargo_deck.lua", "experience.lua",
             "night_claim.lua", "night_light.lua", "phone_sync.lua", "phone_journal.lua", "recycler.lua",
             "recycler_timer.lua", "recycler_output.lua", "recycler_intake.lua", "ship_readback.lua",
-            "wave_clock.lua", "water_debt.lua", "weather_field.lua"}
+            "wave_clock.lua", "water_debt.lua", "weather_field.lua",
+            "coop_diag.lua", "night_diag.lua", "water_diag.lua", "power_meter.lua"}
 REQUIRE = re.compile(rb"""\brequire\s*\(?\s*['"]([a-z0-9_]+)['"]""")
 PRIVATE = re.compile(
     r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)|(?<!\d)\d{17,}(?!\d)"

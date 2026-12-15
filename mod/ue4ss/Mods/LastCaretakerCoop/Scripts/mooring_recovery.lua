@@ -3,6 +3,15 @@
 -- L/A bind a host revision and a guest revision to one live, reciprocal pair.
 -- D/V/F ask, challenge, then reconfirm a completed local action on that pair.
 -- The two Q tokens fence each exchange even across reconnects to the same save.
+local D = require("coop_diag")
+local function whole(n)
+  return type(n) == "number" and n >= 0 and n <= 2147483647 and math.tointeger(n) or 0
+end
+local function pair(stage, r, value)
+  local p = r.proof
+  D.event("cable", "pair", stage, D.ref(r.m), whole(r.own), whole(r.peer), whole(p and p.n),
+    whole(p and p.size), r.shape and 1 or 0, whole(value))
+end
 local R = {}
 R.__index = R
 
@@ -126,6 +135,7 @@ function R:lost(c, key, other, now)
   if kept and kept.confirmed and kept.peer and kept.proof.n and not (kept.seen or kept.retired or kept.pending) then
     kept.lostOther = true
     kept.watch = {start = now, due = now + 0.6}
+    pair(3, kept)
   end
 end
 
@@ -149,6 +159,7 @@ function R:changed(c, key, s, p, has, now)
     r.gone, r.due, r.tries = now, now + 2.5, 0
     if r.confirmed then
       self:lost(c, r.m, r.f, now)
+      pair(9, r)
       c.api.log("cable7 recovery both local ends removed")
     end
   end
@@ -189,6 +200,7 @@ function R:rebind(c, r, now)
   if p.avatar and old.avatar ~= p.avatar and p.n == old.n and p.size == old.size and p.body == old.body
       and r == self.byKey[r.m] then
     old.avatar = p.avatar
+    pair(4, r)
     c.api.log("cable7 recovery pair rebound after reconnect")
   end
 end
@@ -202,7 +214,8 @@ function R:resized(c, r, restored)
   local old = r.proof
   if p and p.sockets == old.sockets and p.avatar == old.avatar and p.id == old.id and p.body and p.body == old.body then
     r.proof = p
-  else self:forget(r.m) end
+    pair(10, r, old.n)
+  else pair(11, r); self:forget(r.m) end
 end
 
 local function signature(role, r, n, size)
@@ -224,10 +237,10 @@ function R:refresh(c, r, now)
   -- A resumed exchange has a single 18 s window. A normal watch has
   -- a deadline for each read, including a check brought forward by L.
   w.expires = w.start and w.due + 2 or w.expires or now + 18
-  if now > w.expires or r.retired or r.seen or r.pending or not idle(c) then r.watch = nil; return end
+  if now > w.expires or r.retired or r.seen or r.pending or not idle(c) then pair(8, r, 1); r.watch = nil; return end
   if now < w.due then return end
   -- The removed line can be installed again before a later reading.
-  if soleLine(self, c) ~= r then r.watch = nil; return end
+  if soleLine(self, c) ~= r then pair(8, r, 2); r.watch = nil; return end
   w.due = now + 0.6
   local p = proof(c, r.m, r.f, false)
   -- Reconnection recreates the avatar. Pin it on the first valid read
@@ -238,6 +251,7 @@ function R:refresh(c, r, now)
   end
   if not p or not p.n or p.size ~= old.size or p.id ~= old.id or p.body ~= old.body
       or p.sockets ~= old.sockets or p.avatar ~= (w.avatar or old.avatar) or r ~= self.byKey[r.m] then
+    pair(8, r, p and 4 or 3)
     r.watch = nil
     return
   end
@@ -249,16 +263,18 @@ function R:refresh(c, r, now)
           return
         end
       end
+      pair(8, r, 5)
       r.watch = nil
     end
     return
   end
-  if old.n ~= p.n + 1 or w.short and p.parts ~= w.short then r.watch = nil; return end
-  if not w.short then w.short = p.parts; return end
+  if old.n ~= p.n + 1 or w.short and p.parts ~= w.short then pair(8, r, 6); r.watch = nil; return end
+  if not w.short then w.short = p.parts; pair(5, r, p.n); return end
   self.serial = self.serial + 1
   local replace = {m = r.m, f = r.f, own = self.serial, proof = p, due = 0, floor = r.peer,
     shape = signature(self.role, r, p.n, p.size), expected = r.waiting}
   self.byKey[r.m], self.byKey[r.f] = replace, replace
+  pair(6, replace, old.n)
   c.api.log("cable7 recovery remaining line shortened, checking both peers")
   return replace
 end
@@ -281,14 +297,18 @@ end
 
 function R:acceptRemoval(c, f)
   local r, m = self.byKey[f[2]], c.moor
-  if #f == 2 then return not (r and (r.confirmed or r.floor)) end
+  if #f == 2 then
+    if r and (r.confirmed or r.floor) then D.add("cable", "plain_reject") end
+    return not (r and (r.confirmed or r.floor))
+  end
   if #f ~= 8 or f[3] ~= "y7" or not r or r.seen or r.retired
       or r.floor and not r.confirmed
       or not m or m.key ~= f[2] and m.prior ~= f[2] or not self:ready(c)
       or f[4] ~= (c.tag == "H" and "C" or "H") or f[5] ~= self.peerToken or f[6] ~= self.token
       or not number(f[7]) or r.peer and f[7] ~= tostring(r.peer) or f[8] ~= tostring(r.own)
-      or m.receipt and (m.receipt ~= r or m.revision ~= tonumber(f[7])) then return end
+      or m.receipt and (m.receipt ~= r or m.revision ~= tonumber(f[7])) then D.add("cable", "receipt_reject"); return end
   m.receipt, m.revision = r, tonumber(f[7])
+  D.add("cable", "receipt_match")
   return true
 end
 
@@ -300,6 +320,10 @@ function R:authorise(c, m)
 end
 
 function R:send(c, r, kind, challenge)
+  if kind == "L" then D.add("cable", "offer")
+  elseif kind == "D" then pair(12, r, r.tries)
+  elseif kind == "V" then pair(13, r)
+  elseif kind == "F" then pair(14, r) end
   local shape = (kind == "L" or kind == "A") and r.shape
   c:send("y7", kind, self.world, self.role, self.token, self.peerToken,
     r.own, kind == "L" and 0 or r.peer, challenge or shape or 0, r.m, r.f)
@@ -307,16 +331,16 @@ end
 
 function R:receive(c, f)
   if #f ~= 11 or not self:ready(c) or f[3] ~= self.world or f[4] ~= (c.tag == "H" and "C" or "H")
-      or f[5] ~= self.peerToken or f[6] ~= self.token then return end
+      or f[5] ~= self.peerToken or f[6] ~= self.token then D.add("cable", "pair_gate"); return end
   local kind, peer, r = f[2], number(f[7]), self.byKey[f[10]]
   if not peer or not r or r.m ~= f[10] or r.f ~= f[11] or peer < (r.peer or 0)
-      or f[8] ~= (kind == "L" and "0" or tostring(r.own)) then return end
+      or f[8] ~= (kind == "L" and "0" or tostring(r.own)) then D.add("cable", "revision_gate"); return end
   local now = c.api.now()
   -- The other boat may take up slack first. A valid new proposal for
   -- precisely this pair cancels the old authority, including a pending
   -- D/V/F or a direct C/R awaiting its final check. It cannot authorise
   -- a new one without our own two readings and the matching new L/A.
-  if r.waiting or r.expected and peer ~= r.expected then return end
+  if r.waiting or r.expected and peer ~= r.expected then D.add("cable", "revision_gate"); return end
   if kind == "L" and r.lostOther and r.confirmed and not r.seen and not r.retired and r.proof.n and r.proof.n > 1
       and r.peer and peer > r.peer and f[9] == signature(self.role, r, r.proof.n - 1, r.proof.size) then
     r.waiting, r.floor, r.confirmed, r.pending, r.sent = peer, r.peer, false, nil, nil
@@ -324,6 +348,7 @@ function R:receive(c, f)
     -- local readings and a fresh reciprocal acknowledgement are required.
     if r.watch and r.watch.start and not r.watch.short then r.watch.due = math.min(r.watch.due, now + 0.6) end
     if r.interrupted and not r.watch then r.watch = {due = 0, resume = true} end
+    pair(7, r, peer)
     c.api.log("cable7 recovery remaining pair awaiting local match")
     return
   end
@@ -335,9 +360,9 @@ function R:receive(c, f)
     local fresh = kind == "L" and f[9] == "0" and r.shape and r.confirmed and not r.pending and r.peer and peer > r.peer
     if (not fresh and f[9] ~= (r.shape or "0")) or r.floor and peer <= r.floor
         or r.seen or kind == "A" and r.confirmed and peer == r.peer
-        or kind == "L" and r.reply and now - r.reply < 0.5 then return end
+        or kind == "L" and r.reply and now - r.reply < 0.5 then D.add("cable", "offer_guard"); return end
     local p = matches(c, r)
-    if not p or r ~= self.byKey[r.m] or r.shape and (p.n ~= r.proof.n or p.size ~= r.proof.size) then return end
+    if not p or r ~= self.byKey[r.m] or r.shape and (p.n ~= r.proof.n or p.size ~= r.proof.size) then D.add("cable", "proof_reject"); return end
     if fresh then
       self.serial = self.serial + 1
       r = {m = r.m, f = r.f, own = self.serial, proof = p, floor = r.peer}
@@ -348,6 +373,7 @@ function R:receive(c, f)
     end
     if kind == "A" then
       r.confirmed, r.expected = true, nil
+      pair(2, r)
       c.api.log(r.shape and "cable7 recovery remaining pair confirmed" or "cable7 recovery pair confirmed")
     end
     r.reply = now
@@ -368,6 +394,7 @@ function R:receive(c, f)
   elseif kind == "F" and r.pending and not r.pending.apply and now <= r.pending.expires
       and f[9] == tostring(r.pending.challenge) then
     r.pending.apply = now + 0.25
+    pair(15, r)
   end
 end
 
@@ -384,6 +411,7 @@ function R:tick(c, now)
           self.serial = self.serial + 1
           r = { m = k, f = other, proof = p, own = self.serial, due = 0 }
           self.byKey[k], self.byKey[other] = r, r
+          pair(1, r)
         else self.male[k] = now + 2 end
       end
     end
@@ -406,15 +434,16 @@ function R:tick(c, now)
         elseif held(c, r) then r.when = now end
       elseif r.pending then
         local request = r.pending
-        if now > request.expires then r.pending = nil
+        if now > request.expires then pair(16, r); r.pending = nil
         elseif request.apply and now >= request.apply then
           self:forget(k)
           local p = matches(c, r, false, request.avatar)
           if p then
+            pair(17, r)
             c.api.log("cable7 recovery confirmed final removal")
             c.moor = { key = r.f, prior = r.m, id = p.id, recovery = p }
             c:finishMooring()
-          end
+          else pair(18, r) end
         end
       elseif not r.confirmed and not r.waiting and now >= r.due and (not r.shape or (r.requests or 0) < 6) then
         r.due = now + 3

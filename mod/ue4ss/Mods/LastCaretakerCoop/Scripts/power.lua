@@ -3,6 +3,7 @@
 -- Message: r key type amount type amount ...
 -- Fixed barge battery: r key 0 amount @battery7 seq capacity rawDeltaPerSecond|-
 -- Both PCs simulate the flow; the host's amounts are the reference, so small differences never add up.
+local D=require("coop_diag")
 local P = {}
 P.__index = P
 local TYPES = { [0] = true, [1] = true, [2] = true, [3] = true, [4] = true, [10] = true, [11] = true, [12] = true, [16] = true, [17] = true }
@@ -25,6 +26,19 @@ end
 local function finite(v)
   return type(v)=="number" and math.abs(v)<=1e8
 end
+-- Fixed point x10^4 of a previously obtained game value, never watts.
+-- Missing and out-of-range returns are separate from measured zero.
+local missing=-2147483647
+local function quant(v)
+  if not finite(v) or math.abs(v)>214748.3646 then return missing end
+  return v<0 and math.ceil(v*10000-.5) or math.floor(v*10000+.5)
+end
+local function seq(n)return n<=2147483647 and n or 0 end
+local function sample(metric,v)
+  local n=quant(v)
+  if n~=missing then D.sample("build",metric,n) else D.add("build","power_unknown") end
+end
+local first=setmetatable({},{__mode="k"})
 local function amount(v)
   return v and finite(v.n) and finite(v.max) and v.max>0 and v.n>=0 and v.n<=v.max
 end
@@ -46,32 +60,43 @@ end
 -- A stable host battery still needs to correct an independently draining guest.
 local function publish(self,now,key,m)
   local e=self.api.battery(m.h,key)
-  if not amount(e) then return end
+  if not amount(e) then D.add("build","bat_host_missing");return end
   local last=m.energy
   if last and now-last.at<4 and last.max==e.max and (last.n==0)==(e.n==0)
       and full(last)==full(e) and math.abs(last.n-e.n)<math.max(.01,e.max*.0005) then return end
   self.serial=self.serial+1
   self.api.send("r",key,"0",fmt(e.n),"@battery7",tostring(self.serial),fmt(e.max),fmt(e.rate))
   m.energy={n=e.n,max=e.max,at=now}
+  sample("bat_host",e.n)
+  sample("bat_host_rate",e.rate)
+  if now>=(m.status or 0) then
+    D.event("build","bat_tx",seq(self.serial),quant(e.n),quant(e.max),quant(e.rate))
+  end
   report(self,now,m,"status",("host seq=%d amount=%s capacity=%s rawDeltaPerSec=%s"):format(
     self.serial,fmt(e.n),fmt(e.max),fmt(e.rate)))
 end
 local function receiveBattery(self,key,f)
   local m=self.mods[key]
   if #f~=8 or not m or not m.battery or f[3]~="0"
-      or type(f[6])~="string" or #f[6]>10 or not f[6]:match("^[1-9]%d*$") then return end
+      or type(f[6])~="string" or #f[6]>10 or not f[6]:match("^[1-9]%d*$") then D.add("build","bat_invalid");return end
   local seq=tonumber(f[6])
   local e={n=decimal(f[4]),max=decimal(f[7]),rate=decimal(f[8])}
-  if seq<=(self.seen[key] or 0) or not amount(e) or (not e.rate and f[8]~="-") then return end
+  if seq<=(self.seen[key] or 0) or not amount(e) or (not e.rate and f[8]~="-") then
+    if seq<=(self.seen[key] or 0) then D.add("build","bat_stale") else D.add("build","bat_invalid") end
+    return
+  end
   e.seq,e.at,e.mod=seq,self.api.now(),m
+  if self.pending[key] then D.add("build","bat_superseded") end
   self.seen[key],self.pending[key]=seq,e
 end
 local function alignBattery(self,now,key,e)
   local m=self.mods[key]
-  if m~=e.mod or now<e.at or now-e.at>.65 or now<(m.wait or 0) then return end
+  if m~=e.mod or now<e.at or now-e.at>.65 or now<(m.wait or 0) then D.add("build","bat_deferred");return end
   local cur=self.api.battery(m.h,key)
-  if not amount(cur) then return end
+  if not amount(cur) then D.add("build","bat_guest_missing");return end
   if math.abs(e.max-cur.max)>.001 then
+    D.add("build","bat_mismatch")
+    if now>=(m.warning or 0) then D.event("build","bat_capacity",seq(e.seq),quant(e.max),quant(cur.max)) end
     report(self,now,m,"warning",("guest capacity mismatch host=%s local=%s"):format(fmt(e.max),fmt(cur.max)))
     return
   end
@@ -92,6 +117,16 @@ local function alignBattery(self,now,key,e)
       m.failures=(m.failures or 0)+1
     end
   end
+  sample("bat_guest",cur.n)
+  sample("bat_guest_rate",cur.rate)
+  sample("bat_difference",goal-cur.n)
+  if result=="verified" then D.add("build","bat_verified")
+  elseif result=="unverified" then D.add("build","bat_unverified")
+  else D.add("build","bat_matched") end
+  if now>=(m[result] or 0) then
+    D.event("build","bat_compare",seq(e.seq),result=="verified" and 2 or result=="unverified" and 3 or 1,
+      quant(e.n),quant(cur.n),quant(after and after.n),quant(cur.max),quant(e.rate),quant(cur.rate))
+  end
   -- Rate-limit each outcome independently, so a preceding match cannot hide
   -- the first correction. Counters belong to this registered module only.
   report(self,now,m,result,
@@ -108,9 +143,13 @@ function P:add(key, h, ownerClass)
   self.pending[key]=nil
   self.mods[key] = { h = h, sent = {}, at = 0, battery=self.api.battery and onboard(key),
     localOutput=LOCAL_OUTPUT[ownerClass] }
+  if self.mods[key].localOutput then D.event("build","gen_register",D.ref(key),D.item(ownerClass)) end
   if self.shared[key] then self:apply(key) end
 end
-function P:remove(key) self.mods[key],self.pending[key]=nil,nil end
+function P:remove(key)
+  if self.mods[key] and self.mods[key].localOutput then D.event("build","gen_remove",D.ref(key)) end
+  self.mods[key],self.pending[key]=nil,nil
+end
 function P:resend()
   -- syncLine invokes the snapshot callback for a NEW peer request only.
   -- A host may have reloaded the map on the same bridge and restarted its
@@ -140,6 +179,14 @@ function P:tick(now)
       if m.battery then publish(self,now,key,m) end
       local out, send = { "r", key }, false
       for t, e in pairs(self.api.amounts(m.h) or {}) do
+        if m.localOutput and t==0 then
+          sample("gen_amount",e.n)
+          sample("gen_cached_max",e.max)
+          if not first[m] then
+            first[m]=true
+            D.event("build","gen_first",D.ref(key),quant(e.n),quant(e.max))
+          end
+        end
         if TYPES[t] and e.max > 0 and not ((m.battery or m.localOutput) and t==0) then
           out[#out + 1] = string.format("%d", t)
           out[#out + 1] = string.format("%.2f", e.n)
@@ -160,6 +207,7 @@ function P:apply(key)
   -- A generic resource packet can predate registration or come from a
   -- peer still using the previous build. Never replay its output buffer.
   if m.localOutput and want[0]~=nil then
+    D.add("build","gen_ignored")
     want[0]=nil
     if not next(want) then self.shared[key]=nil;return end
   end

@@ -1,5 +1,13 @@
 # Changelog
 
+## Sync Test 7 · 3CE42813
+
+- Capture bounded local diagnostics for both players. Inspect actions by local time or record number, including incomplete and mismatched sessions. The launcher retains up to three recent diagnostic files per role. Keep full logs private.
+- Relate pickup attempts, machine intake, observed material output and receipts. Keep unproven links separate. Report ambiguous experience awards without changing balances.
+- Track load and save verification, chest contents, visible construction, power demand, device readings, weather, waves, enemy identity, movement, light, quests and calls. Report unsupported display formats separately.
+- Apply the first replicated lamp direction before lighting. Process a queued session end during disconnect and show a confirmed end in the launcher.
+- [Read the measurements and limitations](docs/sync/test-7.md). The game tests used isolated processes on one Windows PC. Internet play on separate PCs is still pending.
+
 ## Sync Test 7 · C523951E (15 December 2026)
 
 Windows test build for one host and one guest. Use matching Lua and the updated bridge on both PCs. The new launcher is recommended. Start with copies of the world and both local profiles.

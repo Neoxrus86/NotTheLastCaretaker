@@ -207,24 +207,30 @@ local function id(a)if valid(a)then return a:GetAddress()end end
 local function clearNative(self)
  self.stats,self.game,self.save,self.modeId,self.saveId,self.ctl=nil,nil,nil,nil,nil,nil
 end
+local function refused(self,code) self.diagWhy=code end
 local function status(self,w,p,net,role,offline)
+ self.diagWhy=nil
  if not net or net.blocked or net.loading or not net.worldId or net.role~=role
     or not (offline and net.state=="PAUSED" and net.connected==false
-        or not offline and net.state=="READY" and net.connected==true) then return end
+        or not offline and net.state=="READY" and net.connected==true) then return refused(self,1) end
  local wid,pid=id(w),id(p)
  if not wid or wid==0 or not pid or pid==0 or id(p:GetWorld())~=wid then return end
  if not valid(self.stats) then self.stats=StaticFindObject("/Script/Engine.Default__GameplayStatics") end
  local st=self.stats
- if not valid(st) or st:IsGamePaused(w)~=false then return end
+ if not valid(st) then return end
+ local paused=st:IsGamePaused(w)
+ if paused~=false then return refused(self,paused==true and 3 or 2) end
  local d=st:GetGlobalTimeDilation(w)
- if not number(d) or math.abs(d-1)>.001 then return end
+ if not number(d) or math.abs(d-1)>.001 then return refused(self,4) end
  if not valid(self.game) then self.game=FindFirstOf("VoyageGameInstance") end
  if not valid(self.save) then self.save=FindFirstOf("VoyageGameStateSubsystem") end
  local mode,save=self.game,self.save
- if not valid(mode) or mode:GetCurrentState():ToString()~="Playing" or not valid(save)
-    or save:HasPendingSaveGame()~=false then return end
+ if not valid(mode) or mode:GetCurrentState():ToString()~="Playing" or not valid(save) then return refused(self,4) end
+ local pending=save:HasPendingSaveGame()
+ if pending~=false then return refused(self,pending==true and 5 or 2) end
  local age=save:GetTimeSinceLastSave()
- if not number(age) or age<10 or p:IsActorBeingDestroyed()~=false or p:IsAlive()~=true then return end
+ if not number(age) or age<10 then return refused(self,number(age) and 6 or 2) end
+ if p:IsActorBeingDestroyed()~=false or p:IsAlive()~=true then return refused(self,7) end
  local c=p:GetController()
  if not valid(c) or c:IsLocalController()~=true or id(c.Pawn)~=pid then return end
  local m,z,ctl=id(mode),id(save),id(c)
@@ -299,7 +305,8 @@ function G:host(now,w,p,net,lib,water,q)
  if self.key and (self.key~=net.worldId or wid~=self.w or pid~=self.p) then self.hostWindow={};return false end
  self.key,self.w,self.p=net.worldId,wid,pid
  local t=lib:GetWorldTimeSeconds(w)
- if not number(t) or math.abs(t-water)>.060 then return false end
+ if not number(t) or math.abs(t-water)>.060 then self.diagWhy=8;return false end
+ self.diagLevel=t
  q.approved=true
  return q.check and #a==5 and now-a[1].t>=1.1 and math.abs(now-a[1].t-(water-a[1].v))<=.090
 end

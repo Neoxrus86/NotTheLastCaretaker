@@ -1,5 +1,6 @@
 -- Equal per-event XP for two loaded worlds. A save or a level difference
 -- is never a source of XP. Only new, confirmed native rewards can be shared.
+local D=require("coop_diag")
 local X={}
 X.__index=X
 local function recent(now,at,ttl)
@@ -31,6 +32,36 @@ local VERSION="b3"
 local UNKNOWN="u" -- verified history delta, no reliable event boundaries
 local function keyed(e) return e.key~="-" and e.key~=UNKNOWN end
 local types={[0]="Kill","Loot","Exploration","Destroy","Quest",[6]="Recycle",[7]="Scan",[8]="Committee"}
+-- Only validated counters and protocol ordinals. Never export a key,
+-- a world token, a native pointer or the value thrown by a native call.
+local function points(n)
+  return n<=INT and math.floor(n) or -2
+end
+local function evidence(e)
+  if e.hand then return 3 end
+  if e.key==UNKNOWN then return 0 end
+  return keyed(e) and 2 or 1
+end
+local function level(a,b,stage,id,verified)
+  if a and b and a.level~=b.level then
+    D.event("xp","level",stage,id,math.floor(a.level),math.floor(b.level),
+      math.floor(a.xp),math.floor(b.xp),math.floor(b.bank-a.bank),verified and 1 or 0)
+  end
+end
+local function localDelta(a,b,i,n,count,parent)
+  local cap=(b.extra[i] or 0)-(a.extra[i] or 0)
+  if cap>0 or count>1 or n>MAX_GAIN then
+    D.event("xp","delta",i,math.floor(n-cap),math.floor(cap),count,parent)
+  end
+  if n>cap then D.add("xp","local_regular",math.floor(n-cap)) end
+  if cap>0 then D.add("xp","local_cap",math.floor(cap)) end
+end
+local stops={
+  ["unsupported game API"]=1,["player changed"]=2,["history unavailable"]=3,
+  ["lost progress baseline"]=4,["inconsistent local progress"]=5,
+  ["inconsistent reconnect progress"]=6,["too many peers"]=7,
+  ["too many offline changes"]=8,["unverified native gain"]=9,["award interrupted"]=10
+}
 local function eligible(e)
   return types[e.source] and whole(e.amount,1,MAX_GAIN) and type(e.key)=="string"
     and (not keyed(e) or #e.key==17 and e.key:match("^[oal][a-f0-9]+$"))
@@ -74,6 +105,7 @@ local function contract()
   if whole(cap,1,1000) then return {state=state,api=api,cap=cap,cost={}} end
 end
 local function stop(self,why)
+  if not self.stopped then D.event("xp","halt",stops[why] or 0) end
   if not self.stopped then self.log("xp7 suspended "..why) end
   self.ready,self.stopped=nil,true
 end
@@ -108,13 +140,16 @@ end
 -- the actual thresholds, not a guessed level curve. Spending banked XP is
 -- local, never a negative award. A reset, mismatch or overflow cannot pay.
 local function changes(self,a,b)
-  if not a or not b or b.level<a.level or b.level-a.level>8 then return end
+  if not a or not b or b.level<a.level or b.level-a.level>8 then
+    if not a or not b then D.add("xp","no_snapshot") else D.add("xp","bad_level") end
+    return
+  end
   local gained=b.xp-a.xp
   for i=a.level,b.level-1 do
     local cost=self.game.cost[i]
     if not cost then
       cost=self.game.api:GetMaxLevelExp(i)
-      if not whole(cost,1,INT) then return end
+      if not whole(cost,1,INT) then D.add("xp","bad_threshold");return end
       self.game.cost[i]=cost
     end
     gained=gained+cost
@@ -123,11 +158,12 @@ local function changes(self,a,b)
   for i=0,9 do
     local d=(b.regular[i] or 0)-(a.regular[i] or 0)
     local c=(b.extra[i] or 0)-(a.extra[i] or 0)
-    if d<0 or c<0 then return end
+    if d<0 or c<0 then D.add("xp","history_reset");return end
     if d+c>0 then delta[i]=d+c end
     sum,cap=sum+d,cap+c
   end
-  if sum~=gained or cap~=math.max(0,b.bank-a.bank) then return end
+  if sum~=gained or cap~=math.max(0,b.bank-a.bank) then D.add("xp","history_mismatch");return end
+  if delta[5] or delta[9] then D.add("xp","excluded_source") end
   return delta
 end
 
@@ -421,6 +457,7 @@ local function verification(self,p,op,id,f,now)
   -- appeared in the very frame in which the peer sent its answer.
   if f[9]=="allow" and (e.askedSeen~=mask(p.seen,e.source,false,p.floor)
       or not included(p,e.source,e.askedOpen)) then
+    D.add("xp","stale_allow")
     e.question,e.approval,e.nextCheck=nil,nil,nil
     return false
   end
@@ -454,6 +491,7 @@ local function checked(self,p,e,now,queue,snapshots)
   end
   local open,seen=snap.open,snap.seen
   if not open then
+    if not e.span then D.add("xp","mask_span") end
     if not e.span then self.log("xp7 bilateral span "..e.id);e.span=true end
     return false
   end
@@ -493,6 +531,7 @@ function X:receive(line,now)
   if op=="Q" then
     if (#f==6 or #f==7 and f[7]~=VERSION) and to=="-" and not self.incompatible then
       self.incompatible=true
+      D.add("xp","incompatible")
       self.log("xp7 bilateral unsupported peer")
     end
     if #f~=7 or f[7]~=VERSION or to~="-" then return false end
@@ -524,7 +563,7 @@ function X:receive(line,now)
   local p=self.pair
   if op=="V" or op=="W" or op=="Y" then return verification(self,p,op,id,f,now) end
   local e={id=id,source=uint(f[7],255),amount=uint(f[8],MAX_GAIN),key=f[9]}
-  if not eligible(e) then return false end
+  if not eligible(e) then D.add("xp","invalid_reward");return false end
   if op=="A" then
     if #f~=10 or f[10]~="ok" and f[10]~="native" and f[10]~="skip" then return false end
     for i,out in ipairs(p.out) do
@@ -532,6 +571,7 @@ function X:receive(line,now)
         out.paid=f[10]=="ok"
         out.closed,out.ended=f[10]~="skip",true
         table.remove(p.out,i)
+        D.event("xp","receipt",id,e.source,e.amount,out.paid and 1 or out.closed and 2 or 3)
         self.log("xp7 receipt "..id.." "..f[10])
         return true
       end
@@ -547,20 +587,30 @@ function X:receive(line,now)
   e.ref,e.bound,e.home=uint(f[11],INT),uint(dst,INT),uint(src,INT)
   if op~="E" or not age or not e.ref or not e.bound or e.bound==0 or e.bound>linkId(self.me)
     or not e.home or e.home==0 or e.home>linkId(self.peer)
-    or id<=p.floor or id<=p.high-128 or id>p.high+64 then return false end
+    or id<=p.floor or id<=p.high-128 or id>p.high+64 then D.add("xp","bad_offer");return false end
   local old=p.seen[id%128]
   if old and old.id==id then
-    if not same(old,e) or old.ref~=e.ref or old.bound~=e.bound or old.home~=e.home then return false end
+    if not same(old,e) or old.ref~=e.ref or old.bound~=e.bound or old.home~=e.home then
+      D.add("xp","conflict")
+      return false
+    end
+    D.add("xp","repeat_offer")
     ack(self,old,now)
     return true
   end
-  if old and not old.result or #p.inbox>=64 or not claim(p,e) then return false end
+  if old and not old.result or #p.inbox>=64 or not claim(p,e) then
+    if old and not old.result or #p.inbox>=64 then D.add("xp","inbox_full")
+    else D.add("xp","unmatched_ref") end
+    return false
+  end
   p.high=math.max(p.high,id)
   p.seen[id%128]=e
   e.epoch=self.epoch
   e.at,e.origin=now,now-age/1000
   if e.hand then for _,a in ipairs(p.native) do handPair(a,e) end end
   p.inbox[#p.inbox+1]=e
+  D.event("xp","incoming",id,e.source,e.amount,evidence(e),e.ref,e.home,e.bound)
+  D.sample("xp","offer_age_ms",age)
   return true
 end
 
@@ -570,6 +620,7 @@ local function transmit(self,p,now)
     if not recent(now,e.at,40) then
       e.ended=true
       table.remove(p.out,i)
+      D.event("xp","no_receipt",e.id,math.floor(e.source),math.floor(e.amount),e.sent and 1 or 0)
       self.log("xp7 no receipt "..e.id)
     end
   end
@@ -582,6 +633,7 @@ local function transmit(self,p,now)
       if now>=e.next and (not due or e.next<due.next) then due=e end
     end
     if not due then break end
+    if due.sent then D.add("xp","retry") end
     due.next,due.sent=now+1.5,true
     send(self,"E",self.peer,due.id,due,math.floor((now-due.at)*1000))
   end
@@ -597,7 +649,7 @@ function X.hook(current)
       or self.id~=address(state:get()) or self.pc~=address(pc) then return end
     local arg=param:get()
     local e={source=arg.Source,amount=arg.Amount,at=now,key=safe(identify,arg,registry,core,self,pc,now) or "-"}
-    if eligible(e) then self.marks[#self.marks+1]=e end
+    if eligible(e) then self.marks[#self.marks+1]=e;D.add("xp","hint") end
   end
   local function hook(n)
     local ok,a,b=pcall(RegisterHook,"/Script/Voyage.VoyageExpEventWidget:"..n,function(...)
@@ -608,8 +660,10 @@ function X.hook(current)
   local normal=hook("OnPlayerExpChanged")
   return normal,hook("OnPlayerLevelCapExpChanged")
 end
-local function publish(self,p,e,now)
+local function publish(self,p,e,now,parent)
   if not eligible(e) or #p.out>=64 or p.serial>=INT then
+    D.event("xp","not_offered",math.floor(e.source),points(e.amount),
+      e.amount>MAX_GAIN and 1 or #p.out>=64 and 2 or p.serial>=INT and 3 or 4,parent or 0)
     self.log("xp7 skipped out-of-range or busy reward")
     return
   end
@@ -628,6 +682,7 @@ local function publish(self,p,e,now)
   p.out[#p.out+1]=e
   p.native[#p.native+1]=e
   while #p.native>256 or not recent(now,p.native[1].at,45) do table.remove(p.native,1) end
+  D.event("xp","offer",e.id,math.floor(e.source),math.floor(e.amount),evidence(e),e.ref or 0,e.home,e.bound,parent or 0)
   self.log(("xp7 local %d source=%d delta=%d keyed=%s"):format(e.id,e.source,e.amount,tostring(keyed(e))))
 end
 
@@ -655,7 +710,7 @@ local function notifications(marks,source,n,now)
     if twin then paired[twin]=true
     else clean[#clean+1],sum=m,sum+m.amount end
   end
-  if sum==n then return clean end
+  if sum==n then D.add("xp","duplicate_hints",#rows-#clean);return clean end
 end
 -- During a partial handshake the other peer may already be publishing.
 -- Keep evidence only after a new baseline and a valid incoming Q, never
@@ -666,6 +721,7 @@ local function boundary(self,p,marks,old,state,now)
   local prior=p and p.lastBound
   if not old or not (previous or prior) then return true end
   local delta=safe(changes,self,old,state)
+  level(old,state,2,0,delta)
   if not delta then
     if prior then return stop(self,"inconsistent reconnect progress") end
     return true
@@ -673,6 +729,7 @@ local function boundary(self,p,marks,old,state,now)
   local gap=prior and (not peer or owner(peer)==p.owner) and p.gap or self.waiting
   for i,n in pairs(delta) do
     if types[i] then
+      D.event("xp","boundary",i,points(n),peer and 1 or prior and 2 or 3)
       self.log(("xp7 boundary local source=%d delta=%d unshared"):format(i,n))
     end
     if types[i] and (peer or prior) then
@@ -718,17 +775,20 @@ local function observe(self,now,ps)
     self.primed=nil
     self.epoch={}
     self.active,p.lastBound,p.lastPeer=true,linkId(self.me),linkId(self.peer)
+    D.event("xp","paired",self.role=="H" and 1 or 2,p.lastBound,p.lastPeer,fresh and 1 or 0)
     self.log("xp7 paired")
     if not fresh then return true end
   end
   self.observed=now
   if not old then return stop(self,"lost progress baseline") end
   local delta=safe(changes,self,old,state)
+  level(old,state,1,0,delta)
   if not delta then return stop(self,"inconsistent local progress") end
   for i=0,8 do
     local n=delta[i]
     if n and types[i] then
       local events=notifications(marks,i,n,now)
+      localDelta(old,state,i,n,events and #events or 0,0)
       if events then
         for _,e in ipairs(events) do publish(self,self.pair,e,now) end
       else
@@ -835,6 +895,7 @@ local function ambiguous(self,p,e)
     elseif retained then
       self.log(("xp7 ambiguous remainder source=%d retain=%d"):format(e.source,retained))
     end
+    D.event("xp","ambiguous",e.source,math.floor(localSum),#own,#peer,components or 0,math.floor(series or retained or 0))
     self.log(("xp7 ambiguous history source=%d total=%d local=%d peer=%d skip")
       :format(e.source,localSum,#own,#peer))
     return e.ambiguous==true
@@ -1003,8 +1064,9 @@ end
 -- A mirrored death, item removal or mission can award XP natively on both
 -- PCs. Cancel one counterpart, never all equal-sized events in a time span.
 local function credit(self,p,e)
-  if e.covered then return e.covered end
-  if e.independent then return 0 end
+  -- Secondary returns describe the existing match for diagnostics only.
+  if e.covered then return e.covered,1,e.ref end
+  if e.independent then return 0,2 end
   local chosen,score
   for _,a in ipairs(p.native) do
     if sameLink(a,e) and not a.used and not a.independent and not (a.hand and e.hand) and a.source==e.source then
@@ -1021,7 +1083,7 @@ local function credit(self,p,e)
   end
   if chosen then
     chosen.used=true
-    return chosen.amount
+    return chosen.amount,3,chosen.id
   end
   local pending
   for _,v in ipairs(p.gap) do
@@ -1030,7 +1092,7 @@ local function credit(self,p,e)
       if keyed(e) and e.key==v.key then
         v.amount=0
         self.log("xp7 boundary matched "..e.id)
-        return e.amount
+        return e.amount,4
       end
       if not keyed(v) or not keyed(e) then pending=v end
     end
@@ -1050,7 +1112,7 @@ local function credit(self,p,e)
       if covered==e.amount then break end
     end
   end
-  return covered
+  return covered,covered>0 and 5 or 0
 end
 local function budget(self,now,amount)
   self.paid=self.paid or {}
@@ -1064,26 +1126,35 @@ local function budget(self,now,amount)
   return true
 end
 local function settle(self,p,e,ps,now)
-  if ambiguous(self,p,e) then return "skip" end
+  if ambiguous(self,p,e) then D.event("xp","skip",e.id,e.source,e.amount,1);return "skip" end
   if e.denied or e.approval=="veto" then
+    D.event("xp","skip",e.id,e.source,e.amount,2)
     self.log("xp7 bilateral veto "..e.id.." skip")
     return "skip"
   end
-  local covered=credit(self,p,e)
-  if not covered then return "skip" end
+  local covered,method,match=credit(self,p,e)
+  if not covered then D.event("xp","skip",e.id,e.source,e.amount,3);return "skip" end
   local amount=e.amount-covered
-  if amount<=0 then return "native" end
+  if amount<=0 then
+    D.event("xp","covered",e.id,e.source,e.amount,math.floor(covered),method,match or 0)
+    return "native"
+  end
   local b,i=self.before,e.source
   if not b or b.xp>INT-amount or b.bank>INT-amount or (b.regular[i] or 0)>INT-amount
-    or (b.extra[i] or 0)>INT-amount then return "skip" end
+    or (b.extra[i] or 0)>INT-amount then
+    D.event("xp","skip",e.id,i,e.amount,b and 4 or 5)
+    return "skip"
+  end
   local allowed,retry=budget(self,now,amount)
   if not allowed then
+    if not e.delay then D.event("xp","defer",e.id,i,math.floor(amount)) end
     if covered>0 then e.covered=covered end
     e.delay=retry
     return "wait"
   end
   -- No names, locations, native objects, levels, XP totals or skill choices
   -- from the network enter this function call.
+  D.event("xp","attempt",e.id,i,math.floor(amount),math.floor(covered),method,match or 0)
   self.applying=true
   local ok,accepted=pcall(function()
     return ps:GainExp({Source=i,Amount=amount,SourceLocation={X=0,Y=0,Z=0},bUseSourceLocation=false})
@@ -1094,12 +1165,23 @@ local function settle(self,p,e,ps,now)
   end)
   self.before=after
   local diff=safe(changes,self,b,after)
-  if not ok or accepted~=true or not diff or diff[i]~=amount then return stop(self,"unverified native gain") end
+  if not ok or accepted~=true or not diff or diff[i]~=amount then
+    -- A throw, false return or failed read-back may follow a committed grant.
+    D.event("xp","uncertain",e.id,i,math.floor(amount),
+      not ok and 1 or accepted==true and 2 or accepted==false and 3 or 4,
+      not after and 1 or not diff and 2 or 3,diff and points(diff[i] or 0) or -1)
+    level(b,after,3,e.id,false)
+    return stop(self,"unverified native gain")
+  end
+  local cap=(after.extra[i] or 0)-(b.extra[i] or 0)
+  D.event("xp","applied",e.id,i,math.floor(amount-cap),math.floor(cap))
+  level(b,after,3,e.id,true)
   -- A native grant can itself complete an objective. Only distinct
   -- independently accounted sources can become new offers, never this one.
   for j=0,8 do
     if j~=i and types[j] and diff[j] then
-      publish(self,p,{source=j,amount=diff[j],key=UNKNOWN,at=now},now)
+      localDelta(b,after,j,diff[j],0,e.id)
+      publish(self,p,{source=j,amount=diff[j],key=UNKNOWN,at=now},now,e.id)
     end
   end
   self.log(("xp7 verified %d source=%d added=%d"):format(e.id,i,amount))
@@ -1124,7 +1206,7 @@ function X:tick(now,pc,world,hands)
     if not self.game then return stop(self,"unsupported game API") end
   end
   local ps=safe(player,self,pc,world)
-  if not ps then self.active,self.primed=nil,nil;return end
+  if not ps then D.add("xp","no_player");self.active,self.primed=nil,nil;return end
   self.ready=now
   if not observe(self,now,ps) then return end
   if now>=self.nextAsk then
@@ -1158,8 +1240,12 @@ function X:tick(now,pc,world,hands)
   e.result="skip"
   if recent(now,e.origin,40) then
     local ok,result=pcall(settle,self,p,e,ps,now)
-    if not ok then stop(self,"award interrupted") elseif result then e.result=result end
+    if not ok then
+      D.event("xp","interrupted",e.id,e.source,e.amount)
+      stop(self,"award interrupted")
+    elseif result then e.result=result end
   else
+    D.event("xp","skip",e.id,e.source,e.amount,6)
     self.log("xp7 bilateral timeout "..e.id.." skip")
   end
   if e.result=="wait" then

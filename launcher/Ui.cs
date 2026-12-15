@@ -279,6 +279,7 @@ namespace NotTheLastCaretaker
 
     <TextBlock Grid.Row='3' Margin='0,14,0,0' FontSize='13' Foreground='#A9ADB3'>
       <Hyperlink x:Name='LogsLink'>Save local logs</Hyperlink><Run Text='     '/>
+      <Hyperlink x:Name='DiagLink' ToolTip='Save local co-op diagnostics and show recent copies'>Diagnostics</Hyperlink><Run Text='     '/>
       <Hyperlink x:Name='BugLink'>Troubleshooting</Hyperlink><Run Text='     '/>
       <Hyperlink x:Name='SiteLink'>GitHub</Hyperlink><Run Text='     '/>
       <Hyperlink x:Name='FolderLink'>Game folder</Hyperlink><Run Text='     Fan-made, not affiliated with the developers.'/>

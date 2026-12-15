@@ -9,6 +9,21 @@ local CAP,WINDOW,SAMPLES=96,32,18
 local BARGE="BP_Boat_Barge_C"
 local CLASS="/Game/Blueprints/BP_DynamicMeshActor.BP_DynamicMeshActor_C"
 
+-- Keep creation bursts out of the grip trace. One W and one verified K
+-- per release side suffice, even if the first reply is lost.
+local observed
+do
+  local D=require("coop_diag")
+  local seen=setmetatable({},{__mode="k"})
+  function observed(e,t,stage)
+    if seen[t]==stage then return end
+    seen[t]=stage
+    if e.hand then
+      D.event("cargo","deck",D.ref(e.id),D.ref(e.pid),D.ref(e.hand.mark),stage,t.n,t.work or 0)
+    elseif stage==3 or stage==4 then D.add("cargo","birth_weld") end
+  end
+end
+
 function D.new(signature)
   return setmetatable({entries={},count=0,serial=0,signature=signature},D)
 end
@@ -140,6 +155,7 @@ function D:control(c,f,w)
   if op=="K" then
     if #f==5 and e.source and t.mark==mark and t.n>=2 and sameBody(c,e) then
       e.active=nil
+      observed(e,t,4)
       c.cargo:notice(c,e.hand and "replica release weld confirmed" or "replica deck weld confirmed",e.pid)
     end
     return
@@ -166,6 +182,7 @@ function D:control(c,f,w)
   end
   if t.sample and now-t.at>=.055 and now-t.at<=.85 then t.target=p end
   t.sample,t.at,t.n,t.due=p,now,n,now
+  if t.target and not t.verify then observed(e,t,2) end
 end
 
 local function source(self,c,e,t,now)
@@ -186,6 +203,7 @@ local function source(self,c,e,t,now)
   end
   if not sameManifest(self,c,e) then self:forget(e.id);return end
   t.n,t.at,t.due=t.n+1,now,now+.18
+  if t.n==1 then observed(e,t,1) end
   local function q(x)return ("%.2f"):format(x) end
   c:send("m7","W",e.w,e.id,t.mark,t.n,q(r.x),q(r.y),q(r.z),q(r.p),q(r.w),q(r.r),e.sig)
 end
@@ -210,6 +228,7 @@ local function target(self,c,e,t,now)
     elseif not t.verify then t.verify=now
     elseif now-t.verify>=.055 and sameManifest(self,c,e) then
       c:send("m7","K",e.w,e.id,t.mark)
+      observed(e,t,3)
       c.cargo:notice(c,e.hand and "native release weld verified" or "native deck weld verified",e.pid)
       -- Keep the same witness briefly to re-ack if the first K is lost.
       t.target,t.receiveAt,t.untilT=nil,now+.29,math.min(t.untilT,now+1.25)

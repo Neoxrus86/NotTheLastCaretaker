@@ -111,7 +111,7 @@ class HostPathTests(unittest.TestCase):
                     lua = LuaRuntime(register_builtins=False, register_eval=False, unpack_returned_tuples=True)
                     lua.execute("package.path='';package.cpath='';os.execute=nil;io.popen=nil;"
                                 "package.loadlib=nil;python=nil")
-                    for name in ("network", "autoload", "save_import", "guest_profile", "boxes"):
+                    for name in ("network", "autoload", "save_import", "guest_profile", "boxes", "coop_diag"):
                         lua.execute("local k,src=...;package.preload[k]=assert(load(src,k,'t'))",
                                     name, (SCRIPTS / (name + ".lua")).read_text("utf-8-sig"))
                     result = lua.execute(

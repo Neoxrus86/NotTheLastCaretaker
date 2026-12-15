@@ -1,6 +1,7 @@
 -- Compare the actual hull and four native water heights at the approximate
 -- midpoint of one waterQ/R exchange. All queries use LOCAL coordinates.
 -- No engine objects are retained and no input here can move a boat or clock.
+local D=require("coop_diag")
 local R={}
 R.__index=R
 local offsets={{-600,-900},{600,-900},{-600,900},{600,900}}
@@ -65,18 +66,20 @@ function R:begin(now,w,lib,t,seq)
   self.sample=nil
   clock(self,now,w,t,seq)
   self.sample=snapshot(self,now,w,lib,t,seq)
+  if not self.sample then D.add("boat","h_no_sample") end
 end
 function R:finish(now,w,lib,t,seq,rtt,send)
   local a=self.sample
   self.sample=nil
-  if not a or seq~=a.seq or rtt<.002 or rtt>.30 then return end
+  if not a or seq~=a.seq then D.add("boat","h_no_start");return end
+  if rtt<.002 or rtt>.30 then D.add("boat","h_rtt");return end
   local dt=now-a.at
-  if dt<rtt-.0001 or dt>rtt+.06 then return end
+  if dt<rtt-.0001 or dt>rtt+.06 then D.add("boat","h_gap");return end
   local b=snapshot(self,now,w,lib,t,seq)
   if not b or a.actor~=b.actor or grid(a[1])~=grid(b[1]) or grid(a[2])~=grid(b[2])
-      or (a[1]-b[1])^2+(a[2]-b[2])^2>500^2 then return end
+      or (a[1]-b[1])^2+(a[2]-b[2])^2>500^2 then D.add("boat","h_reject_move");return end
   local advance=wrap(b[11]-a[11],3600)
-  if advance<0 or advance>dt+.12 then return end
+  if advance<0 or advance>dt+.12 then D.add("boat","h_jump");return end
   local alpha=.5*rtt/dt
   local f={"h","hull7",tostring(seq)}
   local count=a[13] and b[13] and math.abs(a[13]-b[13])<.01 and 13 or 11
@@ -89,6 +92,7 @@ function R:finish(now,w,lib,t,seq,rtt,send)
     f[#f+1]=("%.4f"):format(z)
   end
   send(table.concat(f,"\t"))
+  D.add("boat","h_issued")
 end
 local function parse(f)
   if #f~=13 and #f~=15 then return end
@@ -105,16 +109,29 @@ local function parse(f)
 end
 function R:receive(now,seq,f)
   local h=self.sample
-  if not h or h.seq~=seq or now<h.at or now-h.at>.45 then return end
+  if not h or h.seq~=seq then D.add("boat","h_no_match");return end
+  if now<h.at or now-h.at>.45 then D.add("boat","h_late");return end
   local c=parse(f)
   if not c or grid(h[1])~=grid(c[1]) or grid(h[2])~=grid(c[2])
-      or (h[1]-c[1])^2+(h[2]-c[2])^2>150^2 then return end
+      or (h[1]-c[1])^2+(h[2]-c[2])^2>150^2 then D.add("boat","h_reject_pair");return end
   self.sample=nil
   local s=self.window or {n=0,phase=0,bias=0,z=0,roll=0,pitch=0,opposite=0,tilted=0,wave=0,peak=0,waveN=0,
                           meters=0,amount=0,capacity=0}
   s.n=s.n+1
   local phase=wrap(c[11]-h[11],3600)
   s.phase,s.bias=s.phase+math.abs(phase),s.bias+phase
+  -- Record only deltas obtained in this pair, no world coordinates or new reads.
+  local roll=math.abs(wrap(c[5]-h[5],360))
+  local tilted=math.abs(c[5])>=.5 and math.abs(h[5])>=.5
+  D.sample("boat","h_phase_ms",math.floor(phase*1000+.5))
+  D.sample("boat","h_abs_phase_ms",math.floor(math.abs(phase)*1000+.5))
+  D.sample("boat","h_roll_mdeg",math.floor(roll*1000+.5))
+  D.sample("boat","h_pitch_mdeg",math.floor(math.abs(wrap(c[4]-h[4],360))*1000+.5))
+  D.sample("boat","h_z_mm",math.floor(math.abs(c[3]-h[3])*10+.5))
+  if tilted then
+    D.add("boat","h_tilt")
+    if c[5]*h[5]<0 then D.add("boat","h_opposite") end
+  end
   s.z=s.z+math.abs(c[3]-h[3])
   s.pitch=s.pitch+math.abs(wrap(c[4]-h[4],360))
   s.roll=s.roll+math.abs(wrap(c[5]-h[5],360))
@@ -125,6 +142,7 @@ function R:receive(now,seq,f)
   for i=7,10 do
     if c[i]~=MISSING and h[i]~=MISSING then
       local diff=math.abs(c[i]-h[i])
+      D.sample("boat","h_wave_mm",math.floor(diff*10+.5))
       s.wave,s.peak,s.waveN=s.wave+diff,math.max(s.peak,diff),s.waveN+1
     end
   end
@@ -144,6 +162,8 @@ function R:receive(now,seq,f)
     table.insert(values,1,s.peak)
     table.insert(values,1,s.wave/s.waveN)
   end
+  D.event("boat","hull",s.n,math.floor(1000*s.bias/s.n+.5),math.floor(1000*s.phase/s.n+.5),
+    math.floor(1000*s.roll/s.n+.5),s.tilted,s.opposite,s.waveN,s.waveN>0 and math.floor(10*s.wave/s.waveN+.5) or -1)
   self.log(("hull7 pairs=%d phaseMAE=%.3fs guestMinusHost=%.3fs "..wave.."zMAE=%.2fcm "
     .."pitchMAE=%.3fdeg rollMAE=%.3fdeg opposite=%d/%d"):format(s.n,s.phase/s.n,s.bias/s.n,
     table.unpack(values))..power.." waveSamples="..s.waveN.."/"..(4*s.n))

@@ -3,6 +3,7 @@
 -- Real equipment actors expect a player controller, so only their meshes and lights are copied.
 local Rot = require("rot")
 local Light = require("night_light")
+local Diag = require("night_diag")
 local G = {}
 local function ok(o) return type(o) == "userdata" and o:IsValid() end
 local function path(o) return (o:GetFullName():gsub("^%S+%s+", "")) end
@@ -181,6 +182,7 @@ function G.scan(pawn, now, send)
   if ls ~= lastLights or (ls ~= "-" and now >= refresh) then
     lastLights, refresh = ls, now + 1
     send("J\t" .. ls)
+    Diag.light(now,1,ls:find(",h,",1,true) and 1 or l.headOff and 2 or 0)
   end
 end
 
@@ -265,6 +267,7 @@ end
 -- ---------- receiver ----------
 local want, shown, spawned, forAvatar = "-", nil, {}, nil
 local pending, wantLights, beams, received, shownLights, session, lightWorld
+local headWanted
 local lamps, retry = {}, 0
 local function clear(list)
   for _, a in ipairs(list) do
@@ -365,10 +368,13 @@ end
 local function resetLights()
   clearLights()
   wantLights, beams, received, session, lightWorld, retry = nil, nil, nil, nil, nil, 0
+  headWanted = nil
 end
-local function displayLights(world, loc, last, aim)
+local function displayLights(world, loc, last, aim, now)
+  local headPos, headRot
   for i,b in ipairs(beams) do
     local p,r = Light.pose(b.offset, loc, last, aim, G.axes)
+    if b.offset then headPos,headRot = p,r end
     local l = lamps[i]
     if l then
       if not owned(l) or l.a:K2_TeleportTo(p,r) == false then return false end
@@ -382,6 +388,8 @@ local function displayLights(world, loc, last, aim)
       l.c = c
       a:SetActorEnableCollision(false)
       c:SetMobility(2)
+      -- Spawn may leave the initial component facing away from the requested beam.
+      if b.offset and a:K2_TeleportTo(p,r) ~= true then return false end
       c.IntensityUnits = v[2]
       c:SetAttenuationRadius(v[3])
       if b.spot then
@@ -395,19 +403,28 @@ local function displayLights(world, loc, last, aim)
   end
   if not shownLights then log(string.format("avatar lights: %d", #lamps)) end
   shownLights = wantLights
+  if headPos then Diag.light(now,2,1,headPos,headRot) end
   return true
 end
 function G.show(avatar, world, aim, last, connected, transport)
   local now = os.clock()
   local wid = ok(world) and world:GetAddress()
-  if not connected or not wid or lightWorld ~= wid or session ~= transport then resetLights() end
+  if not connected or not wid or lightWorld ~= wid or session ~= transport then
+    if headWanted then Diag.light(now,2,6) end
+    resetLights()
+  end
   if connected and wid then
     lightWorld, session = wid, transport
     if pending then
       wantLights, beams = Light.decode(pending, G.parse, numbers)
+      headWanted = wantLights and wantLights:find(",h",1,true)
+      if not headWanted then Diag.light(now,2,pending=="-" and 2 or wantLights and 0 or 3) end
       received = now
     end
-    if received and (now < received or now-received > 2.5) then resetLights() end
+    if received and (now < received or now-received > 2.5) then
+      if headWanted then Diag.light(now,2,7) end
+      resetLights()
+    end
   end
   pending = nil
   local addr = ok(avatar) and not avatar:IsActorBeingDestroyed() and avatar:GetAddress()
@@ -416,7 +433,10 @@ function G.show(avatar, world, aim, last, connected, transport)
     clearLights()
     spawned, shown, forAvatar = {}, nil, addr
   end
-  if not addr then return end
+  if not addr then
+    if headWanted then Diag.light(now,2,4) end
+    return
+  end
   try(G.layer, avatar, now)
   if shown ~= want then
     shown = want
@@ -429,14 +449,18 @@ function G.show(avatar, world, aim, last, connected, transport)
   local loc = avatar:K2_GetActorLocation()
   if avatar:GetWorld():GetAddress() ~= wid or not Light.fresh(now,last,loc) then
     if shownLights then clearLights() end
+    if headWanted then Diag.light(now,2,5) end
     return
   end
-  if not try(displayLights,world,loc,last,aim) then
+  if not try(displayLights,world,loc,last,aim,now) then
+    if headWanted then Diag.light(now,2,8) end
     clearLights()
     retry = now + .5
   end
 end
 function G.drop()
+  if headWanted then Diag.light(nil,2,6) end
+  Diag.light(nil,1,0)
   resetLights()
   pending = nil
   want, shown, spawned, forAvatar = "-", nil, {}, nil

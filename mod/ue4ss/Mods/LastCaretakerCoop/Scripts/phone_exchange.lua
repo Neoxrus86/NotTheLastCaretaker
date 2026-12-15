@@ -1,7 +1,15 @@
 -- Natural phone calls only. Pure Lua 5.4, no engine, file or transport access.
 -- One instance per loaded phone observer. The adapter owns all native checks.
 -- t7 N op role from to seq ack ownEvent peerEvent actorKey play evidence
+local D=require("coop_diag")
 local N={}
+local stage={O=1,B=2,D=3,K=4,J=5,L=6,V=7,A=8,X=9,pending=10,ready=11,done=12}
+local reasonCode={clock=1,expired=2,size=3,fields=4,endpoint=5,refused=6,early=7,
+  conflict=8,contradiction=9,replay=10,echo=11,batch=12,input=13,identity=14,
+  ["local"]=15,phase=16,state=17,["late-read"]=18,readback=19,answer=20,
+  ["no-input"]=21,final=22,spent=23}
+-- Do not attach diagnostic state to the protocol or retain a closed call.
+local trace=setmetatable({},{__mode="k"})
 N.__index=N
 local MAX=2147483647
 local REFRESH,AGE,GAP=.32,2.8,.8
@@ -44,6 +52,10 @@ local function same(e,s)
     and s.event==e.event and s.base==e.base and s.play==e.play
 end
 local function reject(self,reason)
+  local e=self.call
+  if e and reason~="reset" then
+    D.event("phone","n_reject",reasonCode[reason] or 0,stage[e.phase] or 0,e.event,e.other or 0,e.index,e.rx,e.ack)
+  end
   self.call,self.reason=nil,reason
   return false
 end
@@ -83,6 +95,7 @@ local function begin(self,s,now)
   local e={mine=s.localSession,peer=s.peerSession,key=s.actorKey,role=s.role,event=event,
     play=play,base=s.base,index=i,proof=proof,phase="O",at=now,due=now,
     peerFence=g,sent={},recent={},batch={},rx=0,ack=0}
+  trace[e]={}
   self.call,self.reason=e,nil
   return e
 end
@@ -99,6 +112,13 @@ local function send(e,op,now)
   if op~="X" then
     e.sent[seq%32]={seq=seq,at=now,op=op,other=e.other}
     e.due=now+REFRESH
+  end
+  -- A is constructed here, and only dispatched after both native checks.
+  D.add("phone","n_built")
+  local t=trace[e]
+  if t and t.tx~=op then
+    t.tx=op
+    D.event("phone","n_build",stage[op] or 0,e.event,offer and 0 or e.other or 0,seq,offer and 0 or e.rx,e.index)
   end
   return table.concat({"t7","N",op,e.role,e.mine,e.peer,seq,offer and 0 or e.rx,
     e.event,offer and 0 or e.other,e.key,e.play,evidence[op] and e.proof or e.base},"\t")
@@ -138,6 +158,7 @@ function N:receive(line,now)
       or (op=="O" and (ack~=0 or other~=0)) then return reject(self,"conflict") end
   if seq<=e.rx then
     if e.recent[seq%32]~=line then return reject(self,"contradiction") end
+    D.add("phone","n_duplicate")
     return false
   end
   local fence=e.peerFence
@@ -155,6 +176,13 @@ function N:receive(line,now)
   fence.event,fence.seq=id,seq
   e.other,e.rx,e.ack,e.recent[seq%32]=id,seq,ack,line
   e.batch[#e.batch+1]={op=op,proof=proof,at=now}
+  D.add("phone","n_received")
+  if op~="O" then D.sample("phone","n_echo_ms",math.floor((now-proof.at)*1000+.5)) end
+  local t=trace[e]
+  if t and t.rx~=op then
+    t.rx=op
+    D.event("phone","n_rx",stage[op] or 0,e.event,id,seq,ack,e.index)
+  end
   return true
 end
 -- Consume every accepted frame, not just the last frame of an input batch.
@@ -190,6 +218,7 @@ local function consume(e,q,now)
     -- Receipt is diagnostic only. It cannot authorize another journal entry.
     e.phase="done"
   else return false end
+  if p~=e.phase then D.event("phone","n_phase",stage[p] or 0,stage[e.phase] or 0,stage[op] or 0,e.event,e.other or 0,e.index) end
   e.peerAt=q.at
   return true
 end

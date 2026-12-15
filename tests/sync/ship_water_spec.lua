@@ -1,4 +1,13 @@
 -- Two real wave_clock instances. Synthetic engine readings, no time writes.
+local lines={}
+local env=setmetatable({print=function(s)lines[#lines+1]=s end},{__index=_G})
+local D=assert(loadfile("candidate/coop_diag.lua","t",env))()
+package.loaded.coop_diag=D
+local function saw(text)
+  for _,line in ipairs(lines) do if line:find(text,1,true) then return true end end
+  error("missing diagnostic "..text)
+end
+D.bind("H",("ab"):rep(16),1)
 local Wave,Meter=require("wave_clock"),require("ship_readback")
 local now,side,queries=0,"H",0
 local function yes()return true end
@@ -82,6 +91,15 @@ do
   h:receive(f,"H",now)
   assert(#logs==count and queries==12 and not h.meter.window,"one sample per probe, no remote queries")
   assert(not c.locked and not h.locked)
+  D.finish()
+  for _,text in ipairs({
+    "event boat hull 1 7000 7000 2000 1 1 4 15",
+    "h_phase_ms=1/7000/7000/7000", "h_abs_phase_ms=1/7000/7000/7000",
+    "h_roll_mdeg=1/2000/2000/2000", "h_pitch_mdeg=1/1000/1000/1000",
+    "h_z_mm=1/300/300/300", "h_tilt=1", "h_opposite=1",
+    "h_wave_mm=4/60/10/20", "skipped=0 invalid=0 failed=0"
+  }) do saw(text) end
+  D.bind("H",("cd"):rep(16),1)
 end
 do
   local old=lib.GetWaterHeightAtLocation
@@ -103,6 +121,10 @@ do
       "zMAE=30.00cm","rollMAE=2.000deg","gridPairs=1"}) do
     assert(empty:find(entry,1,true),empty)
   end
+  D.finish()
+  saw("event boat hull 1 7000 7000 2000 1 1 2 10")
+  saw("event boat hull 1 7000 7000 2000 1 1 0 -1")
+  saw("h_wave_mm=2/20/10/10")
   lib.GetWaterHeightAtLocation=old
 end
 do
