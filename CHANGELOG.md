@@ -1,5 +1,13 @@
 # Changelog
 
+## Sync Test 7 · DEC1DA35
+
+- Preserve unambiguous paths for Lua when importing a save from a Cyrillic profile under PowerShell 7. The launcher still uses Windows PowerShell.
+- Distinguish a closed mooring request window from a failed repair. The guest log says whether the original length matched.
+- Add a bounded comparison of roll and water clocks to [local diagnostics](docs/sync/diagnostics/README.md). The summary uses one complete host interval and omits ambiguous evidence.
+- Build both report modes into one [portable Python application](docs/sync/diagnostics/portable-ru.md). Raw logs and save files stay outside the package.
+- Test profile import and slot reuse on both PowerShell engines. Wait for final offline state in the simulated reconnect test.
+
 ## Sync Test 7 · 8207205C
 
 - Trace night creature positions on the next frame and measure replies that arrived too late for the initial water clock sample. These observations do not change enemy movement or water timing.

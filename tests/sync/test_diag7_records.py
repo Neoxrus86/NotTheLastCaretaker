@@ -415,6 +415,17 @@ class ApplicationTests(unittest.TestCase):
             self.assertNotIn(MARK, run.stdout)
         self.assertEqual(set(self.base.iterdir()), {self.host, self.guest})
 
+    def test_cable_length_window_timeline(self):
+        event = "event cable length_closed 173000002 1"
+        for who, valid in (("H", True), ("C", False)):
+            log = scan(data("open start", "event session version 701", event, window(2, "stop"),
+                            role=who, clock="08:01:42.111"))
+            near = report.render([log], (who, 3))[0]
+            minute = report.render([log], report.selector("--minute", who + "@08:01"))[0]
+            self.assertEqual("хост закончил ждать запрос" in near, valid)
+            self.assertEqual("завершено ожидание запроса" in minute, valid)
+            self.assertNotIn("173000002", near + minute)
+
     def test_vocabulary_follows_lua(self):
         scripts = ROOT / "mod/ue4ss/Mods/LastCaretakerCoop/Scripts"
         source = (scripts / "coop_diag.lua").read_text("utf8")

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import re
 
-from . import stages
+from . import hull_window, stages
 
 # Values are emitted by coop_diag.lua. Reject other text instead of showing
 # it to the user. Stable names supplied by the game are never required.
@@ -175,6 +175,7 @@ class Session:
     last_window: int = 0
     perf_partial: set[str] = field(default_factory=set, repr=False)
     stage_windows: Counter = field(default_factory=Counter, repr=False)
+    hull: hull_window.Witness = field(default_factory=hull_window.Witness, repr=False)
     _day: str | None = field(default=None, repr=False)
     _clock: str | None = field(default=None, repr=False)
 
@@ -345,6 +346,7 @@ class Session:
                 self.metrics.setdefault(key, Metric()).merge(v)
             if detail is not None:
                 self.stage_windows[detail] += 1
+            self.hull.close(self, reason, n, t, span)
             self.windows += 1
             self.last_window = n
             self.final = reason in {"change", "stop"}

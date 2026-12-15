@@ -81,6 +81,9 @@ def description(e, *, timed=True):
     if e.op not in OPERATIONS.get(e.domain, ()):
         return "неизвестное событие"
     result = f"{e.domain}.{e.op}"
+    if result == "cable.length_closed":
+        return (f"{result} · хост закончил ждать запрос на коррекцию длины"
+                if cargo_recycle.length_closed(e) else "неизвестное событие")
     if timed and result == "xp.balance" and (value := progress.balance(e)):
         return f"{result} · отложенная запись после #{e.args[0]} · {value}"
     if result == "session.transition" and len(e.args) == 2:
@@ -380,6 +383,10 @@ def section(sessions, *, unreadable=False):
             ({"boat", "water"}, weather, (metrics,))):
         if groups & domains:
             lines.extend(parser.summarize(events, *extra)[:12])
+    if not unreadable:
+        for s in sessions:
+            if version(s) == BUILD and (note := s.hull.describe(s, BUILD)):
+                lines.append(note)
     return lines
 
 

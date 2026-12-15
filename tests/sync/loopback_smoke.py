@@ -266,7 +266,7 @@ def make_game(folder, client, source_name=None, auto=False):
         assert(b==((not guest or n==source) and wire or native))
         return {IsValid=yes,slot=n==source and 'host' or slot,
             SetSlotName=function(self,s)self.slot=s end, GetSlotName=function(self)return text(self.slot)end,
-            GetFullSaveGamePath=function(self,s)return text(file(s))end}
+            GetFullSaveGamePath=function(self,s)return text(dir..'/'..s..'.sav')end}
     end
     function gs:SaveGameToSlot(obj,n)
         assert(guest and obj.slot==slot and n:find('/coop_native_',1,true))

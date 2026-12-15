@@ -25,7 +25,7 @@ OPERATIONS = {
         registered reject replay reset restored result retire rollback source_begin
         source_debit source_end wait welded
     """.split()),
-    "cable": frozenset("finish length length_fail pair".split()),
+    "cable": frozenset("finish length length_closed length_fail pair".split()),
     "cargo": frozenset("""
         buffer claim deck delete early endplay grant grip intake interrupted map mapped motion
         notice parent_gap priority rekey release resample support weld_gap

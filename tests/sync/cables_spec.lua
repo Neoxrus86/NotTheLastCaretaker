@@ -1106,6 +1106,61 @@ local function lengthPair(n)
   return d,g,h
 end
 
+-- A normal same-length return and a lost Q look alike on the host.
+-- Neither is a local readback, nor should the host issue a new packet.
+for _,case in ipairs({"same","lostQ","restored","hard","held","guest"}) do
+  local d,g,h=lengthPair(1)
+  local D=require("coop_diag")
+  local original,closed,expired,noReply,unchanged=D.event,0,0,0,0
+  D.event=function(group,op,...)
+    if group=="cable" then
+      local a,b,n=...
+      if op=="length_closed" then
+        assert(select("#",...)==2 and a==D.ref(h.target.k) and b==1)
+        closed=closed+1
+      elseif op=="length_fail" and a==7 then expired=expired+1
+      elseif op=="length_fail" and a==9 then noReply=noReply+1
+      elseif op=="length" and a==10 then unchanged=unchanged+1 end
+    end
+    return original(group,op,...)
+  end
+  function d:filter(_,_,_,kind) return case~="lostQ" or kind~="Q" end
+  g:grab();d:step(10)
+  assert(d.lines.B)
+  if case=="held" or case=="guest" then
+    local c=(case=="guest" and g or h).core
+    c.berth:tick(c,c.berth.x.start+61)
+    assert(expired==1 and closed==0)
+  else
+    g:back((case=="lostQ" or case=="restored") and 8 or g.target.n)
+    d:step(30)
+    local b=h.core.berth
+    if case=="restored" then
+      d:step(45)
+      assert(d.lines.Q and d.lines.A and not b.x and closed==0 and expired==0)
+    elseif case=="hard" then
+      b:tick(h.core,b.x.start+61)
+      assert(expired==1 and closed==0)
+    else
+      assert(b.x.ended and not b.x.moor and not d.lines.A)
+      b.x.ended=math.ceil(b.x.ended) -- exact seconds keep the strict >5 boundary representable
+      local endAt=b.x.ended
+      b:tick(h.core,endAt+5)
+      assert(b.x and closed==0)
+      local before=#h.sent
+      b:tick(h.core,endAt+5.01);b:tick(h.core,endAt+6)
+      assert(closed==1 and expired==0 and not b.x and not b.base and #h.sent==before)
+      assert(table.concat(h.logs):find("cable7 length request window closed",1,true))
+      assert(not table.concat(h.logs):find("cable7 length unconfirmed",1,true))
+      if case=="same" then assert(not d.lines.Q and unchanged==1 and noReply==0)
+      else assert(d.lines.Q and unchanged==0 and noReply==1) end
+    end
+  end
+  D.event=original
+  d:check(case=="restored" and 1 or 0)
+end
+print("PASS neutral host window, unchanged guest, lost Q, hard expiry and confirmed restoration")
+
 for _,n in ipairs({1,0,3}) do
   local d,g,h=lengthPair(n)
   for step=1,2 do

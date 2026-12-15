@@ -216,10 +216,13 @@ public static class CoopSave {
   // Narrow Lua file I/O can use the Windows ANSI code page. Keep UTF-8
   // and offer an optional, lossless single-byte spelling in the local record.
   static string AnsiPath(string key, string path) {
-    if (path.Length < 4 || !Encoding.Default.IsSingleByte ||
+    // PowerShell 7 uses UTF-8 for Encoding.Default. Encoding 0 can return
+    // the Windows ACP via its code page provider. Skip multi-byte encodings.
+    var local = Encoding.GetEncoding(0);
+    if (path.Length < 4 || !local.IsSingleByte ||
         path.IndexOfAny(Path.GetInvalidPathChars()) >= 0 ||
         path.Substring(3).IndexOfAny(new char[] { ':', '\\', '*', '?' }) >= 0) return "";
-    var enc = Encoding.GetEncoding(Encoding.Default.CodePage,
+    var enc = Encoding.GetEncoding(local.CodePage,
         EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
     try {
       byte[] bytes = enc.GetBytes(path);

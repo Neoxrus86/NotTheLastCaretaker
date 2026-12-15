@@ -351,6 +351,27 @@ class TraceTests(unittest.TestCase):
             self.assertIn(part, text)
         self.assertNotIn("1730000", text)
 
+    def test_cable_length_window_is_neutral_and_host_only(self):
+        closed = row("H", 7, "length_closed", HP, 1, domain="cable")
+        same = row("C", 8, "length", 10, CP, 1, 14, 20, 11, 20, 14, domain="cable")
+        text = "\n".join(summarize([closed, closed]))
+        self.assertIn("закончил ждать запрос на коррекцию длины (1)", text)
+        self.assertIn("восстановления длины — 0", text)
+        self.assertNotIn("Гость измерил", text)
+        self.assertNotIn("не удалось", text)
+        self.assertNotIn(str(HP), text)
+        text = "\n".join(summarize([closed, same]))
+        self.assertIn("Гость измерил прежнюю длину без коррекции (1)", text)
+        self.assertNotIn("не удалось", text)
+        for role, args in (("C", (CP, 1)), ("H", (0, 1)), ("H", (HP, 0)), ("H", (HP, 1000000000)),
+                           ("H", (HP,)), ("H", (HP, 1, 2))):
+            bad = row(role, 2, "length_closed", *args, domain="cable")
+            self.assertEqual(summarize([bad]), [])
+            self.assertEqual(report.description(bad), "неизвестное событие")
+        for role, code in (("H", 7), ("C", 9)):
+            fail = row(role, 9, "length_fail", code, HP, 1, domain="cable")
+            self.assertIn("не удалось", "\n".join(summarize([closed, fail])))
+
     def test_cable_uses_readback_not_offer(self):
         events = [row("C", 10, "length", 7, CP, 3, 23, 20, 21, 20, 21, domain="cable"),
                   row("H", 20, "pair", 2, HP, 12, 13, 20, 10, 0, 0, domain="cable"),

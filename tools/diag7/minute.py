@@ -51,7 +51,8 @@ _CUES = {
     "build": {"reject": "отказ", "rollback": "откат", "result": "итог", "ack_timeout": "нет ответа"},
     "boat": {"ejected": "выход", "helm": "штурвал", "jump": "скачок"},
     "water": {"gap": "разрыв", "loss": "потеря", "deny": "отказ"},
-    "cable": {"length_fail": "длина", "finish": "итог"},
+    "cable": {"length_fail": "длина", "finish": "итог",
+              "length_closed": "завершено ожидание запроса на коррекцию длины"},
 }
 
 
@@ -162,6 +163,7 @@ def _index(rows, session, reliable, supported, perf_detail, flat=False):
                  and (e.domain != "perf" or e.op not in PERF_SPLITS or perf_detail and perf_detail(e))
                  and ((e.domain, e.op) != ("xp", "applied") or progress.valid_applied(e.args))
                  and ((e.domain, e.op) != ("xp", "balance") or bool(progress.balance(e)))
+                 and ((e.domain, e.op) != ("cable", "length_closed") or cargo.length_closed(e))
                  and (e.domain not in ("cargo", "recycle") or e.n in verified))
         cue = _CUES.get(e.domain, {}).get(e.op) if known else None
         if flat and known and e.domain == "save":

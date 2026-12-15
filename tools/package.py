@@ -12,7 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = "mod/ue4ss/Mods/LastCaretakerCoop/Scripts/"
 BRIDGE = "mod/CoopBridge.ps1"
-BRIDGE_SHA = "7bbe4c82bffed504e9333609007c2be8ea1423a24dc9ccf06de4b8d806aa7297"
+BRIDGE_SHA = "9d520e75fff02041518ef91bcea6abeeba4f1c2fdc8cbbf817a42aa263ea86fc"
 DOCS = ("docs/sync/INSTALL-RU.txt", "docs/sync/CODEX-RU.txt")
 CHECK = "tools/Check-Coop.ps1"
 CHECK_SHA = "bc1d250dc2b6f0914480a3c2a4f836bc63bd4ceb3bc9684611d842b9c7718cf6"

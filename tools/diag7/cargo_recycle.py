@@ -41,6 +41,7 @@ _SCHEMA = {
     },
     "cable": {
         "length": ((1, 11), _I, _I, _Z, _Z, _Z, _Z, _Z),
+        "length_closed": (_I, (1, 999999999)),
         "length_fail": ((0, 11), _Z, _Z),
         "pair": ((1, 18), _I, _Z, _Z, _Z, _Z, _B, _Z),
         "finish": ((1, 10), _I, _Z, _Z, _B, _B, _B),
@@ -70,6 +71,7 @@ def _records(events):
                     or e.op == "priority" and (e.role == "H") != (a[4] <= 3)
                     or e.op == "finish" and (a[0] == 7 and a[3] or a[0] == 8 and (not a[2] or a[2] != a[3])
                                              or a[0] == 9 and (not a[3] or a[2] == a[3]))
+                    or e.op == "length_closed" and e.role != "H"
                     or e.op == "length" and a[0] == 8 and (not all(a[3:]) or not 1 <= a[3] - a[7] <= 6
                                                            or (a[3] - a[7]) * a[4] > 120)
                     or e.op == "length" and (e.role == "H") != (a[0] in (2, 3, 6))):
@@ -141,6 +143,10 @@ def _examples(group):
     return [first[k] for k in ("H", "C") if k in first]
 
 
+def length_closed(e):
+    return (e.domain, e.op) == ("cable", "length_closed") and next(_records((e,)), None) is e
+
+
 def _cable(e, counts, issue):
     """Count local observations, never combine two local revisions as one action."""
     a, op = e.args, e.op
@@ -151,6 +157,10 @@ def _cable(e, counts, issue):
             issue(1, "итог швартовки не подтверждён", e)
         elif code in (7, 8, 9):
             counts["finish"] += 1
+    elif op == "length_closed":
+        counts["length_closed"] += 1
+    elif op == "length" and code == 10 and all(a[3:]) and a[3] == a[7]:
+        counts["length_same"] += 1
     elif op == "length_fail" or op == "length" and code in (9, 11):
         issue(2, "исходную длину троса подтвердить не удалось", e)
     elif op == "length" and code == 8:
@@ -497,6 +507,11 @@ def summarize(events, switched=False, proof=None) -> list[str]:
     if c["cable"]:
         out.append(f"Местных записей о швартовке — {c['cable']}, согласований пары — {c['pair']}, "
                    f"подтверждений восстановления длины — {c['restored']}, итогов крепления или снятия — {c['finish']}.")
+        if c["length_closed"]:
+            out[-1] += (f" Хост закончил ждать запрос на коррекцию длины ({c['length_closed']})."
+                        " По этой отметке нельзя определить длину у гостя.")
+        if c["length_same"]:
+            out[-1] += f" Гость измерил прежнюю длину без коррекции ({c['length_same']})."
     out.extend(line for _, line in sorted(examples.values(), key=lambda p: p[0])[:min(3, 10 - len(out))])
     return out
 

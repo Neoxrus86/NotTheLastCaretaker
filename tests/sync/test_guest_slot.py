@@ -1,17 +1,21 @@
 """Windows storage integration test. Real CoopSave.Store and Lua import, fake game codec.
 
-Run with Python, Lupa (Lua 5.4) and Windows PowerShell. No launcher, sockets or game.
+Run with Python, Lupa (Lua 5.4) and Windows PowerShell or PowerShell 7.
+No launcher, sockets or game.
 """
+import argparse
 import ctypes
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from lupa.lua54 import LuaRuntime
 
 
+ENGINE = "powershell.exe"
 ROOT = Path(__file__).resolve().parents[2]
 ID = "1" * 17
 WIRE = b"GVAS received from the host"
@@ -127,7 +131,7 @@ class GuestSlotTests(unittest.TestCase):
         (cls.root / "CoopSave.cs").write_text(source, encoding="utf-8")
         (cls.root / "wire.sav").write_bytes(WIRE)
         cls.bridge = subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", STORE], creationflags=subprocess.CREATE_NO_WINDOW,
+            [ENGINE, "-NoProfile", "-NonInteractive", "-Command", STORE], creationflags=subprocess.CREATE_NO_WINDOW,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, errors="replace",
             cwd=cls.root, env=dict(os.environ, TMP=str(cls.root), TEMP=str(cls.root)))
         cls.addClassCleanup(cls.close_bridge)
@@ -403,4 +407,8 @@ class GuestSlotTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--engine", choices=("powershell.exe", "pwsh.exe"), default=ENGINE)
+    args, test_args = parser.parse_known_args()
+    ENGINE = args.engine
+    unittest.main(argv=[sys.argv[0], *test_args])

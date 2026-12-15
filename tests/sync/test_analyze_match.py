@@ -414,6 +414,17 @@ class AnalyzeMatchTests(unittest.TestCase):
         self.assertIn("предложений записать профиль от начала ожидания до итога (1)", text)
         self.assertNotIn("без видимого", text)
 
+    def test_mooring_length_request_closed_without_assuming_outcome(self):
+        closed = "cable7 length request window closed"
+        self.raw.write_bytes(log(READY, "cable7 mooring final unchanged", closed, closed + " " + MARKER))
+        text = self.run_tool(self.raw)
+        self.assertIn("прежние крепления (1)", text)
+        self.assertIn("закончил ждать запрос на коррекцию длины (1)", text)
+        self.assertNotIn("подтверждена хостом", text)
+        self.assertNotIn("проблема со сверкой троса", text)
+        self.raw.write_bytes(log(READY, closed, "cable7 length unconfirmed, left unchanged (expired)"))
+        self.assertIn("проблема со сверкой троса или кабеля (1)", self.run_tool(self.raw))
+
     def test_mooring_receipts_are_separate_from_checkpoint_receipts(self):
         wait = "cable7 mooring waiting for final sockets"
         offer = "profile6 checkpoint offered"

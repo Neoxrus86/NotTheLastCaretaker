@@ -110,6 +110,7 @@ EXACT = {
     "world session closed": "closed",
     "cable7 mooring waiting for final sockets": "moor_wait",
     "cable7 length host confirmed original pair": "moor_length",
+    "cable7 length request window closed": "moor_closed",
     "session7 LOADING waiting for local menu, map and idle save service": "menu",
     "session7 LOADING checking selected save": "start",
     "session7 WAITING guest waiting in menu for two seconds of advancing host game time": "guest_wait",
@@ -813,6 +814,7 @@ def report(number, counts, last):
         "moor_join": "новое соединение", "moor_removed": "снятие",
         "moor_unverified": "крепления не подтверждены",
         "moor_length": "длина исходной пары подтверждена хостом",
+        "moor_closed": "хост закончил ждать запрос на коррекцию длины",
         "moor_offers": "предложений записать профиль от начала ожидания до итога",
     })
     if mooring:

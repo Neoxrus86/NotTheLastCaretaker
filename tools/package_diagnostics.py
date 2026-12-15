@@ -18,7 +18,7 @@ else:
     import package as mod
 
 NAME = "Диагностика.pyz"
-MODULES = """__init__ build_power cargo_recycle enemies minute progress records
+MODULES = """__init__ build_power cargo_recycle enemies hull_window minute progress records
 report rounds save_chest stages vocabulary weather""".split()
 SOURCES = ("LICENSE", "tools/analyze_diagnostics.py", "tools/analyze_match.py",
            *(f"tools/diag7/{name}.py" for name in MODULES))

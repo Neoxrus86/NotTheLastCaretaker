@@ -57,7 +57,7 @@ launcher sources. Keep real journals and saves out of Git.
 Use Python 3 and Lua 5.4 through Lupa. From the repository root, the following
 commands select the release and run individual regressions or the entire set.
 
-    python tests/sync/run.py --expect 8207205C
+    python tests/sync/run.py --expect DEC1DA35
     python tests/sync/run.py --suite startup_chest_spec.lua
     python tests/sync/run.py --suite cargo7_spec.lua
     python tests/sync/run.py --suite night_sparse_spec.lua
@@ -89,6 +89,7 @@ blocked Check-Coop.ps1 under its existing policy, which was left in place.
     python tests/sync/test_package_launcher.py
     python -I -B -X utf8 tests/sync/test_package_diagnostics.py
     python tests/sync/test_guest_slot.py
+    python tests/sync/test_guest_slot.py --engine pwsh.exe
     python tests/sync/test_host_path.py
     python tests/sync/test_save_exit.py
     python tests/sync/test_launcher.py
@@ -96,14 +97,15 @@ blocked Check-Coop.ps1 under its existing policy, which was left in place.
     python tests/sync/test_readiness.py --engine pwsh.exe
     python tests/sync/test_analyze_match.py
     python tests/sync/test_diag7_minute.py
+    python tests/sync/test_diag7_hull_window.py
     python tests/sync/test_diag7_join.py
     python tests/sync/test_diag7_night_outcomes.py
 
 To verify the main archive against the Git index, place the ZIP and its
 `.sha256` file in a separate folder, then run these commands with your paths.
 
-    python tools/package.py --out PATH_TO_ARCHIVES --expect 8207205C --verify
-    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 8207205C
+    python tools/package.py --out PATH_TO_ARCHIVES --expect DEC1DA35 --verify
+    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect DEC1DA35
 
 The wider check starts two hidden WPF windows and two loopback-only
 bridge processes. Its Lua fixture uses a separate temporary home for each

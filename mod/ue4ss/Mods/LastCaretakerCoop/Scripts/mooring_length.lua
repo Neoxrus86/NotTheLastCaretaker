@@ -205,6 +205,15 @@ function L:tick(c, now)
     return
   end
   if now - x.start > 60 or x.ended and now - x.ended > 5 or x.moor and c.moor ~= x.moor then
+    -- Only a short guest line needs Q. A completed host return can
+    -- time out normally, or the request may be missing. Neither proves
+    -- what the guest measured. Keep hard timeouts and lost holds distinct.
+    if c.tag == "H" and x.ended and not x.moor and now - x.start <= 60 then
+      D.event("cable", "length_closed", D.ref(p.a.key), whole(self.last))
+      self:clear()
+      c.api.log("cable7 length request window closed")
+      return
+    end
     return self:warn(c, "expired")
   end
   if c.tag ~= "C" or not x.ended or now < x.ended + 0.8 then return end
