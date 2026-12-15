@@ -2,7 +2,7 @@
 
 **Тестовая ветка для хоста и одного гостя.** Оба игрока используют одну версию игры, одинаковые скрипты и новый мост. Проверяли Steam **0.11.0.655540**, сборка **27024100**, Windows. Сетевой тест с двумя людьми на разных компьютерах ещё предстоит.
 
-[Как сыграть за один вход](PLAY-RU.md) · [Проверка установки](CHECK-RU.md) · [Что испытали](test-7.md) · [Поиск по времени в диагностике](diagnostics/README.md) · [Разбор полных журналов](analyze-match-ru.md) · [Выпуск Sync Test 6](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [English](../../README.md)
+[Как сыграть за один вход](PLAY-RU.md) · [Проверка установки](CHECK-RU.md) · [Что испытали](test-7.md) · [Поиск по времени в диагностике](diagnostics/README.md) · [Переносимый анализатор](diagnostics/portable-ru.md) · [Разбор полных журналов](analyze-match-ru.md) · [Выпуск Sync Test 6](https://github.com/Neoxrus86/NotTheLastCaretaker/releases/tag/sync-test-6-2c2f0ff7) · [English](../../README.md)
 
 ## Выбор мира
 

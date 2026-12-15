@@ -209,24 +209,60 @@ def pass_line(origin, dest, seq):
 
 def make_game(folder, client, source_name=None, auto=False):
     """Real Lua load gate and network, fixture codec, clock, and UE objects."""
-    lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False, register_builtins=False)
+    def no_attribute(*_):
+        raise AttributeError("fixture call only")
+
+    lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False, register_builtins=False,
+                     attribute_filter=no_attribute)
     lua.execute("package.path=''; package.cpath=''; os.execute=nil; io.popen=nil; package.loadlib=nil; python=nil")
     for name in ("boxes", "guest_profile", "save_import", "network", "autoload", "coop_diag"):
         lua.execute("local k,s=...; package.preload[k]=assert(load(s,k,'t'))", name,
                     (folder / SCRIPTS / (name + ".lua")).read_text("utf-8-sig"))
     ident = CLIENT if client else HOST
     slot = ident + "/" + ident + ("_1" if client else ("_AutoSave_0" if auto else "_3"))
+    # Match this side's child process, without changing the Python environment
+    # or looking up the real user's home. Lua getenv uses the local CRT.
+    home = str(folder / "private")
+    try:
+        local_home = home.encode("mbcs", "strict")
+        assert local_home.decode("mbcs", "strict") == home
+    except UnicodeError:
+        raise RuntimeError("Fixture home cannot be represented by the local code page") from None
+
+    # A native Unreal call resolves a Windows path, independent of the
+    # narrow CRT used by Lua. Only the synthetic slot and its two temporary
+    # names are accessible. Lua's own filesystem calls stay unchanged.
+    temporary = None
+    if client:
+        assert re.fullmatch(CLIENT + r"/coop_incoming_[0-9a-f]{32}", source_name)
+        temporary = CLIENT + "/coop_native_" + source_name[-32:]
+    else:
+        assert source_name is None
+
+    def native(op, name):
+        assert isinstance(name, str) and name in (slot, source_name, temporary)
+        path = root(folder) / (name + ".sav")
+        assert Path.cwd() == folder and path.parent == root(folder) / ident and path.resolve() == path
+        if op == "exists":
+            return path.is_file()
+        if op == "read":
+            return path.read_bytes()
+        assert op == "store" and client and name == temporary
+        with path.open("xb") as f:
+            assert f.write(NATIVE) == len(NATIVE)
+        return True
+
     return lua.execute(r"""
-    local dir,slot,source,wire,native,guest=...
-    local function file(n)return dir..'/'..n..'.sav' end
+    local dir,slot,source,wire,native,guest,codec,home=...
+    os.getenv=function(key) if key=="LOCALAPPDATA" then return home end end
     local function text(v)return {ToString=function()return v end}end
     local function yes()return true end
     local gs={IsValid=yes}
     function gs:DoesSaveGameExist(n)
-        local f=io.open(file(n),'rb');if not f then return false end;f:close();return true
+        return codec("exists",n)
     end
     function gs:LoadGameFromSlot(n)
-        local f=assert(io.open(file(n),'rb'));local b=f:read('*a');f:close()
+        local b=codec("read",n)
         assert(b==((not guest or n==source) and wire or native))
         return {IsValid=yes,slot=n==source and 'host' or slot,
             SetSlotName=function(self,s)self.slot=s end, GetSlotName=function(self)return text(self.slot)end,
@@ -234,7 +270,7 @@ def make_game(folder, client, source_name=None, auto=False):
     end
     function gs:SaveGameToSlot(obj,n)
         assert(guest and obj.slot==slot and n:find('/coop_native_',1,true))
-        local f=assert(io.open(file(n),'wb'));assert(f:write(native));assert(f:close());return true
+        return codec("store",n)
     end
     local selected,loaded,tick=nil,nil,nil
     local gi={IsValid=yes,GetAddress=function()return 1 end,WorldMap=text('fixture'),
@@ -261,7 +297,12 @@ def make_game(folder, client, source_name=None, auto=False):
         return gs
     end
     LoopInGameThreadWithDelay=function(_,f)tick=f end
-    print=function()end
+    local importPathError=false
+    print=function(line)
+        if type(line)=="string" and line:find("missing or ambiguous local file",1,true) then
+            importPathError=true
+        end
+    end
     require('autoload')
     local net=require('network')
     local c={connected=false,tag='fixture',send=function()end,
@@ -279,14 +320,20 @@ def make_game(folder, client, source_name=None, auto=False):
                 net.flush()
             end
         end
-        assert(not net.blocked, 'fixture world blocked')
+        if net.blocked then
+            local reason=importPathError and "import-path" or
+                net.blocked=="missing selected slot" and "slot" or
+                net.blocked=="selected save changed or unreadable" and "verify" or
+                net.blocked=="save import failed" and "import" or "other"
+            error("fixture world blocked "..(guest and "C" or "H").." phase="..reason)
+        end
         if net.connected then
             assert(c.connected and selected==slot and ((profile.ticket~=nil)==guest))
             return true
         end
         return false
     end
-    """, root(folder).as_posix(), slot, source_name, WIRE, NATIVE, client)
+    """, root(folder).as_posix(), slot, source_name, WIRE, NATIVE, client, native, local_home)
 
 
 def import_pair(host, client, staged, auto):
@@ -311,6 +358,11 @@ def import_pair(host, client, staged, auto):
                 os.chdir(d)
                 tick(None)
         finally:
+            # A traceback keeps this frame alive during TemporaryDirectory
+            # cleanup. Release Lupa runtimes (including their open wire files)
+            # even if one of the two simulated loads failed before READY.
+            games.clear()
+            tick = None
             os.chdir(previous)
 
 

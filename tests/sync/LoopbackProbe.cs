@@ -26,6 +26,8 @@ class Probe
     static string dir, mode, port, role, nick, slot;
     static int online;
     static bool up, race, wide;
+    static bool refusing, refused;
+    static string closing = "";
     // Only test-owned labels and numeric codes may reach stdout. Never print
     // the launch command, session file, bridge text or a raw exception message.
     sealed class ProbeFailure : Exception
@@ -158,6 +160,7 @@ class Probe
             if(row.StartsWith("[save] ready:")) { last="ready"; Console.WriteLine("READY"); }
             if(row.StartsWith("[save] resumed:")) Console.WriteLine("RESUMED");
             if(row.StartsWith("[network]")) { last="network"; retries++; }
+            if(row.StartsWith("[network] restart required:")) refusing=true;
             Call("OnBridgeLine", row);
             if(row.StartsWith("[ONLINE]"))
             {
@@ -174,6 +177,7 @@ class Probe
             }
             if(row.StartsWith("[OFFLINE]"))
             {
+                if(refusing) refused=true;
                 if(up) Console.WriteLine("OFFLINE");
                 up=false;
                 Check(!(bool)Get("online") && (role=="H" || (string)Get("playSlot")==""),"stale slot");
@@ -195,7 +199,9 @@ class Probe
     static void WaitForRefusal()
     {
         var timer=Stopwatch.StartNew();
-        while(!(bool)Get("restartRequired"))
+        // The bridge prints the refusal before publishing the terminal status.
+        // An OFFLINE from an earlier disconnect does not complete this refusal.
+        while(!refused || !(bool)Get("restartRequired"))
         {
             Drain();
             Check(timer.ElapsedMilliseconds<17000,"refusal timeout");
@@ -203,6 +209,39 @@ class Probe
         }
         Check(!up && !(bool)Get("online"),"continued after incompatible load");
         Console.WriteLine("REFUSED");
+    }
+    static void CheckClosedFiles()
+    {
+        // The child has already exited. A short-lived reader can still block
+        // an exclusive open. Never retry bad contents or other I/O errors.
+        var timer=Stopwatch.StartNew();
+        string busy=null;
+        for(int i=0;;i++)
+        {
+            try
+            {
+                closing="lock";
+                using(File.Open(PathHere("coop_bridge.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+                {
+                    closing="session";
+                    var disk=File.ReadAllLines(PathHere("coop_session.txt"));
+                    Check(disk.Length>0 && disk[0].EndsWith(" "+role+" 0"),"not offline");
+                    if(refused)
+                        Check(role=="H" ? disk.Length==5 && disk[3]=="L7 "+online && disk[4]=="END7"
+                                        : disk.Length==2 && online==0, "wrong refusal status");
+                }
+                if(busy!=null) Console.WriteLine("WARN close check recovered="+busy);
+                return;
+            }
+            catch(IOException ex)
+            {
+                uint code=unchecked((uint)ex.HResult);
+                if(code!=0x80070020 && code!=0x80070021) throw;
+                if(i>=20 || timer.ElapsedMilliseconds>=400) throw new ProbeFailure("sharing timeout");
+                busy=closing;
+                Thread.Sleep(20);
+            }
+        }
     }
     [STAThread]
     static int Main(string[] args)
@@ -227,10 +266,10 @@ class Probe
                 else if(cmd=="prepare") { Drain(); Call("PrepareAutoload"); Console.WriteLine("PREPARED"); }
                 else if(cmd=="close")
                 {
+                    closing="window";
                     window.Close();
                     Check(child.HasExited,"child live");
-                    Check(File.ReadAllLines(PathHere("coop_session.txt"))[0].EndsWith(" "+role+" 0"),"not offline");
-                    using(File.Open(PathHere("coop_bridge.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {}
+                    CheckClosedFiles();
                     Console.WriteLine("CLOSED");
                     return 0;
                 }
@@ -241,7 +280,8 @@ class Probe
         {
             var cause=ex.GetBaseException();
             var why=cause is ProbeFailure ? cause.Message : cause.GetType().Name;
-            Console.WriteLine("FAIL "+why+" last="+last+" retries="+retries+" fault="+fault);
+            Console.WriteLine("FAIL "+why+" last="+last+" retries="+retries+" fault="+fault+
+                              (closing=="" ? "" : " close="+closing));
             return 1;
         }
         finally { if(child!=null) { try { if(!child.HasExited) Call("StopBridge"); } catch(Exception){} } }

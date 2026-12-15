@@ -87,6 +87,7 @@ blocked Check-Coop.ps1 under its existing policy, which was left in place.
 
     python tests/sync/test_package.py
     python tests/sync/test_package_launcher.py
+    python -I -B -X utf8 tests/sync/test_package_diagnostics.py
     python tests/sync/test_guest_slot.py
     python tests/sync/test_host_path.py
     python tests/sync/test_save_exit.py
@@ -105,8 +106,23 @@ To verify the main archive against the Git index, place the ZIP and its
     python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 8207205C
 
 The wider check starts two hidden WPF windows and two loopback-only
-bridge processes. It simulates game state in Lua. A successful result
-does not cover real game physics, public routing or separate PCs.
+bridge processes. Its Lua fixture uses a separate temporary home for each
+player. The simulated game resolves only its synthetic save names with
+Windows paths. Lua file reads still use the local runtime. To exercise
+a non-ASCII profile, choose a private work folder whose name can be
+represented exactly by the active Windows code page.
+
+The stale-game case waits for the refusal and the following offline event,
+then checks the final session file after the child exits. Only a transient
+file sharing conflict allows a short retry. A wrong session or a missing
+file fails immediately. A successful result does not cover real game
+physics, public routing or separate PCs.
+
+The [portable diagnostics test](sync/test_package_diagnostics.py) checks
+the ZIP contents and deterministic output, compares the command with the
+source scripts and exercises missing files and local names in Cyrillic.
+See the [standalone report instructions](../docs/sync/diagnostics/portable-ru.md)
+for reproducible builds.
 
 Use a locally trusted build and its full SHA-256 to test the shipping EXE.
 
