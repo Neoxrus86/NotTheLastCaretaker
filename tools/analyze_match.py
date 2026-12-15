@@ -320,6 +320,26 @@ HULL = re.compile(
 )
 
 
+LOCAL_WATER = re.compile(
+    r"hull7 localClock elapsed=(\d{1,2}\.\d{3})s waterStep=(\d{1,2}\.\d{3})s "
+    r"shortfall=(\d{1,2}\.\d{3})s paused=(true|false|-) dilation=(-|\d{1,3}\.\d{3})",
+    re.ASCII,
+)
+
+
+def local_water_sample(message):
+    """Instrumented local time gaps are independent of the paired hull intervals."""
+    m = LOCAL_WATER.fullmatch(message)
+    if not m:
+        return None
+    elapsed, advance, shortfall = (int(x.replace(".", "")) for x in m.groups()[:3])
+    if (not 250 <= elapsed <= 60000 or not 180 <= shortfall <= elapsed
+            or abs(elapsed - advance - shortfall) > 1
+            or (m[5] != "-" and float(m[5]) > 100)):
+        return None
+    return shortfall, m[4]
+
+
 def hull_sample(message):
     m = HULL.fullmatch(message)
     if not m:
@@ -342,7 +362,7 @@ def hull_sample(message):
         if max(amount, capacity) > 100_000_000_000:
             return None
         grid = int(m["grid"]), amount, capacity
-    return pairs, opposite, tilted, grid, phase, roll
+    return pairs, opposite, tilted, grid, phase, roll, float(m["bias"])
 
 
 class HullWindows:
@@ -376,6 +396,14 @@ class HullWindows:
                 self.sparse_high.discard(key)
 
     def observe(self, line, message, event):
+        if message.startswith("hull7 localClock "):
+            clock = local_water_sample(message)
+            if clock:
+                shortfall, paused = clock
+                self.counts["local_clock_peak"] = max(self.counts["local_clock_peak"], shortfall)
+                self.counts["local_clock_paused"] += paused == "true"
+                self.counts["local_clock"] += 1
+                return
         if event != "ready" and not message.startswith("hull7 pairs="):
             if event in ("start", "menu", "host_clock"):
                 self.sparse_blocked = False
@@ -407,7 +435,7 @@ class HullWindows:
         counts["recognized"] += 1
         counts["version"] += 1
         counts["hull_host"] += 1
-        pairs, opposite, tilted, grid, phase, roll = sample
+        pairs, opposite, tilted, grid, phase, roll, bias = sample
         previous = self.previous
         self.previous = now
         # A copied block may include READY itself. Keep the latest eligible
@@ -422,9 +450,18 @@ class HullWindows:
         warm = (self.ready is not None and previous is not None
                 and (now - self.ready).total_seconds() >= 20 and (previous - self.ready).total_seconds() >= 9)
         gap = (now - previous).total_seconds() if warm else 0
-        if pairs < 5 or not 9 <= gap <= 15:
+        regular = pairs >= 5 and 9 <= gap <= 15
+        fresh = prior_ok and self.sparse_anchor and 9 <= gap <= 30
+        # Absolute differences can be large even when the signed mean
+        # cancels. Keep the two kinds of coverage separate.
+        if fresh and phase >= .5 and abs(bias) >= .5:
+            group = "hull" if regular else "sparse"
+            counts[group + ("_ahead" if bias > 0 else "_behind")] += 1
+        # All interval metrics, including battery readings, use the same
+        # host-only time boundary. A replay must not enlarge any denominator.
+        if not fresh or not regular:
             self.roll_run = self.phase_run = 0
-            if prior_ok and self.sparse_anchor and 9 <= gap <= 30:
+            if fresh:
                 self.sparse(gap, pairs, phase, roll)
             else:
                 self.sparse_high.clear()
@@ -704,9 +741,18 @@ def report(number, counts, last):
         lines.append("  Последняя отметка сессии — " + STATES[last] + ".")
     lines.append("  Связь — " + (items(LINK) or "отметки о паузе или разрыве не найдены") + ".")
     lines.append("  Контрольные точки рюкзака гостя — " + (items(SAVES) or "нет отметок") + ".")
+    if counts["local_clock"]:
+        lines.append(f"  Замедление местных часов воды — записей {counts['local_clock']}, "
+                     f"из них с отметкой паузы {counts['local_clock_paused']}. "
+                     f"Наибольшее отставание за один замер {counts['local_clock_peak']} мс.")
     lines.append(hull_report(counts))
     if counts["sparse_windows"]:
         lines.append(sparse_report(counts))
+    for key, label in (("hull", "строгих интервалов"), ("sparse", "разреженных сводок")):
+        ahead, behind = counts[key + "_ahead"], counts[key + "_behind"]
+        if ahead or behind:
+            lines.append(f"  Среднее смещение времени волн от 0,5 с — {label} с опережением гостя {ahead}, "
+                         f"с отставанием {behind}.")
     if counts["wave_aligned"] or counts["wave_wide"]:
         parts = []
         if counts["wave_aligned"]:

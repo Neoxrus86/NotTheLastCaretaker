@@ -307,6 +307,87 @@ class AnalyzeMatchTests(unittest.TestCase):
         self.assertIn("разница крена от 1° — 0 из 1", text)
         self.assertIn("недостаточно замеров с креном", text)
 
+    def test_valid_local_clock_measurements_do_not_split_good_hull_windows(self):
+        clock = "hull7 localClock elapsed=0.906s waterStep=0.712s shortfall=0.194s paused=false dilation=1.000"
+        head = at(0, READY) + at(10, hull())
+        self.raw.write_bytes(head + at(11, clock) + at(20, hull())
+                             + at(21, clock.replace("false", "true").replace("0.194", "0.193"))
+                             + at(30, hull(n=2, opposite="0/0")))
+        text = self.run_tool(self.raw)
+        self.assertIn("пар замеров 10, интервалов 1 из 1.", text)
+        self.assertIn("поздних сводок 1, пар 2", text)
+        self.assertIn("записей 2, из них с отметкой паузы 1.", text)
+        self.assertIn("за один замер 194 мс.", text)
+        self.assertNotIn("0.906", text)
+
+    def test_invalid_local_clock_readings_are_not_evidence(self):
+        clock = "hull7 localClock elapsed=0.906s waterStep=0.712s shortfall=0.194s paused=false dilation=1.000"
+        for row in (clock + MARKER, clock.replace("194", "192"), clock.replace("194", "179"),
+                    clock.replace("0.906", "61.000"), clock.replace("1.000", "100.001"),
+                    clock.replace("false", "n/a"), clock[:-1]):
+            self.raw.write_bytes(at(0, READY) + at(10, hull()) + at(11, row) + at(20, hull()))
+            text = self.run_tool(self.raw)
+            self.assertNotIn("Замедление местных часов", text)
+            self.assertNotIn("Бортовая сеть", text)
+            self.assertNotIn(MARKER, text)
+
+    def test_hull_grid_and_bias_ignore_a_whole_replayed_segment(self):
+        sample = hull().replace("-0.123", "0.500")
+        run = at(0, READY) + at(10, sample) + at(20, sample)
+        self.raw.write_bytes(run + run)
+        text = self.run_tool(self.raw)
+        self.assertIn("Средняя разница времени волн от 0,5 с — 1 из 1.", text)
+        self.assertIn("строгих интервалов с опережением гостя 1, с отставанием 0.", text)
+        self.assertIn("пар замеров 10, интервалов 1 из 1.", text)
+        self.raw.write_bytes(run + run + at(30, sample))
+        text = self.run_tool(self.raw)
+        self.assertIn("пар замеров 20, интервалов 2 из 2.", text)
+        self.assertIn("строгих интервалов с опережением гостя 2, с отставанием 0.", text)
+
+    def test_hull_and_grid_reject_host_windows_in_guest_segment(self):
+        sample = hull()
+        self.raw.write_bytes(at(0, GUEST) + at(0, READY) + at(10, sample) + at(20, sample))
+        text = self.run_tool(self.raw)
+        self.assertIn("недостаточно данных для сравнения", text)
+        self.assertNotIn("Бортовая сеть", text)
+        self.assertNotIn("Средняя разница времени волн", text)
+
+    def test_hull_bias_separates_ahead_and_behind_without_echo(self):
+        def row(bias):
+            return hull(phase="0.893").replace("-0.123", bias)
+
+        data = at(0, READY) + at(10, row("0.795"))
+        for t, value in enumerate(("0.500", "0.815", "-0.500", "0.499", "-0.499", "0.000"), start=2):
+            data += at(t * 10, row(value))
+        self.archive(data + data)
+        text = self.run_tool(self.zip)
+        self.assertIn("интервалов с опережением гостя 2, с отставанием 1.", text)
+        self.assertNotIn("0.815", text)
+        self.assertNotIn("guestMinusHost", text)
+
+    def test_hull_bias_keeps_sparse_separate_and_does_not_join_files(self):
+        early = hull(n=2, opposite="0/0").replace("-0.123", "0.500")
+        late = hull().replace("-0.123", "-0.500")
+        header = at(0, READY) + at(10, early)
+        rows = header + at(19, early) + at(49, late) + at(59, early) + at(69, late)
+        self.raw.write_bytes(rows + rows)
+        self.archive(header + at(20, early))
+        text = self.run_tool(self.raw, self.zip)
+        self.assertIn("строгих интервалов с опережением гостя 0, с отставанием 1.", text)
+        self.assertIn("разреженных сводок с опережением гостя 1, с отставанием 1.", text)
+        self.assertIn("разреженных сводок с опережением гостя 1, с отставанием 0.", text)
+
+    def test_hull_bias_skips_warmup_foreign_and_malformed(self):
+        ahead = hull().replace("-0.123", "0.500")
+        header = at(0, READY) + at(10, ahead)
+        for rows in (header + at(20, hull().replace("-0.123", "-0.499")),
+                     header + at(41, ahead), header + at(20, ahead + MARKER),
+                     header + at(11, OFFLINE) + at(20, ahead),
+                     at(0, GUEST) + header + at(20, ahead) + at(30, ahead),
+                     header + at(20, hull(phase="0.499").replace("-0.123", "0.500"))):
+            self.raw.write_bytes(rows)
+            self.assertNotIn("Среднее смещение времени волн", self.run_tool(self.raw))
+
     def test_hull_rejects_invalid_truncated_and_sensitive_values(self):
         valid = hull()
         for invalid in (hull("NaN"), hull("999.000"), hull(opposite="6/5"), hull(opposite="1/11"),
