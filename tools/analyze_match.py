@@ -93,6 +93,10 @@ HEADER = re.compile(r"\[[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) "
                     r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{7}\] \[Lua\] \[Coop\] ")
 TRAVEL = re.compile(r"autoload: loading ([0-9]{17}|<account>)/\1_(?:AutoSave_0|[0-9]): (true|false|nil)")
 ACK = re.compile(r"profile6 guest checkpoint (confirmed|skipped)(?: for slot (?:AutoSave_0|[0-9]))?")
+# Both ST6 and ST7 print the local side before the world clock readings.
+# Peer readback messages also mention a side, but describe the other player.
+CLOCK_VALUE = r"-?[0-9]{1,10}\.[0-9]{6}"
+CLOCK_OWNER = re.compile(rf"clock ([HC]) running raw={CLOCK_VALUE} offset={CLOCK_VALUE} sky={CLOCK_VALUE}")
 LEVEL = r"[0-9]{1,8}\.[0-9]{3}"
 ALIGNED = re.compile(rf"water5 guest aligned once delta=({LEVEL})s before=({LEVEL}) after=({LEVEL})")
 WIDE = re.compile(r"water7 guest wide step_ms=(?:1[2-9]|[23][0-9]|4[0-5])")
@@ -202,8 +206,8 @@ for key, variants in PREFIXES.items():
     for prefix in variants:
         BY_MODULE.setdefault(prefix.partition(" ")[0], []).append((prefix, key))
 PAUSES = {"no_reply", "offline", "recheck", "pause", "guest_pause"}
-HOST = {"hull_host", "host_wait", "host_clock", "offer", "offer_issue", "confirmed", "skipped"}
-GUEST = {"guest_wait", "guest_pause", "import", "slot", "written", "not_written", "restored", "absent", "restore_issue",
+HOST = {"local_clock_h", "hull_host", "host_wait", "host_clock", "offer", "offer_issue", "confirmed", "skipped"}
+GUEST = {"local_clock_c", "guest_wait", "guest_pause", "import", "slot", "written", "not_written", "restored", "absent", "restore_issue",
          "wave_aligned", "wave_wide"}
 STATES = {
     "start": "проверка выбранного сохранения", "menu": "ожидание меню",
@@ -217,6 +221,8 @@ STATES = {
 def category(message):
     if message in EXACT:
         return EXACT[message]
+    if message.startswith("clock ") and (tick := CLOCK_OWNER.fullmatch(message)):
+        return "local_clock_h" if tick[1] == "H" else "local_clock_c"
     # The throttled water5 drift log can describe the very same wide step.
     if message.startswith("water7 guest wide ") and WIDE.fullmatch(message):
         return "wave_wide"

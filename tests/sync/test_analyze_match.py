@@ -131,6 +131,34 @@ class AnalyzeMatchTests(unittest.TestCase):
         self.raw.write_bytes(log("profile6 guest checkpoint confirmed for slot 10", START))
         self.assertIn("роль не определена", self.run_tool(self.raw))
 
+    def test_world_clock_only_identifies_local_role(self):
+        tick = "clock H running raw=12000.235000 offset=-30.200000 sky=722.300000"
+        for side, label in (("H", "хоста"), ("C", "гостя")):
+            self.raw.write_bytes(log(tick.replace(" H ", f" {side} ")))
+            text = self.run_tool(self.raw)
+            self.assertIn("признаки " + label, text)
+            self.assertIn("Признаки версии ST7 не найдены", text)
+            self.assertIn("Сообщение о сверке обеих загрузок не найдено", text)
+            self.assertNotIn("12000", text)
+            self.assertNotIn("722.300000", text)
+        self.raw.write_bytes(log(tick, tick.replace(" H ", " C ")))
+        text = self.run_tool(self.raw)
+        self.assertIn("признаки обеих ролей", text)
+        self.assertIn("Возможны разные запуски", text)
+
+    def test_peer_clock_and_noncanonical_values_are_not_owners(self):
+        tick = "clock C running raw=15500.000000 offset=0.000000 sky=940.120000"
+        self.raw.write_bytes(log(START, tick + " " + MARKER, tick[:-1],
+                                 tick.replace("running", "waiting"),
+                                 tick.replace(" C ", " guest readback "),
+                                 tick.replace("15500", "12345678901"),
+                                 tick.replace("sky=940.120000", "sky=-"),
+                                 tick.replace("15500", "１"), "peer " + tick,
+                                 "clock guest readback seq=8 raw=15500.000000 offset=0.000000"))
+        text = self.run_tool(self.raw)
+        self.assertIn("роль не определена", text)
+        self.assertNotIn(MARKER, text)
+
     def test_noncanonical_data_and_unknown_events(self):
         invalid = log(READY).replace(b"08:04:05", b"30:04:05")
         self.raw.write_bytes(invalid + log("session7 FUTURE " + MARKER, START) +
