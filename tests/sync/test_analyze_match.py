@@ -73,6 +73,45 @@ class AnalyzeMatchTests(unittest.TestCase):
         self.assertNotIn("2001-02", text)
         return text
 
+    def test_two_module_kinds_count_independent_directions(self):
+        panel = "BP_Module_Rotator_Solar_Panel_Level2_New_C"
+        wind = "BP_Module_WindTurbine_Small_C"
+        a = [f"build4 native result {panel}"] * 7
+        a += [f"build4 sent {panel} frame=BP_Boat_Barge_C mount=V"] * 5
+        a += [f"build4 registered {wind}"] * 3
+        b = [f"build4 registered {panel}"] * 5
+        b += [f"build4 native result {wind}", f"build4 sent {wind} frame=BP_Boat_Barge_C mount=R"] * 3
+        self.raw.write_bytes(log(*a))
+        self.archive(log(*b, hour=1))
+        text = self.run_tool(self.raw, self.zip)
+        left, right = text.split("Журнал 2")
+        for part, kind, results in ((left, "Солнечные панели ур. 2", (7, 5, 0)),
+                                    (left, "Малые ветряки", (0, 0, 3)),
+                                    (right, "Солнечные панели ур. 2", (0, 0, 5)),
+                                    (right, "Малые ветряки", (3, 3, 0))):
+            self.assertIn(f"{kind} — местный результат {results[0]}, отправка {results[1]}, "
+                          f"регистрация от напарника {results[2]}.", part)
+        self.assertEqual(text.count("350 мс"), 2)
+        self.assertEqual(text.count("роль не определена"), 2)
+        self.assertEqual(text.count("Признаки версии ST7 не найдены"), 2)
+        self.assertNotIn("BP_Module_", text)
+        self.assertNotIn("Требуют внимания", text)
+
+    def test_module_legacy_exact_lines_and_complete_records_only(self):
+        wind = "BP_Module_WindTurbine_Small_C"
+        valid = f"build4 sent {wind} frame=world mount="
+        noise = [valid + MARKER, f"build4 registered {wind} {MARKER}", valid + "X",
+                 f"build4 native result {wind}2", f"build4 registered {MARKER}",
+                 f"build4 sent {wind} frame={MARKER} mount=V", "prefix " + valid]
+        self.raw.write_bytes(log(START, *noise) + log(valid).rstrip(b"\n"))
+        self.assertNotIn("строк build4", self.run_tool(self.raw))
+        self.raw.write_bytes(log(START, valid, *noise, valid).replace(b"\n", b"\r\n"))
+        text = self.run_tool(self.raw)
+        self.assertIn("Малые ветряки — местный результат 0, отправка 2, регистрация от напарника 0.", text)
+        self.assertNotIn("Солнечные панели", text)
+        self.assertEqual(text.count("350 мс"), 1)
+        self.assertNotIn("Признаки версии ST7 не найдены", text)
+
     def test_two_roles_two_clocks_no_pair_inference(self):
         example = "7" * 17
         self.raw.write_bytes(b"\xef\xbb\xbf" + log(

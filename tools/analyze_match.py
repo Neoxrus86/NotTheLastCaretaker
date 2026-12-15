@@ -218,7 +218,34 @@ STATES = {
 }
 
 
+# build4 text is also emitted by older releases. Never carry a raw class
+# name into the counters, even when reading a log with unknown modules.
+MODULE_LINES = {}
+for _key, _class in (("panel", "BP_Module_Rotator_Solar_Panel_Level2_New_C"),
+                     ("wind", "BP_Module_WindTurbine_Small_C")):
+    MODULE_LINES[f"build4 native result {_class}"] = _key + "_result"
+    MODULE_LINES[f"build4 registered {_class}"] = _key + "_registered"
+    for _frame in ("world mount=", "BP_Boat_Barge_C mount=", "BP_Boat_Barge_C mount=V",
+                   "BP_Boat_Barge_C mount=R"):
+        MODULE_LINES[f"build4 sent {_class} frame={_frame}"] = _key + "_sent"
+
+
+def module_lines(counts):
+    rows = []
+    for key, label in (("panel", "Солнечные панели ур. 2"), ("wind", "Малые ветряки")):
+        made, sent, received = (counts[key + suffix] for suffix in ("_result", "_sent", "_registered"))
+        if made or sent or received:
+            rows.append(f"  {label} — местный результат {made}, отправка {sent}, "
+                        f"регистрация от напарника {received}.")
+    if rows:
+        rows.append("  Это числа строк build4 по файлу. Отправка и регистрация могут не попасть в журнал "
+                    "из-за интервала 350 мс. Разница счётчиков не доказывает потерю построек.")
+    return rows
+
+
 def category(message):
+    if message in MODULE_LINES:
+        return MODULE_LINES[message]
     if message in EXACT:
         return EXACT[message]
     if message.startswith("clock ") and (tick := CLOCK_OWNER.fullmatch(message)):
@@ -832,6 +859,7 @@ def report(number, counts, last):
         lines.append(f"  Замедление местных часов воды — записей {counts['local_clock']}, "
                      f"из них с отметкой паузы {counts['local_clock_paused']}. "
                      f"Наибольшее отставание за один замер {counts['local_clock_peak']} мс.")
+    lines.extend(module_lines(counts))
     lines.append(hull_report(counts))
     if counts["sparse_windows"]:
         lines.append(sparse_report(counts))
