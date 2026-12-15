@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import re
 
+from . import stages
+
 # Values are emitted by coop_diag.lua. Reject other text instead of showing
 # it to the user. Stable names supplied by the game are never required.
 DOMAINS = frozenset("session save chest cargo recycle xp night water boat cable "
@@ -172,6 +174,7 @@ class Session:
     _hashes: bytearray = field(default_factory=bytearray, repr=False)
     last_window: int = 0
     perf_partial: set[str] = field(default_factory=set, repr=False)
+    stage_windows: Counter = field(default_factory=Counter, repr=False)
     _day: str | None = field(default=None, repr=False)
     _clock: str | None = field(default=None, repr=False)
 
@@ -247,6 +250,9 @@ class Session:
                 # A late collision with a non-event may contradict a merged
                 # statistic or its closing window. Earlier sums cannot be split.
                 self.metrics.clear()
+                # Withdraw the stage coverage with its totals. Otherwise a
+                # repeated record can leave a denominator and no measurements.
+                self.stage_windows[False] += self.stage_windows.pop(True, 0)
                 self.flag("withdrawn", n)
             if ((prev is not None and (prev.domain, prev.op) == ("session", "version"))
                     or b.startswith("event session version ")):
@@ -329,12 +335,16 @@ class Session:
                 self.flag("incomplete", n)
             if any(domain in ("perf", "water") for domain, _ in self.pending_metrics):
                 self.check_timings()
+            detail = stages.check_window(self.pending_metrics,
+                                         invalid or failed or reason == "clock" or "perf" in self.pending_limits)
             check(len(self.metrics.keys() | self.pending_metrics.keys()) <= MAX_METRICS)
             for key, v in self.pending_metrics.items():
                 existing = self.metrics.get(key)
                 check(existing is None or (existing.low is None) == (v.low is None))
             for key, v in self.pending_metrics.items():
                 self.metrics.setdefault(key, Metric()).merge(v)
+            if detail is not None:
+                self.stage_windows[detail] += 1
             self.windows += 1
             self.last_window = n
             self.final = reason in {"change", "stop"}

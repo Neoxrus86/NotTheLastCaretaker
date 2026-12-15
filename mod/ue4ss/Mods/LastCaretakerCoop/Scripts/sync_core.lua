@@ -1389,13 +1389,17 @@ end
 function C:tick()
   local now = self.api.now()
   self:flushItems(now)
+  D.stage(4)
   self:poll(60, now)
+  D.stage(5)
   self:tickDoors(now)
   self:tickPlats(now)
   self:tickDeferred(now)
   self:tickLevers(now)
   self:pollHand()
+  D.stage(6)
   self:pollSocks(60, now)
+  D.stage(7)
   self:tickMooring(now)
   if self.dropAt and now >= self.dropAt then
     local key = self.dropKey
@@ -1404,8 +1408,11 @@ function C:tick()
   end
   self:doLinks(now)
   self:tickShapes(now)
+  D.stage(8)
   self:moves(now)
+  D.stage(9)
   self:tickMods(now)
+  D.stage(10)
   if now >= self.nextSpawnTry then
     self.nextSpawnTry = now + (next(self.newQ) and 0.2 or 1)
     local nextDue=now+1
@@ -1434,6 +1441,7 @@ function C:tick()
     self.nextSpawnTry=math.min(self.nextSpawnTry,nextDue)
   end
   self.cargo:retry(self, now)
+  D.stage(11)
 end
 
 return C

@@ -2801,9 +2801,11 @@ function ma.npcPose(a,key)
     local nearest=math.min(dist(l.X,l.Y,l.Z),W.peer4:interest(l,now))
     -- An NPC following a diver can be out of range of the host's boat.
     if nearest>35000 then return end
+    local canSample=key and key:match("^%-?%d+:BP_NPC_Shark_C$") and enemies and core.connected
+    if nearest>22000 and not canSample then return end
     local rot=a:K2_GetActorRotation()
     local shark
-    if key and key:match("^%-?%d+:BP_NPC_Shark_C$") and enemies and core.connected then
+    if canSample then
       shark=try(W.shark6.sample,W.shark6,a,key,world,enemies.motion,now,rot)
     end
     if not shark and nearest>22000 then return end
@@ -3103,10 +3105,11 @@ function W.extras(now)
     floatNext = now + 0.2
     for _, f in pairs(floaters) do
       if ok(f.a) and not dying(f.a) then
-        local l, r = f.a:K2_GetActorLocation(), f.a:K2_GetActorRotation()
+        local l = f.a:K2_GetActorLocation()
         if dist(l.X, l.Y, l.Z) < SPAWN_RADIUS then
           local q = f.sent
           if not q or math.abs(q.X - l.X) + math.abs(q.Y - l.Y) + math.abs(q.Z - l.Z) > 4 or now - f.t > 3 then
+            local r = f.a:K2_GetActorRotation()
             f.sent, f.t = { X = l.X, Y = l.Y, Z = l.Z }, now
             W.send(string.format("f\t%s\t%.1f\t%.1f\t%.1f\t%.2f\t%.2f\t%.2f", f.key, l.X, l.Y, l.Z, Rot.p(r), Rot.w(r), Rot.r(r)))
           end
@@ -4583,9 +4586,12 @@ function W.tick(p, w, onPeer, vehicle)
   if not Net.connected then core:setConnected(false); return end
   if core.connected then try(W.resumeCargo,now)
   elseif now-since<28 then try(W.observeCargo,now) end
+  D.stage(1)
   try(core.build.tick,core.build,now)
+  D.stage(2)
   try(W.fab4.tick, W.fab4, now, world, pawn, core.connected, try(avatar))
   try(W.peer4.tick, W.peer4, now, world, pawn, try(avatar), Net.role == "H", core.connected)
+  D.stage(3)
   core:tick()
   try(W.recycler7.tick,W.recycler7,now)
   try(W.printer6.tick,W.printer6,now,Net.connected and enemies.epoch or nil,world)
@@ -4613,10 +4619,12 @@ function W.tick(p, w, onPeer, vehicle)
   try(W.watch5.tick,W.watch5,enemies,os.clock(),world,core.connected and Net.connected and Net.role=="C",W.peer4.last or W.peer4.timerBeat)
   D.phase(5) -- creatures and swarm
   try(W.extras, now)
+  D.stage(12)
   if core.connected then
     try(W.inputs6.tick,W.inputs6,now,world,pawn,W.fab4.actors)
     try(W.chests.tick,W.chests,now)
     if Net.connected then try(W.deckBoxes6.tick,W.deckBoxes6,os.clock()) end
+    D.stage(13)
     try(W.profile6.tick,W.profile6,os.clock(),Net.role,W.chests)
     try(W.quests.tick,W.quests,now,W.controller)
     if Net.connected then
@@ -4628,12 +4636,15 @@ function W.tick(p, w, onPeer, vehicle)
       end
     end
     if Net.connected and not W.profile6.ticket then try(W.xp7.tick,W.xp7,os.clock(),W.controller,world,W.fab4.sentHands) end
+    D.stage(14)
     try(boxes.tick, boxes, now)
+    D.stage(15)
     try(boats.tick, boats, os.clock())
     try(power.tick, power, os.clock())
     if power.meter and Net.connected and not W.profile6.ticket then
       pcall(power.meter.tick,power.meter,now,world,moduleClass,boats.boats.BP_Boat_Barge_C,byAddr,power.mods)
     end
+    D.stage(16)
   end
   if core.connected and ok(pawn) then
     try(Gear.scan, pawn, now, Net.send)
@@ -4647,6 +4658,7 @@ function W.tick(p, w, onPeer, vehicle)
     W.frame()
     lastFrame = 0
   end
+  D.stage(17)
   moveHeld(os.clock())
   sweepCables(now)
   if core.connected and Net.connected then

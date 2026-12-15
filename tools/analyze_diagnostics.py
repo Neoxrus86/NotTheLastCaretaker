@@ -10,10 +10,13 @@ else:
     from diag7 import records, report
 
 
-USAGE = """python tools/analyze_diagnostics.py [--minute H@01:46 | --at H@01:52:28 | --around C#165] <log|zip> [<log|zip>]
+USAGE = """python tools/analyze_diagnostics.py [--minute H@01:46 [--domain save [--after 120]] | --at H@01:52:28 | --around C#165] <log|zip> [<log|zip>]
 H — хост, C — гость. Нужны исходный UE4SS.log, копия diag7 или ZIP лаунчера.
 Время местное для указанной стороны. Номер записи указан в поле n.
 --minute показывает одну минуту выбранной стороны, без общей сводки.
+--domain выбирает раздел этой минуты. До 12 событий по порядку номеров.
+--after N продолжает тот же раздел строго после номера N.
+Разделы — """ + ", ".join(sorted(records.DOMAINS)) + """.
 Файлы только читаются. Для журналов без diag7 используйте tools/analyze_match.py."""
 
 
@@ -27,12 +30,16 @@ def main(args):
         return 0
     focus = None
     if args and args[0] in ("--at", "--around", "--minute"):
+        count = 2
+        if args[0] == "--minute" and len(args) > 2 and args[2] == "--domain":
+            count = 6 if len(args) > 4 and args[4] == "--after" else 4
         try:
-            focus = report.selector(*args[:2])
-        except (TypeError, ValueError):
+            focus = report.selector(*args[:2], domain=args[3] if count >= 4 else None,
+                                    after=args[5] if count == 6 else None)
+        except (IndexError, TypeError, ValueError):
             print(USAGE)
             return 2
-        args = args[2:]
+        args = args[count:]
     if len(args) not in (1, 2) or any(s.startswith("--") for s in args):
         print(USAGE)
         return 2

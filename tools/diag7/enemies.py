@@ -54,6 +54,51 @@ def _valid(role, op, args):
             and (args[5] != 3 or args[2] > 0 and args[6] <= 115))
 
 
+def _binary(v):
+    if v is None:
+        return None
+    n, hits, low, high = v.count, v.total, v.low, v.high
+    if (any(type(x) is not int for x in (n, hits, low, high))
+            or n < 1 or not 0 <= hits <= n
+            or low != int(hits == n) or high != int(hits > 0)):
+        return None
+    return n, hits
+
+
+def _steps(metrics):
+    """Use only C and only internally complete partitions in the received windows."""
+    guest = metrics.get("C", {})
+    names = ("step_trial", "step_back", "step_kept", "step_other",
+             "step_alone", "step_repeat", "step_skip")
+    data = {name: _binary(guest["night", name]) for name in names if ("night", name) in guest}
+    if not data:
+        return None
+    incomplete = "Данные о шагах C неполны. Доля возвратов неизвестна"
+    if None in data.values():
+        return incomplete
+
+    skipped, other = data.pop("step_skip", (0, 0))
+    parts = []
+    if data:
+        trial, attempts = data.get("step_trial", (0, 0))
+        back, kept, rest, alone, repeated = (data.get(name, (0, 0)) for name in names[1:6])
+        # One result belongs to both partitions. An omitted category can be
+        # inferred empty only if the other categories account for every trial.
+        if (not trial or sum(m[0] for m in (back, kept, rest)) != trial
+                or alone[0] + repeated[0] != trial or repeated[0] > attempts
+                or sum(m[1] for m in (back, kept, rest)) != alone[1] + repeated[1]):
+            return incomplete
+        parts.append(f"В доступных замерах C на следующем кадре у начала шага {back[0]}/{trial}, "
+                     f"у расчётной точки {kept[0]}/{trial}")
+        parts.append(f"После чтения мод повторил попытку в {attempts}/{trial} случаях")
+        gains = [f"{name} {m[1]}/{m[0]}" for name, m in
+                 (("без новой записи мода", alone), ("с повторной записью", repeated)) if m[0]]
+        parts.append("К следующему снимку сближение более чем на 10 см " + ", ".join(gains))
+    if skipped:
+        parts.append(f"Исключено замеров C {skipped}, из них с другой командой до чтения {other}")
+    return ". ".join(parts)
+
+
 def summarize(events, metrics) -> list[str]:
     """Return at most seven short lines. References are local journal positions."""
     seen = {"H": Counter(), "C": Counter()}
@@ -196,14 +241,10 @@ def summarize(events, metrics) -> list[str]:
     def lamp_total(role):
         # Each transition into state 1 contributes one binary sample before
         # the event quota. H observes the remote lamp, C its own.
-        v = metrics.get(role, {}).get(("night", "lamp_on_peer"))
-        if v is None:
+        score = _binary(metrics.get(role, {}).get(("night", "lamp_on_peer")))
+        if score is None:
             return None
-        n, peer, low, high = v.count, v.total, v.low, v.high
-        if (any(type(x) is not int for x in (n, peer, low, high))
-                or n < 1 or not 0 <= peer <= n
-                or low != int(peer == n) or high != int(peer > 0)):
-            return None
+        n, peer = score
         return peer if role == "H" else n - peer
 
     prepared, applied = lamp_total("C"), lamp_total("H")
@@ -352,6 +393,13 @@ def summarize(events, metrics) -> list[str]:
             lines[near_line] += " " + compact + "."
         else:
             add(text, label)
+
+    step_text = _steps(metrics)
+    if step_text:
+        if len(lines) >= 6:
+            lines[near_line if near_line is not None else -1] += " " + step_text + "."
+        else:
+            add(step_text)
 
     categories = (("cut_focus", "наблюдение"), ("cut_life", "состояние"),
                   ("cut_gap", "пауза"), ("cut_lamp", "фонарь"),

@@ -535,8 +535,18 @@ function View:water(slot,stamp)
     if type(area)=="number" and area%1==0 and area>=0 and area<=1000000 then return area end
   end)
 end
-local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin,initial,area,approach)
+local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,origin,initial,area,approach,note)
   local r = self.refs[slot]
+  local q=r and r.frameNote
+  if q and not q.bad then
+    -- An intervening command, including a duplicate attempt in the same
+    -- frame, must never pass for an independent observation.
+    if q.index~=r.idx or r.lost or q.writing then q.bad=true
+    elseif q~=note or q.life~=stamp or not origin or not velocity or approach
+        or not q.second and (q.frame<1 or q.frame>2 or q.entered==q.frame) then
+      q.bad,q.interrupted=true,not q.second and q.output~=nil
+    else q.entered=q.frame end
+  end
   if not r or r.kind ~= kind or current(r.h,self.wid) ~= r.id then return false end
   if stamp and not self:sameLife(slot,stamp) then return false end
   if keyAt(r.h.ActiveParticles,r.idx) ~= r.pk then
@@ -565,6 +575,10 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,orig
   if not (finite(x) and finite(y) and finite(z)) then return false end
   local l = position(p.Location)
   if not l then return false end
+  if q and not q.bad then
+    if q.index~=r.idx or r.lost then q.bad=true
+    elseif q.frame==2 and not q.second then q.second=l end
+  end
   local dx,dy,dz = x-l.x,y-l.y,z-l.z
   local dist = math.sqrt(dx*dx+dy*dy+dz*dz)
   local v = p.Velocity
@@ -593,14 +607,20 @@ local function checked(self,slot,kind,remove,x,y,z,stamp,step,velocity,mate,orig
       if r.lost or p.bSleeping~=false or (l.x-approach.x)^2+(l.y-approach.y)^2+(l.z-approach.z)^2>1 then return false end
       at,speed=Motion.approach(l,{x=x,y=y,z=z},step,self.origin,mate)
     else
+      if q and q.second then q.retry=true end
       at,speed=Motion.step(l,{x=x,y=y,z=z},step,velocity,origin or self.origin,mate,origin~=nil)
     end
     if not at then return false end
+    if q and q.second then q.writing=true end
     local loc=p.Location
     loc.X,loc.Y,loc.Z=at.x,at.y,at.z
     v.X,v.Y,v.Z=speed.x,speed.y,speed.z
     -- One-frame movement gate. The native Night update clears this itself.
     if origin then p.bSleeping=true end
+    if q and not q.bad then
+      if q.second then q.wrote,q.writing=true,nil
+      else q.input,q.output,q.origin=l,at,origin end
+    end
     return true
   end
   -- Only a particle created by this guest for a verified host birth can
@@ -640,9 +660,9 @@ function View:frameOrigin(world,pawn)
     return position(pawn:K2_GetActorLocation())
   end
 end
-function View:drive(slot,stamp,p,step,velocity,mate,origin)
+function View:drive(slot,stamp,p,step,velocity,mate,origin,note)
   if not stamp or not velocity then return false end
-  return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,step,velocity,mate,origin)==true
+  return safe(checked,self,slot,NIGHT,false,p.x,p.y,p.z,stamp,step,velocity,mate,origin,nil,nil,nil,note)==true
 end
 function View:approach(slot,stamp,from,p,step,mate)
   if not stamp or not from or not p then return false end

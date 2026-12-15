@@ -279,10 +279,12 @@ def _chest(h, c):
             return "pair", r[4]
 
 
-def summarize(events) -> list[str]:
+def summarize(events, guarded=False, proof=None) -> list[str]:
     """No shared timeline. Within each role require one uninterrupted, unambiguous chain."""
     rows, checks = defaultdict(list), defaultdict(list)
+    additional = defaultdict(list)
     slots, last_slot = {}, 0
+    confirmed, omitted = [], 0
     counts, peaks, examples = Counter(), {}, {}
     blocked, sent, runs, latest = set(), defaultdict(set), set(), {}
 
@@ -299,6 +301,11 @@ def summarize(events) -> list[str]:
                                 and len(e.args) == 2 and e.args[1] == 4):
                 latest.pop(e.role, None)
             continue
+        if guarded and domain == "chest" and op in ("receipt_only", "e_recheck", "relay_wait", "relay", "reopen"):
+            if e.args and e.args[0] > 0:
+                additional[e.args[0]].append(e)
+            else:
+                blocked.add(("chest", 0))
         spec = {"save": _SAVE, "chest": _CHEST}.get(domain, {}).get(op)
         if not spec:
             continue
@@ -337,7 +344,7 @@ def summarize(events) -> list[str]:
                 example(e)
         elif op == "h_slot":
             latest.pop("H", None)
-            slots[v[0]] = e if v[0] > last_slot else None
+            slots[v[0]] = e if v[0] > last_slot and v[0] not in slots else None
             last_slot = max(last_slot, v[0])
         elif op == "h_check":
             latest["H"] = v[0]
@@ -388,11 +395,34 @@ def summarize(events) -> list[str]:
         result = None
         if len(runs) == 1 and (domain, k) not in blocked and (domain, 0) not in blocked:
             result = _profile(h, c, checks, slots) if domain == "save" else _chest(h, c)
+            if result and guarded:
+                # Include the initiating slot/check or a receipt-only retry,
+                # even if the final replies themselves look unambiguous.
+                if domain == "save":
+                    attempt = h[-1].args[0]
+                    more = checks[attempt] + ([slots[attempt]] if attempt in slots else [])
+                else:
+                    more = additional.get(k, [])
+                if not proof or not proof.same(group + more):
+                    result = None
         if not result:
             counts[domain+"_gap"] += 1
             example(group[0])
             continue
         counts[result[0]] += 1
+        if guarded and proof and result[0] in ("manual", "auto"):
+            # Only an explicit validated h_slot can name a save. c_store 2
+            # means that the identical profile was already on disk.
+            slot = slots.get(h[-1].args[0])
+            if slot and (refs := proof.markers(slot)):
+                stored = "записан и перечитан" if c[1].args[1] == 1 else "совпал с уже сохранённым"
+                repeat = f", повтор C#{c[3].n}" if len(c) == 4 else ""
+                confirmed.append(f"READY H#{refs[0]} и C#{refs[1]} · H#{slot.n} слот {slot_label(slot.args[1])} · "
+                                 f"C#{c[1].n} профиль гостя {stored} · ответ C#{c[2].n}{repeat}, "
+                                 f"у хоста подтверждение H#{h[-1].n}.")
+                if len(confirmed) > 3:
+                    confirmed.pop(1)
+                    omitted += 1
         if result[0] in ("deny", "skip"):
             example(h[-1])
         labels = ("H до ответа по профилю", "C до решения по профилю") if domain == "save" else ("C до ответа по ящику",)
@@ -406,6 +436,9 @@ def summarize(events) -> list[str]:
                    f"проверок H без видимого запроса {n['no_offer']}, отдельно ротаций {n['rotation']}.")
         out.append(f"Полные цепочки профиля с подтверждением — ручные {n['manual']}, авто {n['auto']}. "
                    f"С пропуском {n['skip']}, неполных или спорных {n['save_gap']}.")
+    if omitted:
+        confirmed[0] += f" Пропущено промежуточных подтверждений в списке — {omitted}."
+    out.extend(confirmed)
     if n["expired"] or n["cut"]:
         out.append(f"Профиль — истечений срока {n['expired']}, прерванных этапов {n['cut']}.")
     if n["baseline"] or n["changed"]:

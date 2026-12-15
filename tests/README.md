@@ -57,7 +57,7 @@ launcher sources. Keep real journals and saves out of Git.
 Use Python 3 and Lua 5.4 through Lupa. From the repository root, the following
 commands select the release and run individual regressions or the entire set.
 
-    python tests/sync/run.py --expect E6FE824B
+    python tests/sync/run.py --expect 8207205C
     python tests/sync/run.py --suite startup_chest_spec.lua
     python tests/sync/run.py --suite cargo7_spec.lua
     python tests/sync/run.py --suite night_sparse_spec.lua
@@ -66,6 +66,17 @@ commands select the release and run individual regressions or the entire set.
     python tests/sync/run.py --suite profile_spec.lua
     python tests/sync/run.py --suite diag7_perf_spec.lua
     python tests/sync/run.py --suite cargo7_parent_gap_spec.lua
+    python tests/sync/run.py --suite water_late_spec.lua
+    python tests/sync/run.py --suite night_frame_spec.lua
+    python tests/sync/run.py --suite night_frame_budget_spec.lua
+    python tests/sync/run.py --suite rotation_reads_spec.lua
+    python tests/sync/run.py --suite diag7_stages_spec.lua
+    python tests/sync/run.py --suite world_session_spec.lua
+    python tests/sync/test_diag7_minute.py
+    python tests/sync/test_diag7_rounds.py
+    python tests/sync/test_diag7_rounds_extra.py
+    python tests/sync/test_diag7_checkpoint_rows.py
+    python tests/sync/test_diag7_stages.py
     python tests/sync/test_diag7_perf.py
 
 On Windows, run the packaging, save storage and read-only checker tests in a
@@ -90,8 +101,8 @@ blocked Check-Coop.ps1 under its existing policy, which was left in place.
 To verify the main archive against the Git index, place the ZIP and its
 `.sha256` file in a separate folder, then run these commands with your paths.
 
-    python tools/package.py --out PATH_TO_ARCHIVES --expect E6FE824B --verify
-    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect E6FE824B
+    python tools/package.py --out PATH_TO_ARCHIVES --expect 8207205C --verify
+    python tests/sync/run.py --scripts PATH_TO_EXTRACTED_SCRIPTS --expect 8207205C
 
 The wider check starts two hidden WPF windows and two loopback-only
 bridge processes. It simulates game state in Lua. A successful result

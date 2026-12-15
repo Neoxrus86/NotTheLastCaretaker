@@ -321,5 +321,56 @@ class NightReport(unittest.TestCase):
         self.assertIn("7,2 м у 1/1", self.output(data))
 
 
+    def test_guest_step_partitions(self):
+        values = stats(step_trial=Metric(11, 10, 0, 1), step_back=Metric(6, 1, 0, 1),
+                       step_kept=Metric(4, 4, 1, 1), step_other=Metric(1, 0, 0, 0),
+                       step_repeat=Metric(9, 4, 0, 1), step_alone=Metric(2, 1, 0, 1),
+                       step_skip=Metric(3, 2, 0, 1))
+        text = self.output(C=values)
+        for expected in ("у начала шага 6/11", "у расчётной точки 4/11", "10/11",
+                         "без новой записи мода 1/2", "с повторной записью 4/9",
+                         "Исключено замеров C 3", "до чтения 2"):
+            self.assertIn(expected, text)
+        self.assertEqual(self.output(H=values), "")
+        for key in ("step_alone", "step_back", "step_trial", "step_kept", "step_other", "step_repeat"):
+            partial = values.copy()
+            del partial["night", key]
+            text = self.output(C=partial, H=values)
+            self.assertIn("Доля возвратов неизвестна", text)
+            self.assertNotIn("6/11", text)
+
+    def test_step_validation(self):
+        values = stats(step_trial=Metric(2, 2, 1, 1), step_kept=Metric(2, 1, 0, 1),
+                       step_repeat=Metric(2, 1, 0, 1))
+        self.assertIn("у начала шага 0/2", self.output(C=values))
+        for key, bad in (("step_trial", Metric(2, 1, 0, 1)),
+                         ("step_repeat", Metric(2, 2, 1, 1)),
+                         ("step_kept", Metric(2, 3, 1, 1)),
+                         ("step_other", Metric(1, 0, 0, 1)),
+                         ("step_skip", Metric(0, 0, 0, 0)),
+                         ("step_back", Metric(1, True, 1, 1)),
+                         ("step_trial", Metric(1, 1))):
+            self.assertIn("Доля возвратов неизвестна", self.output(C={**values, ("night", key): bad}))
+
+    def test_skips_and_older_recorders(self):
+        text = self.output(C=stats(step_skip=Metric(8, 1, 0, 1)))
+        self.assertIn("Исключено замеров C 8", text)
+        self.assertNotIn("у начала", text)
+        self.assertNotIn("шаг", self.output(C=stats(death=7, removed=4)))
+        self.assertEqual(self.output(C=stats()), "")
+        self.assertEqual(self.output(), "")
+
+    def test_steps_with_all_lines(self):
+        data = (event("C", 1, "lamp", 1, 1, 0),
+                event("C", 2, "focus", 9, 2, 51, 15, 2, 495, 420, 4),
+                event("C", 3, "scope", 9, 51, 15, 776, 7, 1, 0, 4))
+        text = self.output(data, C=stats(death=3, removed=2, pause=1, claim=1,
+                                          step_trial=Metric(1, 1, 1, 1),
+                                          step_back=Metric(1, 0, 0, 0),
+                                          step_repeat=Metric(1, 0, 0, 0)))
+        self.assertIn("у начала шага 1/1", text)
+        self.assertIn("7,2 м", text)
+
+
 if __name__ == "__main__":
     unittest.main()

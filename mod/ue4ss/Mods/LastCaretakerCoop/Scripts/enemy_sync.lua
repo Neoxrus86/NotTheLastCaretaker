@@ -133,6 +133,7 @@ function E:reset(host)
   self.heldTouch={}
   self.motion,self.driven,self.lastMotionScan,self.approaches={},0,nil,0
   self.advanceFrames,self.slowUntil=0,nil
+  self.frameNote=nil
   self.play,self.playAt,self.frameMoves,self.frameCount,self.frameCost=nil,nil,0,0,0
   self.readyAt,self.atB,self.postKill,self.confirmed=nil,nil,{},0
   self.residual,self.closeError,self.farError=newError(),newError(),newError()
@@ -1185,6 +1186,8 @@ function E:frame(now,world,pawn)
   local play=self.play
   local dt=now-(self.playAt or now-.016)
   self.playAt=now
+  local note=self.frameNote
+  if note and not note.second and not note.bad then Diag.stepFrame(self,note,now,dt) end
   -- When rendering misses the playback window, let the ordinary scan
   -- correct motion for a short period. Do not skip both paths.
   if play and dt>.085 then self.slowUntil=now+.65 end
@@ -1217,7 +1220,7 @@ function E:frame(now,world,pawn)
         end
       else
         local dest,velocity=Motion.target(self.motion,now,a.frameStep,a.prev,r,origin,mate)
-        if dest and self.v:drive(a.slot,a.stamp,dest,dt,velocity,mate,origin) then
+        if dest and self.v:drive(a.slot,a.stamp,dest,dt,velocity,mate,origin,note and note.id==id and note) then
           self.frameMoves=self.frameMoves+1
         end
       end
@@ -1459,6 +1462,7 @@ local function observeDescent(self,now,obs,id,q)
   return true
 end
 function E:follow(now,obs,rows)
+  if self.frameNote then Diag.finishStep(self,now,obs) end
   local budget=frameSlots(self,now,obs,rows)
   self.play=nil
   self:prune(now)

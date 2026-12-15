@@ -156,6 +156,43 @@ local function pair(digit)
   return h,g,linked(h,g,0)
 end
 
+-- Only the local bridge increments its link, but the validated round pair
+-- advances on both sides. No individual game or challenge is logged.
+do
+  local h,g,t=pair()
+  local function check(a,n,x,y)
+    local count,ready,found=0,false
+    for _,line in ipairs(a.logs) do
+      if line:find(" diag7 ",1,true) then
+        for _,raw in ipairs({a.token.instance,a.token.peerInstance,a.token.nonce,a.token.echo}) do
+          assert(not line:find(raw,1,true))
+        end
+        if line:match(" event session transition %d 3\n$") then ready=true end
+        if line:find(" event session ready_pair ",1,true) then
+          local u,v,p,q=line:match(" event session ready_pair (%d+) (%d+) (%d+) (%d+)\n$")
+          assert(ready and u and p~=q and tonumber(p)>0 and tonumber(q)>0)
+          count,ready=count+1,false
+          if count==n then
+            assert(tonumber(u)==x and tonumber(v)==y)
+            found=p.."/"..q
+          end
+        end
+      end
+    end
+    assert(found and count==n)
+    return found
+  end
+  local joint=check(h,1,1,1)
+  assert(joint==check(g,1,1,1))
+  for i,a in ipairs({h,g}) do
+    a.b:online(false)
+    a.b:online(true)
+    for _=1,45 do t=t+.1; cycle(h,g,t) end
+    assert(h:ready() and g:ready() and h.b.link==4 and g.b.link==i)
+    assert(check(h,i+1,2,i)==joint and check(g,i+1,2,i)==joint)
+  end
+end
+
 -- The header alone, a truncated record, an unverified slot or a manual
 -- world entered without a fresh autoload cannot start gameplay.
 for _,role in ipairs({"H","C"})do

@@ -3,7 +3,7 @@
 local D={}
 local V=1
 local LIMIT=2147483647
-local NAMES={phone=40,quest=40,chest=40,build=72,boat=48,save=40,water=32,night=36}
+local NAMES={phone=40,quest=40,chest=40,build=72,boat=48,save=40,water=32,night=40}
 local INTERVAL=30000
 local BURST=320
 local permit={
@@ -191,7 +191,8 @@ local function balance(...)
   s.balance=row
 end
 function D.balance(...)protected(balance,...) end
-local function metric(measure,name,k,x)
+local reserve={}
+local function metric(measure,name,k,x,owner)
   local s=active
   if not s or writing then return end
   if not measure and x==nil then x=1 end
@@ -200,7 +201,12 @@ local function metric(measure,name,k,x)
   local g=count(s,name)
   local v=g.values[k]
   if not v then
-    if #g.order>=(NAMES[name] or 24) then return drop(s,g,true) end
+    -- Do not crowd out the original 24 general perf metrics. Only the
+    -- private fixed breakdown can use these extra slots.
+    if rawequal(owner,reserve) then
+      if (g.reserved or 0)>=14 then return drop(s,g,true) end
+      g.reserved=(g.reserved or 0)+1
+    elseif #g.order-(g.reserved or 0)>=(NAMES[name] or 24) then return drop(s,g,true) end
     g.order[#g.order+1]=k
     v={sum=0,n=0,measure=measure}
     g.values[k]=v
@@ -286,7 +292,7 @@ local function begin(kind,now)
   local p=s.timing or {}
   if not t or p.kind or p.last and t<p.last then cut(s);return end
   s.timing=p
-  p.kind,p.at,p.i,p.fault=kind,t,0,false
+  p.kind,p.at,p.i,p.fault,p.j=kind,t,0,false,0
   return p
 end
 local function phase(i)
@@ -297,6 +303,38 @@ local function phase(i)
   p[i],p.i=t,i
 end
 local function sample(name,value) metric(true,"perf",name,value) end
+-- Optional subspans of actors and tail. A missing mark invalidates only
+-- these details, never the original coarse spans. Reuse one array per link.
+local function stage(i)
+  local p=active and active.timing
+  if not p or p.kind~=1 or writing or p.fault or p.j<0 then return end
+  local phaseIndex=i<=11 and 3 or 5
+  if p.i~=phaseIndex or i~=p.j+1 or i>17 then p.j=-1;return end
+  local t=micros(clock())
+  local q=p.detail or {}
+  if not t or t<p[phaseIndex] or i>1 and t<q[i-1] then p.j=-1;return end
+  p.detail,q[i],p.j=q,t,i
+end
+function D.stage(i)protected(stage,i) end
+local function part(name,value)metric(true,"perf",name,value,reserve)end
+local function detail(p,b)
+  local q=p.detail
+  if p.j~=17 or q[11]>p[4] or q[17]>b then return end
+  part("a_build_us",q[2]-q[1]+q[10]-q[9])
+  part("a_cargo_us",q[1]-p[3]+q[4]-q[3]+q[9]-q[8]+q[11]-q[10])
+  part("a_poll_us",q[5]-q[4])
+  part("a_device_us",q[6]-q[5])
+  part("a_sockets_us",q[7]-q[6])
+  part("a_links_us",q[8]-q[7])
+  part("a_machines_us",q[3]-q[2]+p[4]-q[11])
+  part("t_extras_us",q[12]-p[5])
+  part("t_chests_us",q[13]-q[12])
+  part("t_profile_us",q[14]-q[13])
+  part("t_boxes_us",q[15]-q[14])
+  part("t_ship_us",q[16]-q[15])
+  part("t_gear_us",q[17]-q[16])
+  part("t_finish_us",b-q[17])
+end
 local function rare(s,key,t)
   if s[key] and t>=s[key] and t-s[key]<10000000 then return false end
   s[key]=t
@@ -320,6 +358,7 @@ local function stages(s,p,total,a,b)
   if total>=40000 and rare(s,"partsAt",p.last) then
     D.event("perf","parts",total,b-a,init,queue,rx,actors,swarm,tail)
   end
+  detail(p,b)
 end
 local function leave(p,kind,ok,now,a,b)
   local s=active

@@ -5,9 +5,10 @@ from collections import Counter
 from itertools import chain
 import re
 
-from . import build_power, cargo_recycle, enemies, minute, progress, save_chest, weather
+from . import build_power, cargo_recycle, enemies, minute, progress, rounds, save_chest, weather
 from .vocabulary import OPERATIONS, SOURCES
 from .records import PERF_SPLITS, perf_partition
+from . import stages
 
 STATES = ("START", "LOADING", "WAITING", "READY", "PAUSED", "BLOCKED",
           "BAD_SAVE", "WORLD_CHANGED", "PEER_CHANGED", "REUSED")
@@ -26,9 +27,11 @@ AROUND = re.compile(r"([HC])#([1-9][0-9]{0,11})")
 BUILD = 701
 
 
-def selector(option, value):
+def selector(option, value, *, domain=None, after=None):
     if option == "--minute":
-        return minute.select(value)
+        return minute.select(value, domain, after)
+    if domain is not None or after is not None:
+        raise ValueError
     match = (AT if option == "--at" else AROUND).fullmatch(value)
     if not match:
         raise ValueError
@@ -245,6 +248,7 @@ def timing(s):
             lines.append(f"Включая загрузку, среднее / максимум в мс (замеров) — {cost}.")
     if version(s) == BUILD:
         lines.extend(_breakdown(s))
+        lines.extend(stages.summarize(s))
         if "water" in s.perf_partial:
             lines.append("Для сравнения игровых часов с таймером исключены окна с неполными парами.")
     data = [sample("avatar", "pose_gap_ms", "интервал поз, мс"),
@@ -345,10 +349,22 @@ def section(sessions, *, unreadable=False):
     if any(version(s) is None for s in sessions):
         lines.append("Разбор игровых действий отключён из-за неизвестного выпуска.")
         return lines
-    switched = any(s.segments > 1 for s in sessions)
-    if switched and len(sessions) > 1 and groups & {"cargo", "recycle"}:
-        lines.append("Была смена соединения. Для всего запуска, включая начало, парные подтверждения "
-                     "переносов и выхода измельчителя не сверялись. Ноль пар не означает потерю.")
+    guarded, proof = rounds.inspect(sessions, BUILD)
+    if proof:
+        h, c = proof.last
+        lines.append(f"Совпавших отрезков READY с закрытыми окнами — {proof.count}. "
+                     f"Последние общие отметки H#{h} и C#{c}.")
+    if guarded and len(sessions) > 1 and groups & {"build", "save", "chest"}:
+        lines.append("Заявки построек, профили и ящики сверены только внутри общих отрезков READY."
+                     if proof else "Без общих отметок READY парные цепочки построек, профилей и ящиков не проверялись.")
+    if guarded and len(sessions) > 1 and groups & {"cargo", "recycle"}:
+        if proof:
+            lines.append("Переносы и выход измельчителя сверены в пределах одного общего отрезка "
+                         "для каждого действия. Ноль пар не означает потерю.")
+        else:
+            lines.append("Нет однозначной пары отметок READY. Для всего запуска, включая начало, "
+                         "парные подтверждения переносов и выхода измельчителя не сверялись. "
+                         "Ноль пар не означает потерю.")
     # A missing event can conceal a second offer in a boundary sequence.
     # Individual applied observations remain usable with a gap elsewhere.
     check_boundary = not unreadable and not any(
@@ -356,9 +372,9 @@ def section(sessions, *, unreadable=False):
     # Domain readers interpret numeric field layouts only. Bound their output
     # independently. The CLI handles parse errors without echoing inputs.
     for domains, parser, extra in (
-            ({"save", "chest"}, save_chest, ()),
-            ({"cargo", "recycle", "cable"}, cargo_recycle, (switched,)),
-            ({"build"}, build_power, ()),
+            ({"save", "chest"}, save_chest, (guarded, proof)),
+            ({"cargo", "recycle", "cable"}, cargo_recycle, (guarded, proof)),
+            ({"build"}, build_power, (guarded, proof)),
             ({"phone", "quest", "xp"}, progress, (check_boundary,)),
             ({"night"}, enemies, (metrics,)),
             ({"boat", "water"}, weather, (metrics,))):
@@ -369,7 +385,7 @@ def section(sessions, *, unreadable=False):
 
 def render(journals, focus=None):
     """Return (printable summary, successful lookup). Takes one or two journals."""
-    if isinstance(focus, minute.Minute):
+    if isinstance(focus, (minute.Minute, minute.DomainMinute)):
         return minute.render(journals, focus, version, _detail)
     lines = ["Sync Test 7 · H — хост, C — гость. # — номер записи diag7."]
     single = len(journals) == 1
@@ -387,7 +403,7 @@ def render(journals, focus=None):
         selected = sessions if join else [s for s in sessions if s.role == focus[0]]
         if found and all(version(s) is not None for s in selected):
             events = tuple(chain.from_iterable(s.events for s in selected))
-            trail = cargo_recycle.trace(events, focus, any(s.segments > 1 for s in selected))
+            trail = cargo_recycle.trace(events, focus, *rounds.inspect(selected, BUILD))
             if trail:
                 lines += ["", "Предметы и измельчитель — ближайшие записи по каждой стороне."]
                 lines += trail[:5]

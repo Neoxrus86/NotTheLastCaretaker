@@ -8,7 +8,7 @@ import re
 
 from . import cargo_recycle as cargo
 from . import progress, save_chest
-from .records import Event, PERF_SPLITS
+from .records import DOMAINS, Event, PERF_SPLITS
 from .vocabulary import OPERATIONS
 
 MAX_ROWS = 12
@@ -60,17 +60,28 @@ class Minute(NamedTuple):
     clock: str
 
 
+class DomainMinute(NamedTuple):
+    role: str
+    clock: str
+    domain: str
+    after: int
+
+
 class _Mark(NamedTuple):
     event: Event
     text: str
     priority: int
 
 
-def select(value):
+def select(value, domain=None, after=None):
     m = _SELECTOR.fullmatch(value)
     if not m:
         raise ValueError
-    return Minute(*m.groups())
+    if domain is None and after is None:
+        return Minute(*m.groups())
+    if domain not in DOMAINS or (after is not None and not re.fullmatch(r"[1-9][0-9]{0,11}", after)):
+        raise ValueError
+    return DomainMinute(*m.groups(), domain, int(after) if after else 0)
 
 
 def _hands(rows, cuts):
@@ -128,15 +139,21 @@ def _hands(rows, cuts):
     return groups
 
 
-def _index(rows, session, reliable, supported, perf_detail):
-    """Collect candidate stages in sequence order. Return only literal captions."""
+_SAVE_DETAIL = {"h_check": "проверка записи", "h_send": "отправка запроса",
+                "c_wait": "запрос на проверке", "c_store": "решение о записи", "c_repeat": "повтор ответа"}
+
+
+def _index(rows, session, reliable, supported, perf_detail, flat=False):
+    """Use only fixed captions and checked save-slot labels, in sequence order."""
     verified, groups = set(), {}
-    if supported:
+    if supported and (not flat or any(e.domain in ("cargo", "recycle") for e in rows)):
         source = [e for e in session.events if e.domain in ("cargo", "recycle")]
         items = list(cargo._records(source))
         verified = {e.n for e in items}
         if reliable and len(source) == len(items):
-            groups = _hands(items, session.clock_breaks)
+            cuts = [e.n for e in session.events if e.domain == "session"
+                    and e.op in ("transition", "ready_pair", "ended")]
+            groups = _hands(items, sorted(session.clock_breaks + cuts))
 
     table = defaultdict(list)
     for e in rows:
@@ -147,6 +164,10 @@ def _index(rows, session, reliable, supported, perf_detail):
                  and ((e.domain, e.op) != ("xp", "balance") or bool(progress.balance(e)))
                  and (e.domain not in ("cargo", "recycle") or e.n in verified))
         cue = _CUES.get(e.domain, {}).get(e.op) if known else None
+        if flat and known and e.domain == "save":
+            cue = _SAVE_DETAIL.get(e.op, cue)
+            if e.op in ("selected", "h_slot"):
+                cue += " " + save_chest.slot_label(e.args[-1])
         label = _AREA.get(e.domain, "Событие")
         if known and (e.domain, e.op) == ("xp", "balance"):
             label += " · отложенная запись замера"
@@ -218,8 +239,11 @@ def _notes(journal, session, untimed, repeated, supported):
 
 def render(journals, focus, version, perf_detail=None):
     """Bounded minute report. Never consult the other side's event stream."""
-    role, clock = focus
+    role, clock = focus[:2]
+    filtered = isinstance(focus, DomainMinute)
     heading = f"Sync Test 7 · {role} · {clock} · местная минута, только эта сторона."
+    if filtered:
+        heading += f" Раздел — {_AREA[focus.domain]}."
     choices = [(j, s) for j in journals if j.role == role for s in j.runs.values()]
     if len(choices) != 1:
         return heading + "\nДля поиска нужен один запуск выбранной стороны.", False
@@ -240,13 +264,27 @@ def render(journals, focus, version, perf_detail=None):
             result = "В эту минуту нет записанных событий."
         return "\n".join([heading, result, *notes]), False
 
-    reliable = not (repeated or journal.unreadable or session.issues)
-    table = _index(rows, session, reliable, supported, perf_detail if build else None)
-    picks = sorted(_pick(table), key=lambda g: g[0].event.n)
+    groupable = not (filtered or repeated or journal.unreadable or session.issues)
+    # Keep warnings for the entire run and minute. Pages must be contiguous
+    # in local n, without topic ranking or grouped hand actions.
+    if filtered:
+        total = len(rows)
+        matches = [e for e in rows if e.domain == focus.domain]
+        rows = matches[bisect_right(matches, focus.after, key=lambda e: e.n):]
+        if not rows:
+            result = ("После этого номера в разделе нет записанных событий с указанным временем."
+                      if matches else "В разделе нет записанных событий с указанным временем.")
+            return "\n".join([heading, result, *notes]), False
+    table = _index(rows[:MAX_ROWS] if filtered else rows, session, groupable, supported,
+                   perf_detail if build else None, flat=filtered)
+    picks = list(table.values()) if filtered else sorted(_pick(table), key=lambda g: g[0].event.n)
     tip = f"Подробности по номеру — --around {role}#{picks[0][0].event.n}."
     # Reserve room for totals and line endings. Omitted anchors are counted,
     # including those condensed inside a single verified hand.
     remaining = MAX_BYTES - len("\n".join([heading, *notes, tip]).encode()) - 256
+    if filtered:
+        more = f"Далее — --minute {role}@{clock} --domain {focus.domain} --after "
+        remaining -= len(more.encode()) + 16
     shown, anchors = [], 0
     for group in picks:
         line, n = _brief(group)
@@ -255,6 +293,13 @@ def render(journals, focus, version, perf_detail=None):
             shown.append(line)
             remaining -= cost
             anchors += n
+        elif filtered:
+            break
     summary = (f"Строк в указателе {len(shown)} из {len(table)}. "
                f"Показано номеров {anchors} из {len(rows)}. Не показано {len(rows)-anchors}.")
+    if filtered:
+        summary = (f"Событий раздела {len(matches)} из {total} за минуту. "
+                   f"Показано {anchors}. Осталось {len(rows)-anchors}.")
+        if 0 < anchors < len(rows):
+            tip += "\n" + more + str(rows[anchors-1].n)
     return "\n".join([heading, summary, *shown, *notes, tip]), bool(shown)

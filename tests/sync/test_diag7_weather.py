@@ -110,6 +110,21 @@ class WeatherTest(unittest.TestCase):
         self.assertIn("сетевая оценка", text)
         self.assertIn("-200,0 мс", self.report(metrics={"H": data["H"]}))
 
+    def test_only_valid_guest_late_replies_at_startup(self):
+        guest = journal("C", [
+            "stats water span=30000 q_late_ms=2/1030/380/650",
+            "window stop span=30000 events=0 skipped=0 invalid=0 failed=0",
+        ])
+        text = self.report(metrics={"C": guest.metrics, "H": guest.metrics})
+        self.assertEqual(text.count("Запоздалых ответов"), 1)
+        self.assertIn("при запуске у C — 2.", text)
+        self.assertNotIn("сетевая оценка", text)
+        self.assertNotIn("Запоздалых", self.report(metrics={"H": guest.metrics}))
+        for value in (Metric(1, 3), Metric(0, 0, 400, 400), Metric(1, 379, 379, 379),
+                      Metric(1, 651, 651, 651), Metric(2, 800, 380, 650)):
+            data = {("water", "q_late_ms"): value}
+            self.assertNotIn("Запоздалых", self.report(metrics={"C": data}))
+
     def test_window_only_identified_and_limited(self):
         rows = [
             event("H", 2, "hull", 1, 20, 40, 3800, 0, 0, 0, -1),
@@ -160,6 +175,7 @@ class WeatherTest(unittest.TestCase):
             ("water", "sim_loss_us"): Metric(1, -1000, -1000, -1000),
         }
         guest = {
+            ("water", "q_late_ms"): Metric(1, 490, 490, 490),
             ("water", "wx_temp_milli"): Metric(2, 1250, 0, 1250),
             ("water", "wx_rain_milli"): Metric(2, 200, 0, 200),
             ("water", "wx_speed_milli"): Metric(2, 11000, 2500, 8500),
@@ -175,6 +191,7 @@ class WeatherTest(unittest.TestCase):
         rows.append(event("C", 9, "wx_native", 1, 1, 340, 1250, -200, 500, 2500, 340))
         text = self.report(rows, {"H": common | hull_data(), "C": common | guest})
         self.assertEqual(len(text.splitlines()), 9)
+        self.assertIn("при запуске у C — 1.", text)
         for part in ("0,625", "0,100", "5,500 км/ч", "0,50°", "1 из 2", "ответа о погоде у C — 1, у H — 1"):
             self.assertIn(part, text)
         self.assertNotIn("погоды нет", text)

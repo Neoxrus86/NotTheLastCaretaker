@@ -1,5 +1,12 @@
 # Changelog
 
+## Sync Test 7 · 8207205C
+
+- Trace night creature positions on the next frame and measure replies that arrived too late for the initial water clock sample. These observations do not change enemy movement or water timing.
+- Identify the leading sources of work inside the object and end-of-tick updates. Skip rotation reads for stationary floating objects when no pose is due and for distant actors outside the pose range that do not need a shark sample.
+- Match actions across reconnects only within a shared, confirmed interval. Show which slot and guest profile each acknowledged save belongs to. Retain separate observations when an acknowledgement crosses a connection boundary.
+- Filter the [minute index](docs/sync/diagnostics/README.md) by topic and page through every matching event. Withdraw affected timing summaries on conflicting records.
+
 ## Sync Test 7 · E6FE824B
 
 - Report early cargo drift relative to a deck, the first and latest settled XP readings, and time spent in the frame and timer callbacks. The new observations use local data and add no network messages.

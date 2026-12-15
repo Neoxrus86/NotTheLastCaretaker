@@ -619,6 +619,15 @@ local function request(c, now)
   c.wantSnapshot, c.syncRetry = token, { at = now + 3, count = 0 }
   if c.connected then c:send("Q", c.tag, token) else c:setConnected(true, token) end
 end
+-- Two joint hints for the already pinned games, never the individual
+-- instance values, challenges or replies. Both peers use H,C round order.
+local function readyPair(s)
+  if not s or not s.peerRound then return end
+  local h,c,x,y=s.instance,s.peerInstance,s.round,s.peerRound
+  if M.role=="C" then h,c,x,y=c,h,y,x end
+  local a,b=D.ref("pair7/H/"..h.."/"..c),D.ref("pair7/C/"..c.."/"..h)
+  if a>0 and b>0 and a~=b then D.event("session","ready_pair",x,y,a,b) end
+end
 function M.syncStart(c, now, onChange)
   exchange(now)
   local changed = c.transportId ~= sid or c.transportRole ~= M.role or c.worldGeneration ~= generation
@@ -630,7 +639,11 @@ function M.syncStart(c, now, onChange)
     c.wantSnapshot, c.sentSnapshot, c.syncRetry = nil, nil, nil
     if c.cargo then c.cargo:offline() end
     if onChange then onChange() end
-    if M.connected then request(c, now) end
+    if M.connected then
+      -- Cleanup above may still log the old hand. Open the interval only here.
+      pcall(readyPair,session)
+      request(c, now)
+    end
   end
   local r = c.syncRetry
   if r and c.wantSnapshot and now >= r.at then

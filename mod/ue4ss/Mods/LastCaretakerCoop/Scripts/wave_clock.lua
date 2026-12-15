@@ -8,6 +8,7 @@
 -- would also jump unrelated level-time cooldowns.
 local Recovery=require("water_debt")
 local Observer=require("water_diag")
+local D=require("coop_diag")
 local MAX_FORWARD=300
 local function proved(fn,...)
  local ok,result=pcall(fn,...)
@@ -51,6 +52,7 @@ function T:reset(net,w,p,now)
  local d=self.debt
  if not (d and net and proved(d.transition,d,self,now,w,p,net)) then self.debt=nil end
  self.slowSeq=nil
+ self.lateSeq,self.lateAt=nil,nil
  self.vNext=0
  if self.meter then self.meter:reset() end
  self.start,self.role,self.wid,self.water,self.lib=nil,nil,nil,nil,nil
@@ -127,6 +129,14 @@ function T:receive(f,role,now)
    sample(self,now,latency)
    self.reply={seq=seq,value=remote,t=now,rtt=latency,health=self.probe.health,wide=self.probe.wide,approved=f[4]=="1",denied=f[4]=="0"}
    self.probe=nil
+  end
+ elseif op=="waterR" and role=="C" and seq==self.lateSeq and (#f==3 or #f==4)
+     and decimal(f[3]) then
+  -- Diagnostic only. Never reuse this stale reply as a timing sample.
+  local rtt=now-self.lateAt
+  self.lateSeq,self.lateAt=nil,nil
+  if f[4]=="1" and rtt>=.002 and rtt<.65 then
+   D.sample("water","q_late_ms",math.floor(rtt*1000+.5))
   end
  elseif op=="waterA" and role=="H" and #f==5 and seq<=self.latest and seq>(self.lastAck or 0) then
   local v,r,rtt=decimal(f[3]),decimal(f[4]),decimal(f[5])
@@ -392,6 +402,15 @@ function T:tick(now,w,p,role,online,send,net)
  if x and now>=x.t and now-x.t<.12 then accept(self,x,now,w,p,t,send,net,why)
  elseif x then self.diag:cut(24,now) end
  if now>=self.next then
+  -- Keep only the previous serial and local send time for diagnostics.
+  local old=self.probe
+  if self.lateSeq then self.lateSeq,self.lateAt=nil,nil end
+  if old and net and self.guarded and self.debt and not why and old.seq==self.serial
+      and not self.locked and not self.skip and self.adjusted~=self.wid
+      and self.initialWid==self.wid and self.initialAt==self.start and now>=self.start
+      and now-self.start<12 and now>=old.t and now-old.t<.65 then
+   self.lateSeq,self.lateAt=old.seq,old.t
+  end
   self.serial=self.serial+1
   self.probe={t=now,seq=self.serial}
   -- Even after 12s, the five-sample stability test must fit its 2.5s gap.

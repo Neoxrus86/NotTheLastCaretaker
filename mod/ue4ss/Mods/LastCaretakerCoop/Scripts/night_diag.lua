@@ -194,6 +194,10 @@ function N.pause(e,id,birth,reason)
   life(e,id,birth,12,why[reason])
 end
 function N.unavailable(e,now)
+  if e.frameNote then
+    D.sample("night","step_skip",e.frameNote.interrupted and 1 or 0)
+    e.frameNote=nil
+  end
   local t=stream(e)
   expire(e,now)
   if t.id then
@@ -453,8 +457,115 @@ local function offsetScan(t,e,now,obs,focus,nearest,localCm)
   end
 end
 
+-- One sampled guest command. Reuse ordinary poses, never reread a native
+-- object. A changed active index invalidates the sample even if the adapter
+-- can still prove the particle's identity and safely carry out the command.
+local function fitStep(e,id,a,r,b,p,m)
+  return a and a.stamp and a.life==a.stamp and not a.frameReach and a.frameStep
+      and e.links[id]==a and e.stamped[id]==a.stamp and e.reserved[a.slot]==a.stamp
+      and not e.dead[a.slot] and not e.damage[a.slot] and not e.removing[id]
+      and not e.spawnFault and b and b.status=="bound" and b.seq and b.seq>0
+      and p and p.life==a.stamp and p.kind==NIGHT
+      and r and not r.notified and not r.ended and r.p and r.p.kind==NIGHT
+      and m and type(m.actor)=="number" and type(m.owner)=="number" and m.reported and not m.blockContact
+end
+local function armStep(t,e,now,obs)
+  if not e.play or not e.v.refs or not obs.clean or obs.groups~=1 or obs.unknown~=0
+      or not e.stats or e.stats.groups~=1 or e.stats.unknown~=0 or e.readyAt~=now
+      or not obs.origin or not e.epoch then return end
+  t.stepAt=now+.25
+  local m=e.mate
+  for id,a in pairs(e.play) do
+    local r,b,p=e.remote[id],e.births[id],obs.members[a.slot]
+    local ref=e.v.refs[a.slot]
+    if a.at==now and a.count>=12 and ref and ref.life==a.stamp and ref.idx and not ref.lost
+        and fitStep(e,id,a,r,b,p,m) and r.seq==a.seq and now>=r.t and now-r.t<=.17
+        and not (t.lastStep==a.stamp and now-t.lastStepAt<1) then
+      local gap=distance(p,r.p)
+      local age=OffsetMotion.age(e.motion,now,r)
+      if age and age<=.190 and gap>=90^2 and gap<=400^2 and distance(p,obs.origin)<=1000^2
+          and distance(r.p,obs.origin)<=1000^2 and math.abs(p.z-r.p.z)<80
+          and minDistance(p,r.p,obs.origin,gap)>450^2 and minDistance(p,r.p,m,gap)>450^2
+          and minDistance(p,r.p,m.reported,gap)>450^2 then
+        -- Keep plain numbers and the existing opaque Lua lifetime only.
+        local q={id=id,life=a.stamp,birth=b.seq,seq=a.seq,at=now,index=ref.idx,
+                 owner=m.owner,actor=m.actor,frame=0,epoch=e.epoch,
+                 peer={x=m.x,y=m.y,z=m.z},
+                 raw={x=m.reported.x,y=m.reported.y,z=m.reported.z},
+                 target={x=r.p.x,y=r.p.y,z=r.p.z}}
+        e.frameNote,ref.frameNote=q,q
+        t.lastStep,t.lastStepAt,t.stepAt=a.stamp,now,now+.5
+        return
+      end
+    end
+  end
+end
+
+local function stepFrame(e,q,now,dt)
+  local m,b=e.mate,e.births[q.id]
+  if not b or b.seq~=q.birth or b.status~="bound" or e.epoch~=q.epoch
+      or not e.stats or e.stats.groups~=1 or e.stats.unknown~=0 or not m or m.blockContact
+      or m.actor~=q.actor or m.owner~=q.owner or distance(m,q.peer)>0
+      or distance(m.reported,q.raw)>0 then q.bad=true;return end
+  q.frame=q.frame+1
+  if q.frame==1 then
+    q.time=now
+    if dt<.0125 or dt>.085 or now<q.at or now-q.at>.085 then q.bad=true end
+  elseif q.frame~=2 or not q.output or dt<.001 or dt>.085 or math.abs(now-q.time-dt)>.0001 then
+    q.bad=true
+  end
+end
+
+function N.stepFrame(e,q,now,dt)
+  if not pcall(stepFrame,e,q,now,dt) then
+    q.bad=true
+    D.add("night","diag_guard")
+  end
+end
+
+local function finishStep(q,e,now,obs)
+  if q.bad or q.writing or not q.second or not q.input or not q.output or not q.origin or not obs.clean or e.epoch~=q.epoch
+      or obs.groups~=1 or obs.unknown~=0 or now<=q.at or now-q.at>.36 then return false end
+  local id,m=q.id,e.mate
+  local a,b,r=e.links[id],e.births[id],e.remote[id]
+  local p=a and obs.members[a.slot]
+  if not fitStep(e,id,a,r,b,p,m) or not e.play or e.play[id]~=a
+      or a.stamp~=q.life or a.seq~=q.seq or a.at~=q.at or b.seq~=q.birth
+      or m.actor~=q.actor or m.owner~=q.owner or r.seq<=q.seq or r.seq-q.seq>4
+      or now<r.t or now-r.t>.36 then return false end
+  local ref=e.v.refs[a.slot]
+  if not ref or ref.life~=q.life or ref.lost or ref.idx~=q.index then return false end
+  local step=distance(q.input,q.output)
+  if step<12^2 or step>26.001^2 or minDistance(q.input,q.output,q.origin,step)<=450^2
+      or minDistance(q.input,q.output,q.peer,step)<=450^2
+      or minDistance(q.input,q.output,q.raw,step)<=450^2 then return false end
+  local d0,d1=distance(q.second,q.input),distance(q.second,q.output)
+  if math.max(d0,d1)>250^2 or distance(p,q.second)>250^2 then return false end
+  local state=d0<=3^2 and "step_back" or d1<=3^2 and "step_kept" or "step_other"
+  -- Following the older target and reducing the new gap must both hold.
+  -- This is a scan result, not an attribution to a particular writer.
+  local initial=math.sqrt(distance(q.input,q.target))
+  if initial<90 or initial>400 then return false end
+  local limit=(initial-10)^2
+  local gain=(distance(p,q.target)<limit and distance(p,r.p)<limit) and 1 or 0
+  D.sample("night","step_trial",q.retry and 1 or 0)
+  D.sample("night",state,gain)
+  D.sample("night",q.wrote and "step_repeat" or "step_alone",gain)
+  return true
+end
+
+function N.finishStep(e,now,obs)
+  local q=e.frameNote
+  e.frameNote=nil
+  local ok,done=pcall(finishStep,q,e,now,obs)
+  if not ok then D.add("night","diag_guard") end
+  if not ok or not done then D.sample("night","step_skip",q.interrupted and 1 or 0) end
+end
+
 function N.scan(e,now,obs,rows)
   local t=stream(e)
+  if not e.host and e.play and not e.frameNote and (not t.stepAt or now>=t.stepAt)
+      and not pcall(armStep,t,e,now,obs) then D.add("night","diag_guard") end
   t.now=now
   if t.next and now<t.next then return end
   t.next=now+.5

@@ -182,7 +182,7 @@ def _meter_summary(rows):
     return lines
 
 
-def summarize(events: tuple) -> list[str]:
+def summarize(events: tuple, guarded=False, proof=None) -> list[str]:
     """Use order on each individual side. Never align link numbers or clocks."""
     count = Counter()
     examples = {}
@@ -195,6 +195,8 @@ def summarize(events: tuple) -> list[str]:
     gap = None
     sides = set()
     readings = []
+    intervals = {}
+    usable = guarded and proof is not None
     for e in events:
         if e.role not in ("H", "C"):
             continue
@@ -206,6 +208,17 @@ def summarize(events: tuple) -> list[str]:
         if isinstance(op, str) and op in _METER:
             readings.append((e, op))
             continue
+        # A retry may complete a pre-pause job. Keep local counts but never
+        # turn a registration on a different round into its matching peer.
+        if usable and op in ("queue", "offer_tx", "offer_rx", "ack_tx", "ack_rx", "ack_timeout",
+                             "replay", "registered", "retire", "end_play", "offline"):
+            if (not a or op in _SIZE and not _valid(op, role, a)
+                    or op == "ack_tx" and len(a) != 1 or op == "offline" and len(a) != 2):
+                usable = False
+            else:
+                label = proof.key(e)
+                if intervals.setdefault((e.run, a[0]), label) != label:
+                    intervals[e.run, a[0]] = None
         if not _valid(op, role, a):
             continue
         count[op] += 1
@@ -294,7 +307,8 @@ def summarize(events: tuple) -> list[str]:
             examples.setdefault("untraced", e)
     matched = echoed.keys() - ambiguous
     paired = [k for k in echoed if k in matched and k in registered
-              and queued[k].args[2] and registered[k][0] == queued[k].args[2]]
+              and queued[k].args[2] and registered[k][0] == queued[k].args[2]
+              and (not guarded or usable and intervals.get((k[0], k[2])))]
     if paired:
         k = next((k for k in paired if k in far), paired[0])
         examples["job"], examples["remote"], examples["receipt"] = queued[k], registered[k][1], echoed[k]

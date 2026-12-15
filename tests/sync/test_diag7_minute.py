@@ -60,6 +60,11 @@ def render(*logs, key="H@01:52"):
     return report.render([scan(p) for p in logs], report.selector("--minute", key))
 
 
+def filtered(*logs, domain="save", after=None, key="H@01:52"):
+    focus = report.selector("--minute", key, domain=domain, after=after)
+    return report.render([scan(p) for p in logs], focus)
+
+
 def lines(text):
     return [s for s in text.splitlines() if re.match(r"^\d\d:\d\d:\d\d [HC]#", s)]
 
@@ -108,6 +113,124 @@ class MinuteTests(unittest.TestCase):
                     "H@01:60", "H@01:46\n", "H@0１:46", "H@00:00-C@00:10", "H#1"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 report.selector("--minute", bad)
+
+    def test_domain_keeps_both_sets_of_local_save_events(self):
+        noise = [("01:52:02.100", ("water deny", 2, 500, 120))] * 35
+        stages = [("save h_slot", 2, 4), ("save h_check", 2, 1, 1, 215, 1, 2050),
+                  ("save h_send", 2, ID, 1, 803), ("save h_reply", 2, ID, 1, 1, 1, 2062)]
+        host = content(noise + [("01:52:03.001", e) for e in stages]
+                       + [("01:52:05.902", (e[0], 3, *e[2:])) for e in stages])
+        guest = content([("01:52:04.000", ("save c_reply", ID, 1))], role="C")
+        self.assertNotIn("№ 4", render(host)[0])
+        with (patch.object(report, "paired", side_effect=AssertionError),
+              patch.object(report, "section", side_effect=AssertionError)):
+            text, ok = filtered(host, guest)
+            self.assertEqual(filtered(guest, host), (text, True))
+            self.assertEqual(filtered(host), (text, True))
+            self.assertTrue(ok)
+            self.assertEqual(len(lines(text)), 8)
+            self.assertIn("Событий раздела 8 из 43", text)
+            for cue in ("смена записи № 4", "проверка записи", "отправка запроса", "ответ гостя"):
+                self.assertEqual(text.count(cue), 2)
+            self.assertNotIn("C#", text)
+            self.assertNotIn("Вода", text)
+            self.assertNotIn("--after", text)
+            self.safe(text)
+            text, ok = filtered(host, guest, key="C@01:52")
+            self.assertTrue(ok)
+            self.assertIn("C#3 Сохранение · отправка ответа", text)
+            self.assertNotIn("H#", text)
+            self.safe(text)
+
+    def test_domain_cursor_never_skips_anchors_under_either_budget(self):
+        rows = [("01:52:05.000", ("save h_check", i, 1, 1, 0, 1, 0) if i%3 else GRIP)
+                for i in range(1, 61)]
+        expected = [i+2 for i in range(1, 61) if i%3]
+        data = content(rows)
+        for limit in (minute.MAX_BYTES, 1024):
+            visited, after = [], None
+            with patch.object(minute, "MAX_BYTES", limit):
+                for _ in range(len(expected)):
+                    text, ok = filtered(data, after=after)
+                    self.assertTrue(ok)
+                    self.safe(text)
+                    page = [int(re.search(r"H#([0-9]+)", line)[1]) for line in lines(text)]
+                    self.assertEqual(page, expected[len(visited):len(visited)+len(page)])
+                    self.assertIn("--around H#" + str(page[0]), text)
+                    visited.extend(page)
+                    if len(visited)==len(expected):
+                        self.assertNotIn("--after", text)
+                        break
+                    after = str(page[-1])
+                    self.assertIn("--minute H@01:52 --domain save --after " + after, text)
+                self.assertEqual(visited, expected)
+        self.assertFalse(filtered(data, after=str(expected[-1]))[1])
+        self.assertFalse(filtered(data, after="999999999999")[1])
+        self.assertFalse(filtered(data, domain="phone")[1])
+        self.assertIn("H#6", lines(filtered(data, after="5")[0])[0])
+
+    def test_domain_does_not_group_hands_or_discard_minute_warnings(self):
+        data = content([("01:52:04.321", e) for e in (GRIP, CLAIM, RELEASE, TICKETED, BUFFER, CONFIRM)])
+        self.assertEqual(len(lines(render(data)[0])), 1)
+        for d in ("cargo", "recycle"):
+            text, ok = filtered(data, domain=d)
+            self.assertTrue(ok)
+            self.assertEqual(len(lines(text)), 3)
+            self.assertNotIn("→", text)
+            self.safe(text)
+        repeated = content([("01:52:50.000", GRIP), ("", GRIP), ("01:52:20.000", ("save h_slot", 1, 0))])
+        text, ok = filtered(repeated, after="4")
+        self.assertTrue(ok)
+        self.assertIn("неоднозначна", text)
+        self.assertIn("без местного времени 1", text)
+        self.assertEqual(len(lines(text)), 1)
+        self.assertFalse(filtered(data, data)[1])
+        self.assertFalse(filtered(data, key="C@01:52")[1])
+        self.assertFalse(filtered(content([("01:53:00.000", ("save h_slot", 1, 4))]))[1])
+
+    def test_domain_labels_require_prior_checks(self):
+        for d, stage, forbidden, role in (
+            ("save", ("save h_slot", 1, 11), "смена записи", "H"),
+            ("save", ("save h_slot", 1, 1), "смена записи", "C"),
+            ("save", ("save selected", 10), "AutoSave_0", "C"),
+            ("save", ("save h_check", 1), "проверка записи", "H"),
+            ("save", ("save "+SECRET, 2147483647), SECRET, "H"),
+            ("xp", ("xp applied", 2, 1, 2501, 0), "зачисление", "C"),
+            ("xp", ("xp balance", 4, 8, 95, 0), "запись замера", "H"),
+            ("perf", ("perf timer", 90000, 4), "интервал таймера", "H"),
+            ("cargo", ("cargo grip", -1), "захват", "H"),
+        ):
+            data = content([("01:52:01.000", stage)], role=role)
+            text, ok = filtered(data, key=role+"@01:52", domain=d)
+            self.assertTrue(ok)
+            self.assertIn("без расшифровки", text)
+            self.assertNotIn(forbidden, text)
+            self.safe(text)
+        for build in (701, 702):
+            text, ok = filtered(content([("01:52:01.000", ("save h_slot", 2, 10))], build=build))
+            self.assertTrue(ok)
+            self.assertEqual("AutoSave_0" in text, build==701)
+            self.assertEqual("версия не поддержана" in text, build!=701)
+
+    def test_domain_options_rejected_before_reading_any_file(self):
+        prefix = ["--minute", "H@01:52"]
+        valid = ["--domain", "save"]
+        bad = [valid, ["--at", "H@01:52:00", *valid], ["--around", "H#1", *valid],
+               [*prefix, "--after", "9"], [*prefix, *valid, *valid],
+               [*prefix, *valid, "--after", "2", "--after", "3"]]
+        bad += [[*prefix, "--domain", d] for d in (SECRET, "Save", "save ", "*", "save,cargo", "save\n")]
+        bad += [[*prefix, *valid, "--after", n] for n in ("", "0", "01", "-1", "+1", "1.0", "H#1",
+                                                             "１２", "1\n", "1000000000000", SECRET)]
+        with patch.object(cli, "read") as read:
+            for args in [a+[SECRET] for a in bad] + [prefix+["--domain"], prefix+valid+["--after"]]:
+                out = StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(cli.main(args), 2, args)
+                self.assertNotIn(SECRET, out.getvalue())
+            read.assert_not_called()
+        for d in records.DOMAINS:
+            self.assertFalse(filtered(content([]), domain=d)[1])
+            self.assertIn(d, cli.USAGE)
 
     def test_0146_and_0152_with_exact_half_open_boundaries(self):
         rows = [("01:45:59.9999999", GRIP), ("01:46:00.000", ("phone day_entry", 7, 3, 0, 0, 0)),
@@ -305,6 +428,10 @@ class MinuteTests(unittest.TestCase):
                 z.writestr("UE4SS.log", content([("01:52:28.000", GRIP)]))
             before = path.read_bytes()
             for args, status in ((["--minute","H@01:52",str(path)],0),(["--minute","C@01:52",str(path)],1),
+                                 (["--minute","H@01:52","--domain","cargo",str(path)],0),
+                                 (["--minute","H@01:52","--domain","cargo","--after","2",str(path)],0),
+                                 (["--minute","H@01:52","--domain","cargo","--after","3",str(path)],1),
+                                 (["--minute","H@01:52","--domain","save",str(path)],1),
                                  (["--minute","H@01:52",str(path),str(root/SECRET)],2),
                                  (["--minute","H@99:51",str(path)],2),(["--minute"],2)):
                 out = StringIO()

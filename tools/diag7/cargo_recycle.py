@@ -1,4 +1,5 @@
 """Read-only ST7 summaries. A motion command does not prove a physical outcome."""
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import re
 
@@ -230,7 +231,55 @@ def _gap_label(a):
             f"({a[5] / 10:.1f} см, {a[6] / 10:.1f}°, по высоте {a[7] / 10:+.1f} см, замер {a[4]})")
 
 
-def summarize(events, switched=False) -> list[str]:
+def _admitted(events, rows, proof):
+    """Index the *whole* run, including cleanup, unmatched and unfinished rows.
+
+    Pending output checks survive R:reset. A repeated hand or receipt from
+    outside the common interval must veto the key, never disappear in a filter.
+    """
+    hands, receipts = {}, {}
+    if not proof or sum(e.domain in ("cargo", "recycle") for e in events) != sum(
+            e.domain in ("cargo", "recycle") for e in rows):
+        return hands, receipts
+
+    def record(index, key, value):
+        if key and index.setdefault(key, value) != value:
+            index[key] = None
+
+    for e in rows:
+        a = e.args
+        interval = proof.key(e)
+        if e.op in ("out_receipt", "out_wait", "i7_refusal"):
+            record(receipts, a[1] if e.op == "i7_refusal" else a[0], interval)
+        elif e.domain in ("cargo", "recycle"):
+            wire, _, mark = _key(e)
+            record(hands, mark, interval and (interval, wire))
+            if e.op == "priority":
+                record(hands, a[3], interval and (interval, wire))
+            elif e.op == "rekey":
+                record(hands, a[4], interval and (interval, a[3]))
+    return hands, receipts
+
+
+def _cuts(events):
+    """A peer-only pause can leave this role's link unchanged."""
+    cuts = defaultdict(list)
+    for e in events:
+        if getattr(e, "domain", None) == "session" and e.op in ("transition", "ended", "ready_pair"):
+            cuts[e.role, e.run].append(e.n)
+    return cuts
+
+
+def _same_local(group, cuts):
+    first = group[0]
+    edges = cuts.get((first.role, first.run))
+    if not edges:
+        return True
+    start, end = min(e.n for e in group), max(e.n for e in group)
+    return bisect_right(edges, start) == bisect_right(edges, end)
+
+
+def summarize(events, switched=False, proof=None) -> list[str]:
     """Report observed stages only. Never subtract clocks or compare links across peers."""
     counts, examples, out = Counter(), {}, []
     turns, receipts, feeds = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -244,6 +293,8 @@ def summarize(events, switched=False) -> list[str]:
     events = tuple(events)
     rows = tuple(_records(events))
     split = switched or _reconnected(events)
+    hands, outputs = _admitted(events, rows, proof)
+    cuts = _cuts(events) if split else {}
     measured = {(e.run, e.role, e.link, e.n + 1, e.args[:2]): e.args[2]
                 for e in rows if e.op == "weld_gap"}
     for e in rows:
@@ -353,7 +404,7 @@ def summarize(events, switched=False) -> list[str]:
         if not any(r.op == "motion" and r.args[4] == 2 for r in group):
             continue
         counts["release"] += 1
-        pair = None if split else _claims(group)
+        pair = _claims(group) if not split or hands.get(group[0].args[2]) else None
         if pair and len(pair) == 2:
             counts["both"] += 1
             counts["throw"] += bool(pair[2].args[7] & 2)
@@ -363,7 +414,8 @@ def summarize(events, switched=False) -> list[str]:
         stages = {e.op: e for e in group}
         if "in_lost" in stages:
             continue
-        if (len(tickets[local, group[0].args[4]]) != 1 or len({e.args[:5] for e in group}) != 1
+        if (not _same_local(group, cuts) or len(tickets[local, group[0].args[4]]) != 1
+                or len({e.args[:5] for e in group}) != 1
                 or any(stages[e.op].args != e.args for e in group)):
             issue(2, "нет однозначной цепочки приёма измельчителем", group[0])
             continue
@@ -377,9 +429,9 @@ def summarize(events, switched=False) -> list[str]:
     for group in receipts.values():
         if not any(e.args[2] for e in group):
             continue
-        # The link counters advance independently. Keep the host observation
-        # but never join both halves across a visible reconnect.
-        mixed = split and len({r.role for r in group}) > 1
+        # The link counters advance independently. Only the host observation
+        # stands alone when the stages span multiple rounds.
+        mixed = split and not outputs.get(group[0].args[0]) and len({r.role for r in group}) > 1
         local_rows = [r for r in group if r.role == "H"] if mixed else group
         result = _receipt(local_rows) if local_rows else None
         counts["receipt"] += 1
@@ -388,7 +440,7 @@ def summarize(events, switched=False) -> list[str]:
             counts["units"] += result[0]
             counts["both_receipts"] += result[1]
         if mixed:
-            issue(3, "после смены соединения квитанции двух сторон не сопоставлены", *_examples(group))
+            issue(3, "квитанции двух сторон вне подтверждённого общего отрезка", *_examples(group))
         elif not result or not result[1]:
             reason = next((e for e in group if e.args[5] >= 6), None)
             sample = next((e for e in group if e.role == "H"), group[0])
@@ -421,7 +473,8 @@ def summarize(events, switched=False) -> list[str]:
         prefix = f"отметок расхождения — {c['gaps']}, максимальная дистанция, " if c["gaps"] > 1 else ""
         issue(0, prefix + _gap_label(worst.args), worst)
     if c["priority"] or c["deck"] or c["support"] or c["gaps"]:
-        pairs = _priority_pairs(rows) if c["priority"] >= 2 and not split else {}
+        whole = not split or proof and proof.count == 1 and proof.same(rows)
+        pairs = _priority_pairs(rows) if c["priority"] >= 2 and whole else {}
         note = (" Обе стороны отметили одну пару захватов." if c["priority"] == 2 and len(pairs) == 1
                 else f" Пар захватов с обеими отметками — {len(pairs)}." if pairs else "")
         out.append(f"Местных отметок о приоритете хоста — {c['priority']}.{note} Отметок о подтверждении крепления "
@@ -723,7 +776,7 @@ def _unmarked_removal(rows, shown, key):
             f"C#{c[5].n} движок отметил выбытие по команде.")
 
 
-def trace(events, focus, switched=False) -> list[str]:
+def trace(events, focus, switched=False, proof=None) -> list[str]:
     """One nearby action. Pass both journals only after report.paired accepts them."""
     if not isinstance(focus, tuple) or len(focus) != 2 or focus[0] not in ("H", "C"):
         return []
@@ -737,8 +790,8 @@ def trace(events, focus, switched=False) -> list[str]:
     pick = selected[0]
     local = [e for e in rows if e.role == pick.role]
     peer = [e for e in rows if e.role != pick.role and e.run == pick.run]
-    # Even if a short identifier repeats, the two local link numbers need not
-    # advance together. Never pair across a visible reconnect.
+    # Link counters are local. Only the joint round marker can restore a match.
+    hands, outputs = _admitted(events, rows, proof)
     split = switched or _reconnected(e for e in events if getattr(e, "run", None) == pick.run)
     alone = [_steps([pick], pick)]
     if pick.op == "parent_gap":
@@ -751,29 +804,33 @@ def trace(events, focus, switched=False) -> list[str]:
         mine, theirs = ([e for e in part if e.op == "out_receipt" and e.args[0] == pick.args[0]]
                         for part in (local, peer))
         result = _receipt(mine + theirs)
-        if not split and result and result[1]:
+        if (not split or outputs.get(pick.args[0])) and result and result[1]:
             return [_steps(mine, pick), _steps(theirs, pick), "Квитанция выхода не указывает конкретный вход."]
-        return ([_steps(mine, pick)] if _receipt(mine) else alone) + ["Полная пара квитанций не установлена."]
+        one = _receipt(mine) and _same_local(mine, _cuts(events))
+        return ([_steps(mine, pick)] if one else alone) + ["Полная пара квитанций не установлена."]
     wire, pid, _ = _key(pick)
     mark = _body(local, pick)
     if not (wire and pid and mark):
         return alone + ["Для привязки к конкретному захвату недостаточно данных."]
     mine = _hand(local, wire, mark)
-    if not any(e is pick for e in mine):
+    if not any(e is pick for e in mine) or not _same_local(mine, _cuts(events)):
         return alone + ["Неоднозначная привязка. Другие записи не присоединены."]
     lines = [_steps(mine, pick)]
     shown = mine
-    theirs = _hand(peer, wire, mark) if peer and not split else []
+    theirs = _hand(peer, wire, mark) if peer and (not split or hands.get(mark)) else []
+    if split and theirs and not proof.same(mine + theirs):
+        theirs = []
     if (theirs and not any(e.op == "notice" and e.args[3] in (1, 2, 7, 8, 17, 18, 21, 27, 33, 34, 35, 36)
                            for e in mine + theirs) and _claims(mine + theirs) is not None):
         lines.append(_steps(theirs, pick))
         shown = mine + theirs
-        if any(e.op == "in_confirm" for e in shown):
+        if any(e.op == "in_confirm" for e in shown) and (not split or proof.count == 1 and proof.same(rows)):
             note = _unmarked_removal(rows, shown, (pick.run, wire, mark))
             if note:
                 lines.append(note)
     elif split:
-        lines.append("Видна смена соединения. Показана только выбранная сторона.")
+        lines.append("Не подтверждена встречная заявка в общем отрезке. Показана только выбранная сторона."
+                     if proof else "Видна смена соединения или нет общей отметки. Показана только выбранная сторона.")
     else:
         lines.append("Однозначной встречной заявки в доступных данных нет.")
     ops = {e.op for e in shown}

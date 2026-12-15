@@ -54,15 +54,25 @@ def _clocks(events, metrics):
         level = _sample(data, "water", "level_loss_us", -1500001, 1500001)
         water = _sample(data, "water", "water_loss_us", -1500001, 1500001)
         event = max(_example(events, role, "water", "loss"), key=lambda e: e.args[1], default=None)
+        text = ""
         if span and level and water and span.count == level.count == water.count:
             text = (f"Отставание от таймера {role} за {_fmt(span.total / 1e6)} с —"
                     f" уровень {_fmt(level.total / 1000, signed=True)} мс,"
                     f" вода {_fmt(water.total / 1000, signed=True)} мс.")
-            yield text + (f" Эпизод {role}#{event.n}." if event else "")
+            if event:
+                text += f" Эпизод {role}#{event.n}."
         elif event:
             elapsed, lag, water_lag, _, _ = event.args
-            yield (f"За {_fmt(elapsed / 1000)} с в {role}#{event.n} уровень отстал"
-                   f" на {lag} мс, вода на {water_lag} мс.")
+            text = (f"За {_fmt(elapsed / 1000)} с в {role}#{event.n} уровень отстал"
+                    f" на {lag} мс, вода на {water_lag} мс.")
+        if role == "C":
+            late = _sample(data, "water", "q_late_ms", 380, 650)
+            if (late and late.count <= 10_000_000
+                    and late.low * (late.count - 1) + late.high <= late.total
+                    <= late.high * (late.count - 1) + late.low):
+                text += f" Запоздалых ответов о времени воды при запуске у C — {late.count}."
+        if text:
+            yield text.lstrip()
         day = _sample(data, "water", "sim_loss_us", -650001, 650001)
         duration = _sample(data, "water", "sim_span_us", 40000, 1000000)
         if day and duration and day.count == duration.count:
